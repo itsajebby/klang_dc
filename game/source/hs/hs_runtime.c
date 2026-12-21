@@ -400,13 +400,20 @@ struct hs_runtime_globals
 	short executing_thread_index;
 };
 
+/* port: the data four-aligned (at 16, not 14), and every allocation from
+it a multiple of four (hs_stack_allocate): a script's arguments and the
+frames pushed after them hold longs, reals and pointers, which the SH-4
+can't read or write misaligned (a data address error: Blood Gulch's
+init.txt map_name, the console's second crash). The Xbox's x86 didn't
+care. */
 struct hs_stack_frame
 {
 	struct hs_stack_frame *previous;
 	long expression_index;
 	void *result;
 	short size;
-	byte data[2];
+	short pad;
+	byte data[4];
 };
 
 struct hs_global_datum
@@ -743,7 +750,7 @@ void hs_runtime_initialize(
 	short global_index;
 	long index;
 
-	hs_thread_data = game_state_data_new("hs thread", 0x100, 0x218);
+	hs_thread_data = game_state_data_new("hs thread", HALO_PORT_MAXIMUM_HS_THREADS /* port: 0x100 (halo_port_capacity.h, phase CM2) */, 0x218);
 	hs_global_data = game_state_data_new("hs globals", 0x400, 8);
 	if (hs_thread_data && hs_global_data)
 	{
@@ -2829,6 +2836,8 @@ static void *hs_stack_allocate(
 	struct hs_stack_frame *frame = thread->stack;
 	void *result;
 
+	/* port: a multiple of four (struct hs_stack_frame) */
+	size = (size + 3) & ~3L;
 	match_hs_assert("c:\\halo\\SOURCE\\hs\\hs_runtime.c", 0x37d, thread_index,
 		valid_thread(thread), "corrupted stack.");
 	match_hs_assert("c:\\halo\\SOURCE\\hs\\hs_runtime.c", 0x37e, thread_index,

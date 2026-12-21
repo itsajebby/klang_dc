@@ -119,6 +119,9 @@ symbols in this file:
 #include "interface/hud_draw.h"
 #include "objects/object_types.h"
 #include "render/render.h"
+
+/* port: (hud.c: a unit's head position kept for the rendered frame) */
+extern void hud_unit_head_position(long unit_index, real_point3d *head_position);
 #include "render/render_cameras_internal.h"
 #include "scenario/scenario.h"
 #include "scenario/scenario_definitions.h"
@@ -636,6 +639,47 @@ void hud_unit_deactivate_nav_point_with_object(
 	return;
 }
 
+/* port: (small-wins step 19, build.py --nav-stagger; N52 find 3, cut tier 2) a nav point's line of sight
+(a collision ray from the head to it, a nav point a view a frame: 0.5 ms in CTF at 4 views) tested every
+other frame: the frame between takes the last frame's answer, a point behind a wall showing or hiding a
+frame later. Kept for each local player by the object the point is on (or the point's own place) */
+#if defined(HALO_DC_SMALL_WINS_6_AB)
+#include "dc_bench.h"
+#include "render/render.h"
+#define nav_stagger() (DC_AB3(DC_AB3_NAV_STAGGER) != 0)
+#elif defined(HALO_DC_NAV_STAGGER)
+#include "render/render.h"
+#define nav_stagger() TRUE
+#else
+#define nav_stagger() FALSE
+#endif
+#if defined(HALO_DC_NAV_STAGGER) || defined(HALO_DC_SMALL_WINS_6_AB)
+#define HALO_DC_NAV_STAGGER_CODE 1
+enum { NAV_KEPT_SLOTS = 16 };
+static struct
+{
+	long frame;
+	long object_index;
+	unsigned long x, y, z;
+	short render_type;
+} nav_kept[4][NAV_KEPT_SLOTS];
+#endif
+
+/* port: (phase NAV, build.py --nav-meter-off; user, 2026-11-12: "I think you can then turn the objective meter
+off ... I don't think players really need this and it's fairly costly. The marker itself is enough") a nav
+point's distance readout, drawn beside its marker, not drawn. The marker is drawn every frame from the
+frame's own camera. The readout was kept by the native HUD's replay (hud_draw_numbers), whose key leaves out
+the readout's place (numbers.placement.offset): while the distance read the same, the kept quads were drawn
+at the place of the frame they were made in, hanging mid-screen as the view turned away */
+#if defined(HALO_DC_NAV_METER_OFF_AB)
+#include "dc_bench.h"
+#define nav_meter_off() (DC_AB3(DC_AB3_NAV_METER_OFF) != 0)
+#elif defined(HALO_DC_NAV_METER_OFF)
+#define nav_meter_off() TRUE
+#else
+#define nav_meter_off() FALSE
+#endif
+
 short hud_get_nav_point_render_type(
 	short local_player_index,
 	real_point3d const *head,
@@ -646,6 +690,30 @@ short hud_get_nav_point_render_type(
 	real_vector3d vector;
 	long player_unit_index;
 	short render_type;
+#ifdef HALO_DC_NAV_STAGGER_CODE
+	unsigned long slot_x = 0, slot_y = 0, slot_z = 0, slot_key = 0;
+	short slot = 0;
+	boolean kept_slot = FALSE;
+
+	if (nav_stagger() && local_player_index >= 0 && local_player_index < 4)
+	{
+		memcpy(&slot_x, &position->x, sizeof(slot_x));
+		memcpy(&slot_y, &position->y, sizeof(slot_y));
+		memcpy(&slot_z, &position->z, sizeof(slot_z));
+		slot_key = reference_object_index != NONE ? (unsigned long)reference_object_index * 2654435761UL :
+			(slot_x * 2654435761UL) ^ (slot_y * 40503UL) ^ (slot_z * 69069UL);
+		slot = (short)((slot_key >> 12) & (NAV_KEPT_SLOTS - 1));
+		kept_slot = TRUE;
+		if (((render.frame_index + local_player_index) & 1) &&
+			nav_kept[local_player_index][slot].frame == render.frame_index - 1 &&
+			nav_kept[local_player_index][slot].object_index == reference_object_index &&
+			(reference_object_index != NONE || (nav_kept[local_player_index][slot].x == slot_x &&
+				nav_kept[local_player_index][slot].y == slot_y && nav_kept[local_player_index][slot].z == slot_z)))
+		{
+			return nav_kept[local_player_index][slot].render_type;
+		}
+	}
+#endif
 
 	match_assert("c:\\halo\\SOURCE\\interface\\hud_nav_points.c", 510, global_current_collision_user_depth < MAXIMUM_COLLISION_USER_STACK_DEPTH);
 	global_current_collision_users[global_current_collision_user_depth++] = 20;
@@ -671,6 +739,17 @@ short hud_get_nav_point_render_type(
 
 	match_assert("c:\\halo\\SOURCE\\interface\\hud_nav_points.c", 528, global_current_collision_user_depth > 1);
 	--global_current_collision_user_depth;
+#ifdef HALO_DC_NAV_STAGGER_CODE
+	if (kept_slot)
+	{
+		nav_kept[local_player_index][slot].frame = render.frame_index;
+		nav_kept[local_player_index][slot].object_index = reference_object_index;
+		nav_kept[local_player_index][slot].x = slot_x;
+		nav_kept[local_player_index][slot].y = slot_y;
+		nav_kept[local_player_index][slot].z = slot_z;
+		nav_kept[local_player_index][slot].render_type = render_type;
+	}
+#endif
 
 	return render_type;
 }
@@ -809,8 +888,7 @@ void custom_render_nav_point(
 			&bitmap,
 			&clip);
 
-		if (bitmap && _texture_cache_bitmap_get_hardware_format(
-			(struct bitmap_data *)bitmap, FALSE, TRUE))
+		if (bitmap && hud_bitmap_resident(bitmap)) /* port: (hud_draw.h) */
 		{
 			point2d point;
 			real_rgb_color rgb_temp;
@@ -836,7 +914,7 @@ void custom_render_nav_point(
 				((pixel32)alpha<<24) | real_rgb_color_to_pixel32(&rgb_temp),
 				FALSE);
 
-			if (waypoint_type!=_waypoint_off_screen)
+			if (waypoint_type!=_waypoint_off_screen && !nav_meter_off())
 			{
 				struct number_hud_element_definition numbers;
 				struct hud_absolute_placement_definition placement;
@@ -1006,7 +1084,7 @@ static void hud_update_nav_point_local_player(
 			real_point3d head_position;
 			real_point3d position;
 
-			unit_get_head_position(unit_index, &head_position);
+			hud_unit_head_position(unit_index, &head_position);
 
 			switch (nav_point->type)
 			{

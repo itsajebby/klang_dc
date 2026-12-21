@@ -15,6 +15,9 @@ memory_watch.c detects that by write-protecting the pages.
 */
 
 #include "xgpu.h"
+#ifdef HALO_DREAMCAST
+#include "dc_xgpu.h" /* port: (the Dreamcast's conversion) */
+#endif
 #include "hud_hires.h"
 #include "menu_files.h"
 #include "text_hires.h"
@@ -423,7 +426,8 @@ static BOOL decode_level(const struct xgpu_texture_description *description, uns
 	return TRUE;
 }
 
-#ifdef HALO_GLES
+/* port: (and the Dreamcast's conversion, below) */
+#if defined(HALO_GLES) || defined(HALO_DREAMCAST)
 /* ---------- DXT decoding, for ES drivers without S3TC (Mali) */
 
 static unsigned long color565(unsigned long value)
@@ -548,6 +552,8 @@ static void dxt_decode_level(unsigned char kind, const unsigned char *source, un
 }
 #endif
 
+/* port: the GL upload is not the Dreamcast's (see the end of this file) */
+#ifndef HALO_DREAMCAST
 static GLenum compressed_format(unsigned char kind)
 {
 	switch (kind)
@@ -601,6 +607,8 @@ static void texture_dump(GLenum target, const struct xgpu_texture_description *d
 	free(pixels);
 }
 #endif
+
+#endif /* HALO_DREAMCAST */
 
 /* ---------- Custom Edition channel orders
 
@@ -695,6 +703,242 @@ void halo_custom_edition_texels_forget(void)
 	custom_edition_texel_capacity = 0;
 }
 
+#ifdef HALO_DREAMCAST
+/* ---------- port: the Dreamcast's conversion
+
+The PVR samples 16-bit texels (ARGB1555, RGB565, ARGB4444) at power-of-two
+sizes up to 1024, from its own video memory (dreamcast/src/dc_xbox_pvr.c).
+One level of an Xbox texture is resampled, nearest texel, to a size the
+renderer chose, and converted to one of those formats, in rows (the
+renderer twiddles it as it loads it). A linear texture's whole width and
+height fill the result, so its texel coordinates, divided by its size, are
+the result's. Each texel is read where it is, so no level is decoded
+whole first: memory the Dreamcast does not have. */
+
+/* a DXT texel at (x, y), its block's colors kept between calls along a row */
+static unsigned long dxt_texel(unsigned char kind, const unsigned char *source, unsigned long width,
+	unsigned long x, unsigned long y, long *cached_block, unsigned long colors[16], unsigned long alpha[16])
+{
+	unsigned long blocks_x = (width + 3) / 4;
+	unsigned long block_bytes = kind == _texel_dxt1 ? 8 : 16;
+	long block_index = (long)((y / 4) * blocks_x + x / 4);
+	int index;
+
+	if (block_index != *cached_block)
+	{
+		const unsigned char *block = source + (unsigned long)block_index * block_bytes;
+
+		*cached_block = block_index;
+		if (kind == _texel_dxt1)
+		{
+			dxt_color_block(block, TRUE, colors);
+			for (index = 0; index < 16; index++)
+				alpha[index] = colors[index] >> 24;
+		}
+		else
+		{
+			dxt_color_block(block + 8, FALSE, colors);
+			if (kind == _texel_dxt3)
+			{
+				for (index = 0; index < 16; index++)
+					alpha[index] = expand4((block[index / 2] >> ((index & 1) * 4)) & 0xf);
+			}
+			else
+			{
+				unsigned long a0 = block[0], a1 = block[1], values[8];
+				unsigned long long bits = 0;
+				int bit;
+
+				for (bit = 0; bit < 6; bit++)
+					bits |= (unsigned long long)block[2 + bit] << (bit * 8);
+				values[0] = a0;
+				values[1] = a1;
+				if (a0 > a1)
+				{
+					for (index = 2; index < 8; index++)
+						values[index] = ((8 - index) * a0 + (index - 1) * a1) / 7;
+				}
+				else
+				{
+					for (index = 2; index < 6; index++)
+						values[index] = ((6 - index) * a0 + (index - 1) * a1) / 5;
+					values[6] = 0;
+					values[7] = 255;
+				}
+				for (index = 0; index < 16; index++)
+					alpha[index] = values[(bits >> (index * 3)) & 7];
+			}
+		}
+	}
+	index = (int)((y & 3) * 4 + (x & 3));
+	return (colors[index] & 0x00ffffffUL) | (alpha[index] << 24);
+}
+
+static unsigned short pack_texel(unsigned long color, int format)
+{
+	unsigned long a = color >> 24, r = (color >> 16) & 0xff, g = (color >> 8) & 0xff, b = color & 0xff;
+
+	switch (format)
+	{
+	case XGPU_DC_TEXELS_RGB565:
+		return (unsigned short)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+	case XGPU_DC_TEXELS_ARGB1555:
+		return (unsigned short)(((a >= 128) << 15) | ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+	default:
+		return (unsigned short)(((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
+	}
+}
+
+int xgpu_dc_texture_format(const struct xgpu_texture_description *description)
+{
+	switch (format_information(description->format).kind)
+	{
+	case _texel_x8r8g8b8: case _texel_r5g6b5: case _texel_x1r5g5b5: case _texel_l8: case _texel_g8b8:
+	case _texel_r8b8: case _texel_r6g5b5: case _texel_l16: case _texel_v16u16: case _texel_yuy2: case _texel_uyvy:
+	case _texel_d24s8: case _texel_d16:
+		return XGPU_DC_TEXELS_RGB565;
+	case _texel_a1r5g5b5: case _texel_r5g5b5a1: case _texel_dxt1:
+		return XGPU_DC_TEXELS_ARGB1555;
+	default:
+		return XGPU_DC_TEXELS_ARGB4444;
+	}
+}
+
+/* port: (small-wins step 19, --glyph-cache) the rows first_row to end_row of the converted texture (out holds the
+whole of it, the other rows left as they are): the same texels xgpu_dc_texture_convert makes in those rows */
+BOOL xgpu_dc_texture_convert_rows(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *base, const D3DCOLOR *palette, unsigned long out_width, unsigned long out_height,
+	int format, unsigned short *out, unsigned long first_row, unsigned long end_row);
+
+BOOL xgpu_dc_texture_convert(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *base, const D3DCOLOR *palette, unsigned long out_width, unsigned long out_height,
+	int format, unsigned short *out)
+{
+	return xgpu_dc_texture_convert_rows(description, level, base, palette, out_width, out_height, format, out, 0,
+		out_height);
+}
+
+BOOL xgpu_dc_texture_convert_rows(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *base, const D3DCOLOR *palette, unsigned long out_width, unsigned long out_height,
+	int format, unsigned short *out, unsigned long first_row, unsigned long end_row)
+{
+	struct format_information information = format_information(description->format);
+	unsigned long width = level_dimension(description->width, level);
+	unsigned long height = level_dimension(description->height, level);
+	const unsigned char *source = base + xgpu_texture_level_offset(description, level);
+	unsigned long *x_offsets = malloc(out_width * sizeof(unsigned long));
+	unsigned long x, y;
+
+	if (!x_offsets)
+		return FALSE;
+	if (kind_compressed(information.kind))
+	{
+		unsigned long colors[16], alpha[16];
+		long cached_block = -1;
+
+		for (y = first_row; y < end_row; y++)
+		{
+			unsigned long source_y = y * height / out_height;
+
+			for (x = 0; x < out_width; x++)
+				out[y * out_width + x] = pack_texel(dxt_texel(information.kind, source, width,
+					x * width / out_width, source_y, &cached_block, colors, alpha), format);
+		}
+	}
+	else if (description->linear)
+	{
+		unsigned long row_texels = information.bytes ? description->pitch / information.bytes : 0;
+
+		for (x = 0; x < out_width; x++)
+			x_offsets[x] = x * width / out_width;
+		for (y = first_row; y < end_row; y++)
+		{
+			const unsigned char *row = source + (y * height / out_height) * description->pitch;
+
+			for (x = 0; x < out_width; x++)
+				out[y * out_width + x] = x_offsets[x] < row_texels ? pack_texel(convert_texel(information.kind,
+					row + x_offsets[x] * information.bytes, palette, x_offsets[x], row), format) : 0;
+		}
+	}
+	else
+	{
+		struct swizzle_masks masks = swizzle_masks(width, height, level_dimension(description->depth, level));
+
+		for (x = 0; x < out_width; x++)
+			x_offsets[x] = spread(masks.x, x * width / out_width);
+		for (y = first_row; y < end_row; y++)
+		{
+			unsigned long y_offset = spread(masks.y, y * height / out_height);
+
+			for (x = 0; x < out_width; x++)
+			{
+				const unsigned char *texel = source + (x_offsets[x] | y_offset) * information.bytes;
+
+				out[y * out_width + x] = pack_texel(convert_texel(information.kind, texel, palette, x, texel), format);
+			}
+		}
+	}
+	free(x_offsets);
+	return TRUE;
+}
+void xgpu_dc_sampler_prepare(struct xgpu_dc_sampler *sampler, const struct xgpu_texture_description *description,
+	const unsigned char *base, const D3DCOLOR *palette)
+{
+	struct format_information information = format_information(description->format);
+	unsigned long index;
+
+	memset(sampler, 0, sizeof(*sampler));
+	sampler->base = base;
+	sampler->palette = palette;
+	sampler->width = description->width;
+	sampler->height = description->height;
+	sampler->pitch = description->pitch;
+	sampler->kind = information.kind;
+	sampler->bytes = information.bytes;
+	sampler->linear = (unsigned char)description->linear;
+	sampler->compressed = (unsigned char)kind_compressed(information.kind);
+	sampler->cached_block = -1;
+	if (!sampler->linear && !sampler->compressed)
+	{
+		struct swizzle_masks masks = swizzle_masks(description->width, description->height, description->depth);
+
+		sampler->mask_x = masks.x;
+		sampler->mask_y = masks.y;
+		for (index = 0; index < 256; index++)
+		{
+			sampler->swizzle_x[index] = spread(masks.x, index);
+			sampler->swizzle_y[index] = spread(masks.y, index);
+		}
+	}
+}
+
+unsigned long xgpu_dc_sampler_fetch(struct xgpu_dc_sampler *sampler, unsigned long x, unsigned long y)
+{
+	x %= sampler->width;
+	y %= sampler->height;
+	if (sampler->compressed)
+	{
+		return dxt_texel(sampler->kind, sampler->base, sampler->width, x, y, &sampler->cached_block,
+			sampler->colors, sampler->alpha);
+	}
+	if (sampler->linear)
+	{
+		const unsigned char *row = sampler->base + y * sampler->pitch;
+
+		return x * sampler->bytes < sampler->pitch ?
+			convert_texel(sampler->kind, row + x * sampler->bytes, sampler->palette, x, row) : 0;
+	}
+	{
+		/* (the tables hold the first 256 of each; past them, spread) */
+		unsigned long x_offset = x < 256 ? sampler->swizzle_x[x] : spread(sampler->mask_x, x);
+		unsigned long y_offset = y < 256 ? sampler->swizzle_y[y] : spread(sampler->mask_y, y);
+		const unsigned char *texel;
+
+		texel = sampler->base + (x_offset | y_offset) * sampler->bytes;
+		return convert_texel(sampler->kind, texel, sampler->palette, x, texel);
+	}
+}
+#else
 static void upload(GLuint texture, GLenum target, const struct xgpu_texture_description *description,
 	const unsigned char *base, const D3DCOLOR *palette, unsigned char channel_order)
 {
@@ -1120,3 +1364,4 @@ void xgpu_texture_cache_begin_frame(void)
 		}
 	}
 }
+#endif /* HALO_DREAMCAST */

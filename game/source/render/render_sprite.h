@@ -119,4 +119,73 @@ void build_sprite_rotational(
 	real_argb_color const *color,
 	real fade);
 
+/* port: (phase PSK, build.py --particle-native: an internal note/) a sprite
+to build, as particle_systems.c would have called build_sprite_rotational
+(mode BUILD_SPRITE_RECORD_ROTATIONAL) or build_sprite (mode its mode) with
+these arguments; built in order by build_sprite_records: the same vertices,
+counts and centroid */
+enum
+{
+	BUILD_SPRITE_RECORD_ROTATIONAL = -1,
+};
+
+struct build_sprite_record
+{
+	struct build_sprite_data *data;
+	real_point3d origin;
+	real_vector3d axis;
+	real rotation;
+	real scale;
+	real fade;
+	real_argb_color color;
+	short sequence_index;
+	short sprite_index;
+	short mode;
+	short flags;
+};
+
+void build_sprite_records(
+	struct build_sprite_record const *records,
+	short count);
+
+/* port: (phase PX, build.py --px-particles: an internal note) a
+particle's normal sprite's view-independent part (build_sprite_px_make, once
+a frame), built in a view by build_sprite_px: build_sprite's vertices, counts
+and centroid for a normal sprite in world space (bitmap NULL: build_sprite
+makes nothing) */
+struct build_sprite_px
+{
+	struct bitmap_data *bitmap;
+	real bounds_x0, bounds_x1, bounds_y0, bounds_y1;
+	real corner_x[4], corner_y[4];
+	pixel32 pixel;
+};
+void build_sprite_px_make(
+	struct build_sprite_data const *data,
+	struct build_sprite_px *px,
+	short sequence_index,
+	short sprite_index,
+	real rotation,
+	real_argb_color const *color,
+	real fade,
+	unsigned long flags);
+void build_sprite_px(
+	struct build_sprite_data *data,
+	struct build_sprite_px const *px,
+	real_point3d const *untransformed_origin,
+	real scale);
+void build_sprite_px_check(
+	struct build_sprite_data *data,
+	struct build_sprite_px const *px,
+	real_point3d const *px_origin,
+	short sequence_index,
+	short sprite_index,
+	real_point3d const *origin,
+	real_vector3d const *direction,
+	real rotation,
+	real scale,
+	real_argb_color const *color,
+	real fade,
+	unsigned long flags);
+
 #endif // __RENDER_SPRITE_H

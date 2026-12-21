@@ -854,6 +854,11 @@ static void get_shake_matrix(
 {
 	real_vector3d direction;
 
+#if defined(HALO_DC_FIGHT_SKIP) && (HALO_DC_FIGHT_SKIP & 16)
+	/* port: PROBE (build.py --fight-skip 16, phase N40): no shake, to size it */
+	rotation = 0.0f;
+	translation = 0.0f;
+#endif
 	if (rotation != 0.0f)
 	{
 		seed_random_direction3d(

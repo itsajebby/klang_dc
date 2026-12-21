@@ -286,6 +286,10 @@ static boolean texture_cache_start_loading_bitmap(
 	boolean block);
 static boolean texture_cache_bitmap_valid(
 	struct bitmap_data *bitmap);
+#ifdef HALO_DREAMCAST
+static D3DBaseTexture *texture_cache_converted_hardware_format(
+	struct bitmap_data *bitmap);
+#endif
 
 /* ---------- globals */
 
@@ -815,6 +819,17 @@ static boolean texture_cache_start_loading_bitmap(
 	size = rasterizer_xbox_bitmap_get_pixel_data_size(bitmap);
 
 	size = MAX(size, bitmap->pixels_size);
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast reads a bitmap's Xbox texels only when the map's
+	container lacks it (texture_cache_converted_hardware_format), into a
+	small cache: said, as it should be rare */
+	{
+		void platform_log(char const *format, ...);
+
+		platform_log("texture cache: %s (%ld bytes) read as Xbox texels: not in the map's container",
+			tag_get_name(bitmap->tag_index), size);
+	}
+#endif
 	cache_block_index = lruv_block_new(
 		xbox_texture_cache_globals.cache,
 		size);
@@ -988,6 +1003,95 @@ void texture_cache_debug_render(
 	return;
 }
 
+#if defined(HALO_DC_ONE_PROGRAM) || defined(HALO_DC_CTL_SCREEN)
+/* port: (phase LUI; phase CTL's Controller Setup pictures too) a bitmap of a tag that only the map's container has (the converter's --live-header: Dreamcast
+Live's title, SYSTEM LINK GAMES' header tag's bitmap 1): a copy of the tag's BITMAP's description, standing for its
+bitmap BITMAP_INDEX, which the converted path below resolves; NULL when the container has no such record (a map from
+before the switch), so that it is never read from the cache file */
+static struct bitmap_data texture_cache_port_extra;
+static long texture_cache_port_extra_index;
+
+struct bitmap_data *texture_cache_port_converted_extra(
+	struct bitmap_data const *bitmap,
+	long bitmap_index)
+{
+	extern D3DBaseTexture *halo_dc_converted_bitmap_header(long tag_index, long bitmap_index);
+
+	if (!bitmap || bitmap->tag_index == NONE || !halo_dc_converted_bitmap_header(bitmap->tag_index, bitmap_index))
+	{
+		return NULL;
+	}
+	texture_cache_port_extra = *bitmap;
+	texture_cache_port_extra_index = bitmap_index;
+	return &texture_cache_port_extra;
+}
+#endif
+
+#ifdef HALO_DREAMCAST
+/* port: a bitmap of the map's container (maps/<map>.dcm, the offline map
+converter's PVR textures) is always resident: it has a header of the
+device's, described here once, and none of its Xbox texels are read. The
+device loads its texture into video memory when it is drawn, and frees it
+when it has not been drawn for a while (dreamcast/src/dc_xbox_pvr.c). Its
+Data is any address but 0 (the header's own): the device knows the header. */
+static D3DBaseTexture *texture_cache_converted_hardware_format(
+	struct bitmap_data *bitmap)
+{
+	extern D3DBaseTexture *halo_dc_converted_bitmap_header(long tag_index, long bitmap_index);
+	struct bitmap_group *bitmap_group;
+	long bitmap_index;
+	D3DBaseTexture *texture;
+
+	if (bitmap->tag_index == NONE)
+	{
+		return NULL;
+	}
+#if defined(HALO_DC_ONE_PROGRAM) || defined(HALO_DC_CTL_SCREEN)
+	/* port: (phase LUI) the stand-in for a bitmap only the converter made (texture_cache_port_converted_extra) */
+	if (bitmap == &texture_cache_port_extra)
+	{
+		bitmap_index = texture_cache_port_extra_index;
+	}
+	else
+#endif
+	{
+		bitmap_group = bitmap_group_get(bitmap->tag_index);
+		bitmap_index = bitmap - (struct bitmap_data *)bitmap_group->bitmaps.address;
+		if (bitmap_index < 0 || bitmap_index >= bitmap_group->bitmaps.count)
+		{
+			return NULL;
+		}
+	}
+	texture = halo_dc_converted_bitmap_header(bitmap->tag_index, bitmap_index);
+	if (texture && !texture->Common)
+	{
+		byte *base_address = bitmap->base_address;
+
+		bitmap->base_address = NULL;
+		texture_cache_initialize_hardware_format(bitmap, texture);
+		bitmap->base_address = base_address;
+		texture->Data = (DWORD)((unsigned long)texture & 0x1FFFFFFFUL);
+	}
+
+	return texture;
+}
+#endif
+
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): _texture_cache_bitmap_get_hardware_format's time, inclusive (dc_bench.c's hitch, slot 13) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void *_texture_cache_bitmap_get_hardware_format_untimed(struct bitmap_data *bitmap, boolean block, boolean load);
+void *_texture_cache_bitmap_get_hardware_format(struct bitmap_data *bitmap, boolean block, boolean load)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(13);
+	void *probe_r = _texture_cache_bitmap_get_hardware_format_untimed(bitmap, block, load);
+
+	halo_dc_probe_part_end(13, probe_t);
+	return probe_r;
+}
+#define _texture_cache_bitmap_get_hardware_format _texture_cache_bitmap_get_hardware_format_untimed
+#endif
 void *_texture_cache_bitmap_get_hardware_format(
 	struct bitmap_data *bitmap,
 	boolean block,
@@ -999,6 +1103,17 @@ void *_texture_cache_bitmap_get_hardware_format(
 		"c:\\halo\\SOURCE\\cache\\xbox_texture_cache.c",
 		210,
 		load || !block);
+#ifdef HALO_DREAMCAST
+	/* port: a converted bitmap's header (above) */
+	if (TEST_FLAG(bitmap->flags, _bitmap_cached_bit))
+	{
+		hardware_format = texture_cache_converted_hardware_format(bitmap);
+		if (hardware_format)
+		{
+			return hardware_format;
+		}
+	}
+#endif
 	if (TEST_FLAG(bitmap->flags, _bitmap_cached_bit))
 	{
 		/* port: a cache block that isn't this bitmap's (a map's stale index)
@@ -1103,3 +1218,6 @@ void *_texture_cache_bitmap_get_hardware_format(
 
 	return hardware_format;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef _texture_cache_bitmap_get_hardware_format
+#endif

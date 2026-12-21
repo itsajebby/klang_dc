@@ -714,7 +714,12 @@ static long hs_parse_cond_recursive(
 			long condition_expression_index = hs_syntax_get(expression_index)->data;
 			struct hs_syntax_node *condition_expression = hs_syntax_get(condition_expression_index);
 
-			if (condition_expression->next_node_index != NONE)
+			/* port: the Xbox's code (D11: the Xbox's cond clause check; an internal note) */
+			/* BUG (preserved for exact matching): January tests the logical negation of the
+			 * result index against NONE, which is never true, so a clause without a result is
+			 * not rejected here.  A corrected build tests
+			 * condition_expression->next_node_index != NONE. */
+			if (!condition_expression->next_node_index != NONE)
 			{
 				long if_then_expression_index = datum_new(hs_syntax_data);
 				long then_value_expression_index = datum_new(hs_syntax_data);

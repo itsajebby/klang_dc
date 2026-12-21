@@ -317,12 +317,32 @@ symbols in this file:
 #include "render/render_debug.h"
 #include "saved games/game_state.h"
 #include "tag_files/tag_groups.h"
+#ifdef HALO_DREAMCAST
+/* port: the native rasterizer paths, tried before the Xbox's
+(dreamcast/src/dc_xbox_native.c, an internal note) */
+#include "dc_xbox_native.h"
+#include "dc_pvr.h"
+#include "dc_bench.h"
+#ifdef HALO_DC_EFFECTS_CENSUS
+#include "dc_effects_census.h" /* port: DIAGNOSTIC, the effects line by class */
+#endif
+/* port: the bench's objects line, a model's begin to its end when it is
+drawn as part of the render preparation (not inside the sky's pass, which is
+effects): the line it was claimed from, or -1 */
+static int dc_model_bench_line = -1;
+#endif
 
 /* ---------- constants */
 
 enum
 {
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast's debug model drawing keeps 256 vertices (2048
+	took 128 KB); more are not drawn, as the count's bound already has it */
+	MAXIMUM_RASTERIZER_DEBUG_MODEL_VERTICES = 256,
+#else
 	MAXIMUM_RASTERIZER_DEBUG_MODEL_VERTICES = 2048,
+#endif
 	MAXIMUM_RASTERIZER_DEBUG_MODEL_VERTEX_REFERENCES = 12,
 };
 
@@ -617,10 +637,25 @@ struct rasterizer_debug_options rasterizer_debug_options =
 	2, /* draw_environment */
 	TRUE, /* draw_environment_lightmaps */
 	TRUE, /* draw_environment_shadows */
+	/* port: a Dreamcast rendering decision: no dynamic lights drawn on the
+	structure (a muzzle flash's, a plasma bolt's, an explosion's), diffuse
+	or specular. Each is a pass of the device over the lit material, every
+	vertex of the material shaded through the light: firing from a Warthog
+	over Blood Gulch's ground, one draw of 230 to 280 ms in Flycast. The
+	models keep their lights. The script globals turn them on (the log, the project log,
+	"Rendering on the Dreamcast") */
+#ifdef HALO_DREAMCAST
+	FALSE, /* draw_environment_diffuse_lights */
+#else
 	TRUE, /* draw_environment_diffuse_lights */
+#endif
 	TRUE, /* draw_environment_textures */
 	TRUE, /* draw_environment_decals */
+#ifdef HALO_DREAMCAST
+	FALSE, /* draw_environment_specular_lights */
+#else
 	TRUE, /* draw_environment_specular_lights */
+#endif
 	TRUE, /* draw_environment_specular_lightmaps */
 	TRUE, /* draw_environment_reflection_lightmap_masks */
 	TRUE, /* draw_environment_reflection_mirrors */
@@ -708,6 +743,20 @@ boolean rasterizer_initialize(
 		"c:\\halo\\SOURCE\\rasterizer\\rasterizer.c",
 		289,
 		global_rasterizer_model_ambient_reflection_tint);
+#ifdef HALO_DREAMCAST
+	/* port: the objects' shadows off on the Dreamcast: each is the model
+	drawn again into a texture of the game's own, a render target the PVR
+	path doesn't keep (dc_xbox_pvr.c drops the draws), then laid on the
+	ground from it: the models skinned and lit a second time for nothing
+	seen. 15 players more: 70.9 ms a frame to 67.8 in Flycast. Blob or
+	modifier-volume shadows come in phase 5 (the project plan section 3; the log,
+	the project log, "Rendering on the Dreamcast"); the script global render_shadows turns them on */
+	{
+		extern boolean render_shadows; /* render_objects.c */
+
+		render_shadows = FALSE;
+	}
+#endif
 	return _rasterizer_initialize();
 }
 
@@ -840,11 +889,29 @@ void rasterizer_dynamic_vertices_delete(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): rasterizer_decal_vertices_new's time, inclusive (dc_bench.c's hitch, slot 11) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static long rasterizer_decal_vertices_new_untimed(long size);
+long rasterizer_decal_vertices_new(long size)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(11);
+	long probe_r = rasterizer_decal_vertices_new_untimed(size);
+
+	halo_dc_probe_part_end(11, probe_t);
+	return probe_r;
+}
+#define rasterizer_decal_vertices_new rasterizer_decal_vertices_new_untimed
+#endif
 long rasterizer_decal_vertices_new(
 	long size)
 {
 	return _rasterizer_decal_vertices_new(size);
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef rasterizer_decal_vertices_new
+#endif
 
 void rasterizer_decal_vertices_delete(
 	long decal_vertex_buffer_index)
@@ -894,19 +961,54 @@ void rasterizer_debug_immediate_linestrip_screenspace(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): rasterizer_decal_vertices_lock's time, inclusive (dc_bench.c's hitch, slot 14) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void *rasterizer_decal_vertices_lock_untimed(short cache_index, unsigned long cache_size);
+void *rasterizer_decal_vertices_lock(short cache_index, unsigned long cache_size)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(14);
+	void *probe_r = rasterizer_decal_vertices_lock_untimed(cache_index, cache_size);
+
+	halo_dc_probe_part_end(14, probe_t);
+	return probe_r;
+}
+#define rasterizer_decal_vertices_lock rasterizer_decal_vertices_lock_untimed
+#endif
 void *rasterizer_decal_vertices_lock(
 	short cache_index,
 	unsigned long cache_size)
 {
 	return _rasterizer_decal_vertices_lock(cache_index, cache_size);
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef rasterizer_decal_vertices_lock
+#endif
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): rasterizer_decal_vertices_unlock's time, inclusive (dc_bench.c's hitch, slot 15) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void rasterizer_decal_vertices_unlock_untimed(void);
+void rasterizer_decal_vertices_unlock(void)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(15);
+
+	rasterizer_decal_vertices_unlock_untimed();
+	halo_dc_probe_part_end(15, probe_t);
+}
+#define rasterizer_decal_vertices_unlock rasterizer_decal_vertices_unlock_untimed
+#endif
 void rasterizer_decal_vertices_unlock(
 	void)
 {
 	_rasterizer_decal_vertices_unlock();
 	return;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef rasterizer_decal_vertices_unlock
+#endif
 
 void rasterizer_widget_end(
 	void)
@@ -1079,10 +1181,30 @@ void rasterizer_hud_motion_sensor_blip_end(
 	return;
 }
 
+#if defined(HALO_DC_MIP_DROP) || defined(HALO_DC_MIP_DROP_AB) || defined(HALO_DC_FP_MIP_BIAS)
+/* port: (phase N82, build.py --mip-drop-3-4) a first-person model's draws, its begin to its end: the textures they
+bind keep their largest mip level (dreamcast/src/dc_xbox_pvr.c). The bit is
+rasterizer_transparent_geometry.c's _rasterizer_geometry_first_person_bit */
+#include "rasterizer/rasterizer_model_types.h" /* (the begin's parameters) */
+extern int dc_xbox_pvr_first_person;
+#define DC_MIP_DROP_FIRST_PERSON_BIT 7
+#endif
+
 void rasterizer_model_begin(
 	struct rasterizer_model_begin_parameters const *parameters,
 	boolean is_dynamic)
 {
+#ifdef HALO_DREAMCAST
+	/* port: (the bench's objects line, to rasterizer_model_end) */
+	dc_model_bench_line = dc_bench_line_claim(DC_BENCH_LINE_PREP, DC_BENCH_LINE_OBJECTS);
+#if defined(HALO_DC_MIP_DROP) || defined(HALO_DC_MIP_DROP_AB) || defined(HALO_DC_FP_MIP_BIAS)
+	dc_xbox_pvr_first_person = TEST_FLAG(parameters->geometry_flags, DC_MIP_DROP_FIRST_PERSON_BIT) != 0;
+#endif
+	/* port: the native path takes the model when it can; its parts that it
+	cannot take make the Xbox's state then (dc_native_model_draw) */
+	if (dc_native_models_enabled && dc_native_model_begin(parameters, is_dynamic))
+		return;
+#endif
 	_rasterizer_model_begin(parameters, is_dynamic);
 	return;
 }
@@ -1096,6 +1218,20 @@ void rasterizer_model_draw(
 	struct vertex_buffer const *vertex_buffer,
 	long dynamic_vertex_buffer_index)
 {
+#ifdef HALO_DREAMCAST
+	/* port: the native path first; FALSE is a part for the Xbox's */
+	if (dc_native_model_draw(
+		shader,
+		shader_permutation_index,
+		triangle_buffer,
+		dynamic_triangle_buffer_index,
+		triangle_count,
+		vertex_buffer,
+		dynamic_vertex_buffer_index))
+	{
+		return;
+	}
+#endif
 	_rasterizer_model_draw(
 		shader,
 		shader_permutation_index,
@@ -1118,6 +1254,10 @@ void rasterizer_model_transparent_geometry_submit(
 	real_point3d const *centroid,
 	struct render_sort_filth *sort_filth)
 {
+#ifdef HALO_DREAMCAST
+	/* port: the Xbox's model state, if the native path took the model */
+	dc_native_model_xbox_begin();
+#endif
 	_rasterizer_model_transparent_geometry_submit(
 		shader,
 		shader_permutation_index,
@@ -1134,7 +1274,26 @@ void rasterizer_model_transparent_geometry_submit(
 void rasterizer_model_end(
 	void)
 {
+#ifdef HALO_DREAMCAST
+	/* port: (the bench's objects line, from rasterizer_model_begin) */
+	int bench_line = dc_model_bench_line;
+
+	dc_model_bench_line = -1;
+#if defined(HALO_DC_MIP_DROP) || defined(HALO_DC_MIP_DROP_AB) || defined(HALO_DC_FP_MIP_BIAS)
+	dc_xbox_pvr_first_person = 0;
+#endif
+	/* port: a model the native path drew wholly has nothing of the Xbox's
+	to end */
+	if (dc_native_model_end())
+	{
+		dc_bench_line_leave(bench_line);
+		return;
+	}
+#endif
 	_rasterizer_model_end();
+#ifdef HALO_DREAMCAST
+	dc_bench_line_leave(bench_line);
+#endif
 	return;
 }
 
@@ -1142,12 +1301,18 @@ void rasterizer_models_end(
 	void)
 {
 	_rasterizer_models_end();
+	/* port: the sky's draws are over (rasterizer_models_begin) */
+	dc_pvr_sky(FALSE);
 	return;
 }
 
 void rasterizer_environment_lightmaps_begin(
 	void)
 {
+#ifdef HALO_DREAMCAST
+	/* port: the native structure path's pass begins */
+	dc_native_environment_lightmaps_begin();
+#endif
 	_rasterizer_environment_lightmaps_begin();
 	return;
 }
@@ -1155,6 +1320,10 @@ void rasterizer_environment_lightmaps_begin(
 void rasterizer_environment_lightmap_begin(
 	struct bitmap_data const *lightmap_bitmap)
 {
+#ifdef HALO_DREAMCAST
+	/* port: the native structure path draws with the lightmap too */
+	dc_native_environment_lightmap_begin(lightmap_bitmap);
+#endif
 	_rasterizer_environment_lightmap_begin(lightmap_bitmap);
 	return;
 }
@@ -1167,6 +1336,15 @@ void rasterizer_environment_lightmap_draw(
 	long triangle_count,
 	struct vertex_buffer const *vertex_buffer)
 {
+#ifdef HALO_DREAMCAST
+	/* port: the native path first (its strips, culled by surface); FALSE is
+	a material for the Xbox's */
+	if (dc_native_environment_lightmap_draw(shader, bitmap_index, dynamic_triangle_buffer_index, first_triangle_index,
+		triangle_count, vertex_buffer))
+	{
+		return;
+	}
+#endif
 	_rasterizer_environment_lightmap_draw(shader, bitmap_index, dynamic_triangle_buffer_index, first_triangle_index, triangle_count, vertex_buffer);
 	return;
 }
@@ -1181,6 +1359,10 @@ void rasterizer_environment_lightmap_end(
 void rasterizer_environment_lightmaps_end(
 	void)
 {
+#ifdef HALO_DREAMCAST
+	/* port: the native structure path's pass ends (its batch drawn) */
+	dc_native_environment_lightmaps_end();
+#endif
 	_rasterizer_environment_lightmaps_end();
 	return;
 }
@@ -1221,6 +1403,10 @@ void rasterizer_environment_diffuse_light_draw(
 	long triangle_count,
 	struct vertex_buffer const *vertex_buffer)
 {
+	/* port: its switch honoured here too (only the light's begin read it, so
+	switched off its triangles were drawn with the last state) */
+	if (!rasterizer_debug_options.draw_environment_diffuse_lights)
+		return;
 	_rasterizer_environment_diffuse_light_draw(shader, bitmap_index, dynamic_triangle_buffer_index, first_triangle_index, triangle_count, vertex_buffer);
 	return;
 }
@@ -1323,6 +1509,13 @@ void rasterizer_environment_diffuse_texture_draw(
 	long triangle_count,
 	struct vertex_buffer const *vertex_buffer)
 {
+#ifdef HALO_DREAMCAST
+	/* port: a material the native path drew has its diffuse pass drawn */
+	if (dc_native_environment_diffuse_texture_draw(vertex_buffer))
+	{
+		return;
+	}
+#endif
 	_rasterizer_environment_diffuse_texture_draw(shader, bitmap_index, dynamic_triangle_buffer_index, first_triangle_index, triangle_count, vertex_buffer);
 	return;
 }
@@ -1363,6 +1556,9 @@ void rasterizer_environment_specular_light_draw(
 	long triangle_count,
 	struct vertex_buffer const *vertex_buffer)
 {
+	/* port: (as the diffuse lights': its switch honoured) */
+	if (!rasterizer_debug_options.draw_environment_specular_lights)
+		return;
 	_rasterizer_environment_specular_light_draw(shader, bitmap_index, dynamic_triangle_buffer_index, first_triangle_index, triangle_count, vertex_buffer);
 	return;
 }
@@ -1469,6 +1665,12 @@ void rasterizer_environment_reflection_draw(
 	long triangle_count,
 	struct vertex_buffer const *vertex_buffer)
 {
+#ifdef HALO_DREAMCAST
+	/* port: a material the native path drew has its reflection drawn there,
+	its mask folded in */
+	if (dc_native_environment_reflection_draw(shader, bitmap_index, triangle_count, vertex_buffer))
+		return;
+#endif
 	_rasterizer_environment_reflection_draw(shader, bitmap_index, dynamic_triangle_buffer_index, first_triangle_index, triangle_count, vertex_buffer);
 	return;
 }
@@ -1539,6 +1741,12 @@ void rasterizer_environment_reflection_lightmap_mask_draw(
 	long triangle_count,
 	struct vertex_buffer const *vertex_buffer)
 {
+#ifdef HALO_DREAMCAST
+	/* port: a material the native path drew has its mask folded into its
+	reflection (the PVR's framebuffer has no alpha to mask with) */
+	if (dc_native_environment_reflection_mask_draw(vertex_buffer))
+		return;
+#endif
 	_rasterizer_environment_reflection_lightmap_mask_draw(shader, bitmap_index, dynamic_triangle_buffer_index, first_triangle_index, triangle_count, vertex_buffer);
 	return;
 }
@@ -1639,11 +1847,18 @@ void rasterizer_widget_submit(
 	real_point3d const *centroid,
 	rasterizer_widget_render_proc render_proc)
 {
+#ifdef HALO_DC_EFFECTS_CENSUS
+	/* port: DIAGNOSTIC, a widget's transparent group is the widgets' class */
+	int census_class = dc_effects_census_enter(DC_EFFECTS_CENSUS_WIDGETS);
+#endif
 	_rasterizer_widget_submit(
 		object_index,
 		widget_index,
 		centroid,
 		render_proc);
+#ifdef HALO_DC_EFFECTS_CENSUS
+	dc_effects_census_enter(census_class);
+#endif
 	return;
 }
 
@@ -1755,6 +1970,14 @@ void rasterizer_environment_fog_draw(
 	long triangle_count,
 	struct vertex_buffer const *vertex_buffer)
 {
+#ifdef HALO_DREAMCAST
+	/* port: a material the native path drew has its atmospheric fog drawn
+	there too */
+	if (dc_native_environment_fog_draw(shader, triangle_count, vertex_buffer))
+	{
+		return;
+	}
+#endif
 	_rasterizer_environment_fog_draw(shader, bitmap_index, dynamic_triangle_buffer_index, first_triangle_index, triangle_count, vertex_buffer);
 	return;
 }
@@ -1809,7 +2032,12 @@ void rasterizer_models_begin(
 	struct collision_result collision;
 	real_vector3d vector;
 
-	if (!skip_obscurer_test)
+	/* port: the obscurer (the object straight ahead of the camera, up to
+	10,000 world units) is read only by rasterizer_debug_model_vertices, and
+	only while rasterizer_debug_model_vertices_enabled: its ray, cast once a
+	view, is cast only then. The ray changes nothing else (the collision
+	log's counters, which are a debug display's) */
+	if (!skip_obscurer_test && rasterizer_debug_model_vertices_enabled)
 	{
 		match_assert(
 			"c:\\halo\\SOURCE\\rasterizer\\rasterizer.c",
@@ -1839,6 +2067,9 @@ void rasterizer_models_begin(
 		rasterizer_model_obscurer_object_index = NONE;
 	}
 	_rasterizer_models_begin(skip_obscurer_test);
+	/* port: render_sky alone skips the obscurer test: the PVR keeps the
+	sky's draws in order, under the scene (dc_pvr.c) */
+	dc_pvr_sky(skip_obscurer_test);
 	return;
 }
 

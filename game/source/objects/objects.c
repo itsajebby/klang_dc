@@ -53,6 +53,133 @@ OBJECTS.C
 #include "sound/game_sound.h"
 #include "structures/structure_bsp_definitions.h"
 #include "units/units.h"
+/* port: a parked vehicle's node matrices kept (build.py --parked-nodes, or
+a window of --parked-nodes-ab: an internal note) */
+#if defined(HALO_DC_PARKED_NODES) || defined(HALO_DC_PARKED_NODES_AB)
+#include "units/vehicles.h"
+#include "dc_bench.h"
+#define PARKED_NODES_BUILT 1
+#ifdef HALO_DC_PARKED_NODES
+#define PARKED_NODES 1
+#else
+#define PARKED_NODES DC_AB2(DC_AB2_PARKED_NODES)
+#endif
+#endif
+/* port: (phase N107, build.py --still-nodes, or the window of --still-nodes-ab) a still object's node matrices
+kept: see still_nodes_kept below */
+#if defined(HALO_DC_STILL_NODES) || defined(HALO_DC_STILL_NODES_AB)
+#include "dc_bench.h"
+#define STILL_NODES_BUILT 1
+#ifdef HALO_DC_STILL_NODES
+#define STILL_NODES 1
+#else
+#define STILL_NODES DC_AB3(DC_AB3_STILL_NODES)
+#endif
+static void still_nodes_forget_all(void);
+#endif
+/* port: phase FS's FT (build.py --still-fixtures, or the window of --still-fixtures-ab;
+an internal note): a light fixture whose power and position sit at their groups' values and
+whose device has no function modes runs no type update and no device export each tick, only the object's own export.
+device_update writes nothing then, light_fixture_update writes nothing, and device_export_function_values writes nothing when every mode
+is none, so the tick computes the same. --still-fixtures-check runs them anyway and compares the whole datum */
+#if defined(HALO_DC_STILL_FIXTURES) || defined(HALO_DC_STILL_FIXTURES_AB) || defined(HALO_DC_STILL_FIXTURES_CHECK)
+#include "dc_bench.h"
+#include "devices/devices.h"
+#include "devices/device_definitions.h"
+#define STILL_FIXTURES_BUILT 1
+#if defined(HALO_DC_STILL_FIXTURES) || defined(HALO_DC_STILL_FIXTURES_CHECK)
+#define STILL_FIXTURES 1
+#else
+#define STILL_FIXTURES DC_AB3(DC_AB3_STILL_FIXTURES)
+#endif
+
+static boolean still_fixture(
+	long object_index,
+	struct object_datum const *object)
+{
+	struct device_datum const *device;
+	struct device_definition const *definition;
+	short i;
+
+	if (object->object.type != _object_type_light_fixture)
+		return FALSE;
+#ifdef HALO_DC_STILL_FIXTURES_CHECK
+	{
+		static unsigned long seen;
+
+		if (++seen % 256 == 0)
+			printf("halo: still-fixtures: %lu fixture updates\n", seen);
+	}
+#endif
+	device = (struct device_datum const *)object;
+	/* (every placed device has its groups: a placement's own, or a runtime one of its own; device_update
+	writes nothing while its power and position sit at their groups' values, unmoving, with no delay counted) */
+	if (device->device.power_velocity != 0.0f || device->device.position_velocity != 0.0f ||
+		device->device.delay_ticks != 0)
+		return FALSE;
+	if (device->device.power_group_index != NONE &&
+		device_group_get_value(device->device.power_group_index) != device->device.power)
+		return FALSE;
+	if (device->device.position_group_index != NONE &&
+		device_group_get_value(device->device.position_group_index) != device->device.position)
+		return FALSE;
+	definition = (struct device_definition const *)object_definition_get(object->definition_index);
+	for (i = 0; i < NUMBEROF(definition->device.function_modes); i++)
+	{
+		if (definition->device.function_modes[i] != 0)
+			return FALSE;
+	}
+	(void)object_index;
+	return TRUE;
+}
+
+#ifdef HALO_DC_STILL_FIXTURES_CHECK
+static unsigned long still_fixtures_checked, still_fixtures_differ;
+
+/* FT's path (the object's own export) and the full one (the type update and every part's export) run from the same
+datum; the two results compared, and the full one kept */
+static void still_fixture_check(
+	long object_index)
+{
+	static byte before[0x800], short_path[0x800];
+	struct object_header_datum *header = object_header_get(object_index);
+	byte *datum = (byte *)object_get(object_index);
+	long size = header->data_size < (long)sizeof(before) ? header->data_size : (long)sizeof(before);
+
+	if (header->data_size > (long)sizeof(before))
+		still_fixtures_differ++; /* (not all of it compared: counted as a difference) */
+
+	csmemcpy(before, datum, size);
+	object_export_function_values(object_index);
+	csmemcpy(short_path, datum, size);
+	csmemcpy(datum, before, size);
+	object_type_update(object_index);
+	object_type_export_function_values(object_index);
+	still_fixtures_checked++;
+	if (csmemcmp(short_path, datum, size))
+		still_fixtures_differ++;
+	if (still_fixtures_checked % 256 == 0)
+		printf("halo: still-fixtures: %lu checked, %lu differ\n", still_fixtures_checked, still_fixtures_differ);
+}
+#endif
+#endif
+#if defined(HALO_DC_TOUCH_MARKS)
+/* port: (phase W, build.py --touch-marks) a byte an object slot, set by every getter and by the raw sites that
+write a block (objects.h, DC_OBJECT_TOUCH); cleared by dc_resting.c at a resting record and at a skip */
+unsigned char dc_object_touched[DC_OBJECT_TOUCH_SLOTS];
+#endif
+/* port: phase LDB's LD1 (build.py --inert-fixtures: device_light_fixtures.c) */
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h"
+#endif
+#ifdef DC_INERT_FIXTURES_BUILT
+boolean light_fixture_port_asleep(long object_index);
+void light_fixture_port_updated(long object_index);
+#endif
+/* port: phase N23's tick kernels (build.py --tick-kernels: dc_node_kernel.h) */
+#include "dc_node_kernel.h"
+/* port: phase N39's resting objects (build.py --resting-skip: dc_resting.c) */
+#include "dc_resting.h"
 /* port: object_bounds_cache.c's */
 void object_bounds_cache_update(long object_index, real_point3d const *center, real radius);
 /* port: port/linux/game/first_person_legs.c's */
@@ -64,6 +191,27 @@ void first_person_legs_reset(void);
 /* ---------- macros */
 
 #define MAXIMUM_DUMPS 1024
+
+#ifdef HALO_DC_PHASE_TIMERS
+/* port: PROBE (phase N5's levers; --phase-timers): per object type, node
+matrices computed (by any caller), reconnects to the map with no parent,
+those whose sphere and cluster are the ones it left, and the reconnects'
+cluster partition time in us (dc_phase_timers.c prints them) */
+unsigned long halo_dc_object_counts[NUMBER_OF_OBJECT_TYPES][4];
+/* (object_compute_node_matrices's parts, us, by type: the decode, the
+overlays, the type's preprocess, the interpolation, the node walk) */
+unsigned long halo_dc_node_parts[NUMBER_OF_OBJECT_TYPES][5];
+#define NODE_PART(part) \
+	do { unsigned long long node_now = dc_bench_now(); \
+		halo_dc_node_parts[object->object.type][part] += (unsigned long)(node_now - node_clock); node_clock = node_now; } while (0)
+unsigned long long dc_bench_now(void);
+static long probe_disconnected = NONE;
+static real_point3d probe_center;
+static real probe_radius;
+static short probe_cluster;
+#else
+#define NODE_PART(part) do { } while (0)
+#endif
 
 /* port: the garbage collection (objects_garbage_collection). With many
 players spread over a level and many bodies (co-op's extra enemies), every
@@ -91,7 +239,17 @@ index, which reads no function: 0 */
 (object)->object.outgoing_function_values[(index)-NUMBER_OF_INCOMING_OBJECT_FUNCTIONS-1] : \
 (object)->object.incoming_function_values[(index)-1])
 
+#ifdef HALO_DC_PROBE_STATIC_LOOKS
+/* port: PROBE (phase G2, build.py --probe-define HALO_DC_PROBE_STATIC_LOOKS; never a play build): a scenery's or a
+light fixture's look as if the game's time stood at 0 (its automatic animation, overlays and functions at their
+first values): what a converter switch making them static would buy (N39's skip takes them; dc_resting.c) */
+#define STATIC_LOOK(datum) ((datum)->object.type == _object_type_scenery || \
+	(datum)->object.type == _object_type_light_fixture)
+#define OBJECT_FRAME_INDEX_GET(object_index) ((object_index) + \
+	(STATIC_LOOK(object_peek(object_index)) ? 0 : game_time_get()))
+#else
 #define OBJECT_FRAME_INDEX_GET(object_index) ((object_index) + game_time_get())
+#endif
 
 /* ---------- structures */
 
@@ -274,6 +432,8 @@ void *object_try_and_get_and_verify_type(
 		if (TEST_FLAG(valid_type_flags, header->type))
 		{
 			result = header->datum;
+			DC_OBJECT_TOUCH(object_index); /* port: (phase W) the touch mark */
+			DC_TOUCH(object_index); /* port: PROBE (N107) */
 		}
 	}
 
@@ -285,6 +445,8 @@ void *object_get_and_verify_type(
 	unsigned long valid_type_flags)
 {
 	struct object_datum *result = object_header_get(object_index)->datum;
+	DC_OBJECT_TOUCH(object_index); /* port: (phase W) the touch mark */
+	DC_TOUCH(object_index); /* port: PROBE (N107) */
 
 	match_vassert(
 		"c:\\halo\\SOURCE\\objects\\objects.c",
@@ -344,6 +506,8 @@ void *object_iterator_next(
 			{
 				iterator->index = index;
 				result = header->datum;
+				DC_OBJECT_TOUCH(index); /* port: (phase W) the touch mark */
+				DC_TOUCH(index); /* port: PROBE (N107) */
 				break;
 			}
 		}
@@ -354,15 +518,46 @@ void *object_iterator_next(
 	return result;
 }
 
+#if defined(HALO_DC_TOUCH_PEEK) || defined(HALO_DC_ENGINE_ITEM_PEEK) || defined(HALO_DC_TICK_AB)
+/* port: (phase N107, the probe's --touch-peek; phase OB-TICK's GE-L, --engine-item-peek) object_iterator_next without the touch mark, for a reader
+audited as reading only */
+void *object_iterator_next_peek(
+	struct object_iterator *iterator)
+{
+	short abs_index = iterator->absolute_index;
+	struct object_header_datum *header = (struct object_header_datum *)((char*)object_header_data->data + sizeof(struct object_header_datum) * abs_index);
+	void *result = NULL;
+
+	while (abs_index<object_header_data->count)
+	{
+		long index = DATUM_INDEX_NEW(abs_index++, header->identifier);
+		if (header->identifier)
+		{
+			if ((iterator->flags&header->flags)==iterator->flags &&
+				TEST_FLAG(iterator->type_flags, header->type))
+			{
+				iterator->index = index;
+				result = header->datum;
+				break;
+			}
+		}
+		++header;
+	}
+	iterator->absolute_index = abs_index;
+
+	return result;
+}
+#endif
+
 long object_get_ultimate_parent(
 	long object_index)
 {
 	long result = NONE;
-	struct object_datum *object;
+	struct object_datum const *object; /* port: (phase W) const */
 	for (;object_index!=NONE; object_index = object->object.parent_object_index)
 	{
 		result = object_index;
-		object = object_get(object_index);
+		object = object_peek(object_index); /* port: (phase W) reads */
 	}
 
 	return result;
@@ -397,6 +592,21 @@ void objects_fix_for_deleted_object(
 	struct object_iterator iterator;
 	object_iterator_new(&iterator, _object_mask_all, 0);
 
+#if defined(HALO_DC_TOUCH_PEEK)
+	/* port: (N107, the probe's --touch-peek) read; the getter's mark only where it writes (units and
+	projectiles' handlers get their own) */
+	for (object = (struct object_datum *)object_iterator_next_peek(&iterator);
+		object;
+		object = (struct object_datum *)object_iterator_next_peek(&iterator))
+	{
+		if (object->object.umbrella_shield_object_index==deleted_object_index)
+		{
+			object_get(iterator.index)->object.umbrella_shield_object_index = NONE;
+		}
+		if (TEST_FLAG(_object_mask_unit | FLAG(_object_type_projectile), object->object.type))
+			object_type_handle_deleted_object(iterator.index, deleted_object_index);
+	}
+#else
 	for (object = (struct object_datum *)object_iterator_next(&iterator);
 		object;
 		object = (struct object_datum *)object_iterator_next(&iterator))
@@ -407,6 +617,7 @@ void objects_fix_for_deleted_object(
 		}
 		object_type_handle_deleted_object(iterator.index, deleted_object_index);
 	}
+#endif
 
 	return;
 }
@@ -637,6 +848,76 @@ void object_definition_predict(
 	return;
 }
 
+#ifdef HALO_DREAMCAST
+/* port: every object definition the scenario places, predicted: the
+device's preload at a map's first frame (dreamcast/src/dc_xbox_pvr.c)
+reads their converted textures into video memory while it has room, so
+that an object's first sight is not its textures read from the disc in
+that frame (the Blood Gulch route's worst frame: the red base's Warthog,
+Scorpion and rock first seen). Vehicles first: their textures are the
+largest */
+void halo_dc_predict_placed_objects(
+	void)
+{
+	struct scenario *scenario = global_scenario_get();
+	struct tag_block *palettes[8];
+	short palette_index;
+
+	if (!scenario)
+		return;
+	palettes[0] = &scenario->vehicle_palette;
+	palettes[1] = &scenario->scenery_palette;
+	palettes[2] = &scenario->biped_palette;
+	palettes[3] = &scenario->equipment_palette;
+	palettes[4] = &scenario->weapon_palette;
+	palettes[5] = &scenario->machine_palette;
+	palettes[6] = &scenario->control_palette;
+	palettes[7] = &scenario->light_fixtures_palette;
+	for (palette_index = 0; palette_index < (short)NUMBEROF(palettes); palette_index++)
+	{
+		long entry_index;
+
+		for (entry_index = 0; entry_index < palettes[palette_index]->count; entry_index++)
+		{
+			struct scenario_object_palette_entry *entry = TAG_BLOCK_GET_ELEMENT(
+				palettes[palette_index],
+				entry_index,
+				struct scenario_object_palette_entry);
+
+			if (entry->reference.index != NONE)
+				object_definition_predict(entry->reference.index);
+		}
+	}
+}
+#endif
+
+#ifdef HALO_DC_PRELOAD_FIRST_SIGHT
+/* port: (build.py --preload-first-sight, phase N60) what the map-start
+preload reads before the placed objects: the structure's textures, every
+cluster's predicted resources (observer.c precaches a cluster's as the
+camera enters it, which on the Dreamcast loads nothing outside the preload);
+the multiplayer items are game_engine.c's (halo_dc_predict_netgame_items) */
+void halo_dc_predict_structure(
+	void)
+{
+	struct structure_bsp *structure_bsp = global_structure_bsp_get();
+	long cluster_index;
+
+	if (!structure_bsp)
+		return;
+	for (cluster_index = 0; cluster_index < structure_bsp->clusters.count; cluster_index++)
+	{
+		struct structure_cluster *cluster = TAG_BLOCK_GET_ELEMENT(
+			&structure_bsp->clusters,
+			cluster_index,
+			struct structure_cluster);
+
+		predicted_resources_precache(&cluster->predicted_resources);
+	}
+}
+
+#endif
+
 void object_predict(
 	long object_index)
 {
@@ -678,6 +959,67 @@ void *object_header_block_get(
 	return (byte *)object + reference->offset;
 }
 
+#ifdef ITEM_INDEX_BUILT
+/* port: the item objects' header slots (weapons, equipment, garbage), ascending: object_iterator_next's order
+over _object_mask_item, kept at object_new (the type set) and object_header_delete, so a scan of the items
+need not walk every header. A game holds a few dozen; past ITEM_SLOTS the list is dropped and the walk made */
+#define ITEM_SLOTS 512
+static short item_slots[ITEM_SLOTS];
+static long item_slot_count;
+static boolean item_slots_valid = TRUE;
+
+static void item_slots_reset(void)
+{
+	item_slot_count = 0;
+	item_slots_valid = TRUE;
+}
+
+static void item_slot_add(long object_index)
+{
+	short slot = (short)DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	long at = item_slot_count;
+
+	if (!item_slots_valid)
+		return;
+	if (item_slot_count == ITEM_SLOTS)
+	{
+		item_slots_valid = FALSE;
+		return;
+	}
+	while (at > 0 && item_slots[at - 1] > slot)
+		at--;
+	if (at > 0 && item_slots[at - 1] == slot)
+		return;
+	memmove(&item_slots[at + 1], &item_slots[at], (item_slot_count - at) * sizeof(item_slots[0]));
+	item_slots[at] = slot;
+	item_slot_count++;
+}
+
+static void item_slot_remove(long object_index)
+{
+	short slot = (short)DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	long at;
+
+	for (at = item_slot_count; at > 0 && item_slots[at - 1] >= slot; at--)
+	{
+		if (item_slots[at - 1] == slot)
+		{
+			memmove(&item_slots[at - 1], &item_slots[at], (item_slot_count - at) * sizeof(item_slots[0]));
+			item_slot_count--;
+			return;
+		}
+	}
+}
+
+short const *object_item_slots(long *count)
+{
+	if (!item_slots_valid)
+		return NULL;
+	*count = item_slot_count;
+	return item_slots;
+}
+#endif
+
 static long object_header_new(
 	struct data_array *data, 
 	long index,
@@ -688,6 +1030,7 @@ static long object_header_new(
 	if (index!=NONE)
 	{
 		struct object_header_datum *header = (struct object_header_datum *)datum_get(data, index);
+		DC_OBJECT_TOUCH(index); /* port: (phase W) a new object in the slot */
 		if (memory_pool_block_allocate(object_memory_pool, (void**)&header->datum, size))
 		{
 			header->data_size = size;
@@ -709,11 +1052,16 @@ static void object_header_delete(
 {
 	struct object_header_datum *object_header = (struct object_header_datum *)datum_get(data, object_index);
 
+	DC_OBJECT_TOUCH(object_index); /* port: (phase W) the slot freed */
 	if (object_header->datum)
 	{
 		memory_pool_block_free(object_memory_pool, (void**)&object_header->datum);
 	}
 
+#ifdef ITEM_INDEX_BUILT
+	if (_object_mask_item & FLAG(object_header->type))
+		item_slot_remove(object_index);
+#endif
 	datum_delete(data, object_index);
 	object_header->datum = NULL;
 	object_header->flags = 0;
@@ -797,7 +1145,7 @@ void object_marker_end(
 boolean object_unmarked_function(
 	long object_index)
 {
-	struct object_datum *object = object_get(object_index);
+	struct object_datum *object = DC_OBJECT_PEEK(object_index); /* port: (N107) the visit mark only */
 	boolean result;
 
 	match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 3526, object_globals->object_marker_initialized);
@@ -811,7 +1159,7 @@ boolean object_mark_function(
 	long object_index)
 {
 	boolean result;
-	struct object_datum *object = object_get(object_index);
+	struct object_datum *object = DC_OBJECT_PEEK(object_index); /* port: (N107) the visit mark only */
 
 	match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 3543, object_globals->object_marker_initialized);
 
@@ -1067,14 +1415,29 @@ void objects_initialize(
 void objects_initialize_for_new_map(
 	void)
 {
+#ifdef PARKED_NODES_BUILT
+	vehicle_node_matrices_forget(NONE); /* port: no vehicle's key kept */
+#endif
+#ifdef STILL_NODES_BUILT
+	still_nodes_forget_all(); /* port: (N107) no still object's key kept */
+#endif
 	damage_initialize_for_new_map();
 	widgets_initialize_for_new_map();
 	object_types_initialize_for_new_map();
 	lights_initialize_for_new_map();
+#ifdef DC_RESTING_SKIP_BUILT
+	dc_resting_reset(); /* port: (phase N39) no object at rest */
+#ifdef STILL_NODES_BUILT
+	still_nodes_forget_all(); /* port: (N107) no still object's key kept */
+#endif
+#endif
 	/* port: the last map's waist and mesh forgotten
 	(port/linux/game/first_person_legs.c) */
 	first_person_legs_reset();
 	
+#ifdef ITEM_INDEX_BUILT
+	item_slots_reset();
+#endif
 	data_make_valid(object_header_data);
 	object_name_list_clear();
 
@@ -1121,6 +1484,9 @@ void objects_dispose_from_old_map(
 		}
 		data_make_invalid(object_header_data);
 	}
+#ifdef ITEM_INDEX_BUILT
+	item_slots_reset();
+#endif
 
 	cluster_partition_make_invalid(&collideable_object_cluster_partition);
 	cluster_partition_make_invalid(&noncollideable_object_cluster_partition);
@@ -1249,6 +1615,8 @@ void object_disconnect_from_map(
 {
 	struct object_header_datum *header = object_header_get(object_index);
 	struct object_datum *object = header->datum;
+	DC_OBJECT_TOUCH(object_index); /* port: (phase W) writes the block */
+	DC_TOUCH(object_index); /* port: PROBE (N107) */
 
 	match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 957, DATUM_INDEX_TO_IDENTIFIER(object_index));
 	match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 958, TEST_FLAG(object->object.flags, _object_connected_to_map_bit));
@@ -1259,6 +1627,12 @@ void object_disconnect_from_map(
 	}
 	else
 	{
+#ifdef HALO_DC_PHASE_TIMERS
+		probe_disconnected = object_index;
+		probe_center = object->object.bounding_sphere_center;
+		probe_radius = object->object.bounding_sphere_radius;
+		probe_cluster = object->object.location.cluster_index;
+#endif
 		cluster_partition_disconnect(
 			(TEST_FLAG(object_get(object_index)->object.flags, _object_has_collision_model_bit) ?
 				&collideable_object_cluster_partition :
@@ -1285,14 +1659,15 @@ short object_get_first_cluster(
 {
 	long ultimate_parent_index = object_get_ultimate_parent(object_index);
 	
-	iterator->cluster_partition = TEST_FLAG(object_get(ultimate_parent_index)->object.flags, _object_has_collision_model_bit) ?
+	/* port: (phase W) reads */
+	iterator->cluster_partition = TEST_FLAG(object_peek(ultimate_parent_index)->object.flags, _object_has_collision_model_bit) ?
 		&collideable_object_cluster_partition :
 		&noncollideable_object_cluster_partition;
 
 	return cluster_partition_get_first_cluster(
 		iterator->cluster_partition,
 		&iterator->reference_index,
-		object_get(ultimate_parent_index)->object.first_cluster_reference_index);
+		object_peek(ultimate_parent_index)->object.first_cluster_reference_index);
 }
 
 real_matrix4x3 *object_get_node_matrices(
@@ -1306,6 +1681,22 @@ real_matrix4x3 *object_get_node_matrices(
 		return interpolated;
 	return (real_matrix4x3 *)object_header_block_get(object_index, &object_get(object_index)->object.node_matrices);
 }
+
+#if defined(HALO_DC_TOUCH_PEEK)
+/* port: (phase W) object_get_node_matrices for a reader (the lean draw): the same matrices, the object looked up
+without the touch mark */
+real_matrix4x3 const *object_peek_node_matrices(
+	long object_index)
+{
+	real_matrix4x3 const *interpolated = render_interpolation_object_node_matrices(object_index);
+	struct object_datum const *object;
+
+	if (interpolated)
+		return interpolated;
+	object = object_peek(object_index);
+	return (real_matrix4x3 const *)((byte const *)object + object->object.node_matrices.offset);
+}
+#endif
 
 char const *object_get_attachment_marker_name(
 	long object_index,
@@ -1335,7 +1726,7 @@ boolean object_has_node(
 	long object_index,
 	short node_index)
 {
-	struct object_datum *object = object_get(object_index);
+	struct object_datum const *object = object_peek(object_index); /* port: (phase W) reads */
 	long model_index = object_definition_get(object->definition_index)->object.model.index;
 	boolean result = FALSE;
 
@@ -1420,11 +1811,11 @@ void object_get_velocities(
 	real_vector3d *translational_velocity,
 	real_vector3d *angular_velocity)
 {
-	struct object_datum *ultimate_parent = object_get(object_index);
+	struct object_datum const *ultimate_parent = object_peek(object_index); /* port: (phase W) reads */
 
 	while (ultimate_parent->object.parent_object_index!=NONE)
 	{
-		ultimate_parent = object_get(ultimate_parent->object.parent_object_index);
+		ultimate_parent = object_peek(ultimate_parent->object.parent_object_index);
 	}
 
 	if (translational_velocity)
@@ -1444,7 +1835,7 @@ struct location *object_get_location(
 	long object_index,
 	struct location *location)
 {
-	*location = object_get(object_get_ultimate_parent(object_index))->object.location;
+	*location = object_peek(object_get_ultimate_parent(object_index))->object.location; /* port: (phase W) reads */
 
 	return location;
 }
@@ -1551,7 +1942,7 @@ boolean object_get_function_value(
 	real *value_reference)
 {
 	boolean result;
-	struct object_datum *object = object_get(object_index);
+	struct object_datum *object = DC_OBJECT_PEEK(object_index); /* port: (N107) reads */
 
 	
 	if (function_index==NONE)
@@ -1820,6 +2211,20 @@ static void object_delete_initial_recursive(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): object_delete's time, inclusive (dc_bench.c's hitch, slot 9) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void object_delete_untimed(long object_index);
+void object_delete(long object_index)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(9);
+
+	object_delete_untimed(object_index);
+	halo_dc_probe_part_end(9, probe_t);
+}
+#define object_delete object_delete_untimed
+#endif
 void object_delete(
 	long object_index)
 {
@@ -1829,6 +2234,9 @@ void object_delete(
 
 	return;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef object_delete
+#endif
 
 void object_reconnect_to_map(
 	long object_index,
@@ -1836,6 +2244,8 @@ void object_reconnect_to_map(
 {
 	struct object_header_datum *header = object_header_get(object_index);
 	struct object_datum *object = header->datum;
+	DC_OBJECT_TOUCH(object_index); /* port: (phase W) writes the block */
+	DC_TOUCH(object_index); /* port: PROBE (N107) */
 
 	match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 879, DATUM_INDEX_TO_IDENTIFIER(object_index));
 	match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 880, !TEST_FLAG(object->object.flags, _object_connected_to_map_bit));
@@ -1881,6 +2291,20 @@ void object_reconnect_to_map(
 
 		SET_FLAG(header->flags, _object_header_child_bit, FALSE);
 
+#ifdef HALO_DC_PHASE_TIMERS
+		halo_dc_object_counts[object->object.type][1]++;
+		if (probe_disconnected == object_index && probe_radius == object->object.bounding_sphere_radius &&
+			probe_cluster == object->object.location.cluster_index &&
+			probe_center.x == object->object.bounding_sphere_center.x &&
+			probe_center.y == object->object.bounding_sphere_center.y &&
+			probe_center.z == object->object.bounding_sphere_center.z)
+		{
+			halo_dc_object_counts[object->object.type][2]++;
+		}
+		probe_disconnected = NONE;
+		{
+		unsigned long long probe_start = dc_bench_now();
+#endif
 		cluster_partition_reconnect(
 			(TEST_FLAG(object_get(object_index)->object.flags, _object_has_collision_model_bit) ?
 				&collideable_object_cluster_partition :
@@ -1891,6 +2315,10 @@ void object_reconnect_to_map(
 			&object->object.bounding_sphere_center,
 			object->object.bounding_sphere_radius,
 			&object->object.location);
+#ifdef HALO_DC_PHASE_TIMERS
+		halo_dc_object_counts[object->object.type][3] += (unsigned long)(dc_bench_now() - probe_start);
+		}
+#endif
 
 		if (TEST_FLAG(header->flags, _object_header_automatically_deactivate_bit))
 		{
@@ -1948,6 +2376,32 @@ real_matrix4x3 *object_get_node_matrix(
 	}
 	return &((real_matrix4x3 *)object_header_block_get(object_index, &object_get(object_index)->object.node_matrices))[node_index];
 }
+
+#if defined(HALO_DC_TOUCH_PEEK)
+/* port: (phase W) object_get_node_matrix for a reader (the item an item rests on, a sound's object): the same
+matrix, the object looked up without the touch mark */
+real_matrix4x3 const *object_peek_node_matrix(
+	long object_index,
+	short node_index)
+{
+	struct object_datum const *object = object_peek(object_index);
+
+	match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 1060, object_has_node(object_index, node_index));
+	if (node_index < 0 ||
+		node_index >= object->object.node_matrices.size / (short)sizeof(real_matrix4x3))
+	{
+		/* (object_get_node_matrix's port: its first node; it logs it) */
+		return object_get_node_matrix(object_index, node_index);
+	}
+	{
+		real_matrix4x3 *interpolated = render_interpolation_object_node_matrices(object_index);
+
+		if (interpolated)
+			return &interpolated[node_index];
+	}
+	return &((real_matrix4x3 const *)((byte const *)object + object->object.node_matrices.offset))[node_index];
+}
+#endif
 
 short object_get_marker_by_name(
 	long object_index,
@@ -2065,6 +2519,9 @@ void object_detach(
 
 	object_reconnect_to_map(child_object_index, NULL);
 	object_activate(child_object_index);
+#if defined(HALO_DC_HELD_WEAPON_FLARES) || defined(HALO_DC_HELD_WEAPON_FLARES_AB)
+	light_held_weapon_flares_update(child_object_index); /* port: (a weapon dropped: object_lights.c) */
+#endif
 
 	return;
 }
@@ -2229,7 +2686,7 @@ short objects_in_sphere(
 		temporary_object_indices);
 	for (object_index = 0; object_index<object_count_in_clusters && result<maximum_count; ++object_index)
 	{
-		struct object_datum *object = object_get(temporary_object_indices[object_index]);
+		struct object_datum *object = DC_OBJECT_PEEK(temporary_object_indices[object_index]); /* port: (N107) reads */
 		if (TEST_FLAG(type_flags, object->object.type) &&
 			point_in_sphere(center, &object->object.bounding_sphere_center, (object->object.bounding_sphere_radius)+radius))
 		{
@@ -2471,6 +2928,18 @@ void object_compute_node_matrices(
 	struct object_definition *object_definition = object_definition_get(object->definition_index);
 	
 	real_matrix4x3 *object_nodes = (real_matrix4x3 *)object_header_block_get(object_index, &object->object.node_matrices);
+#ifdef HALO_DC_PHASE_TIMERS
+	unsigned long long node_clock = dc_bench_now();
+#endif
+#ifdef PARKED_NODES_BUILT
+	/* port: made here, not from a key object_update keeps (vehicles.c) */
+	if (object->object.type == _object_type_vehicle)
+		vehicle_node_matrices_forget(object_index);
+#endif
+#ifdef HALO_DC_PHASE_TIMERS
+
+	halo_dc_object_counts[object->object.type][0]++;
+#endif
 	real_orientation *node_orientations =
 		TEST_FLAG(_object_mask_cannot_interpolate, object->object.type) ?
 		cannot_interpolate_node_orientations_storage :
@@ -2541,6 +3010,7 @@ void object_compute_node_matrices(
 		{
 			model_get_node_orientations(model, node_orientations);
 		}
+		NODE_PART(0);
 
 		if (object_definition->object.animation_graph.index!=NONE)
 		{
@@ -2608,6 +3078,7 @@ void object_compute_node_matrices(
 			}
 		}
 
+		NODE_PART(1);
 		// Scale the object orientations
 		if (object->object.scale>0.f)
 		{
@@ -2622,6 +3093,7 @@ void object_compute_node_matrices(
 		{
 			object_type_preprocess_node_orientations(object_index, node_orientations);
 		}
+		NODE_PART(2);
 
 		if (object->object.animation.interpolation_frame_count>0)
 		{
@@ -2637,6 +3109,7 @@ void object_compute_node_matrices(
 				object->object.animation.interpolation_frame_index,
 				object->object.animation.interpolation_frame_count);
 		}
+		NODE_PART(3);
 
 		if (!world_relative)
 		{
@@ -2871,6 +3344,44 @@ void object_compute_node_matrices(
 				real_orientation *orientation = &node_orientations[node_stack_index];
 				short parent_node_index = node->parent_node_index;
 
+#ifdef TICK_KERNELS_BUILT
+				/* port: (phase N23 T1) the parent's index made good first: the
+				matrix below reads neither */
+				match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 2929, node->parent_node_index!=NONE);
+				if (!VALID_INDEX(parent_node_index, model_node_count))
+				{
+					object_model_nodes_error(object_definition->object.model.index, model);
+					parent_node_index = 0;
+				}
+				if (TICK_KERNEL_NODES && parent_node_index!=node_stack_index)
+				{
+#ifdef HALO_DC_TICK_KERNELS_CHECK
+					real_matrix4x3 kernel;
+
+					dc_node_child(&object_nodes[parent_node_index].scale, &orientation->rotation.v.i, &kernel.scale);
+					matrix4x3_from_orientation(&object_nodes[node_stack_index], orientation);
+					matrix4x3_multiply(
+						&object_nodes[parent_node_index],
+						&object_nodes[node_stack_index],
+						&object_nodes[node_stack_index]);
+					dc_node_checks[DC_NODE_CHECK_CHILD][0]++;
+					if (memcmp(&kernel, &object_nodes[node_stack_index], sizeof(kernel)))
+						dc_node_check_differs(DC_NODE_CHECK_CHILD, "a node's matrix", (unsigned long)node_stack_index);
+#else
+					/* port: the two in one, the C's sums (dc_node_kernel_sh4.S) */
+					dc_node_child(&object_nodes[parent_node_index].scale, &orientation->rotation.v.i,
+						&object_nodes[node_stack_index].scale);
+#endif
+				}
+				else
+				{
+					matrix4x3_from_orientation(&object_nodes[node_stack_index], orientation);
+					matrix4x3_multiply(
+						&object_nodes[parent_node_index],
+						&object_nodes[node_stack_index],
+						&object_nodes[node_stack_index]);
+				}
+#else
 				matrix4x3_from_orientation(&object_nodes[node_stack_index], orientation);
 				match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 2929, node->parent_node_index!=NONE);
 				/* port: a parent the model doesn't have is the root (a map's index) */
@@ -2883,6 +3394,7 @@ void object_compute_node_matrices(
 					&object_nodes[parent_node_index],
 					&object_nodes[node_stack_index],
 					&object_nodes[node_stack_index]);
+#endif
 			}
 
 			if (node_stack_index==0)
@@ -2938,6 +3450,7 @@ void object_compute_node_matrices(
 		object_nodes[0].position = object->object.position;
 	}
 
+	NODE_PART(4);
 	matrix4x3_transform_point(object_nodes, &object_definition->object.bounding_offset, &object->object.bounding_sphere_center);
 	object->object.bounding_sphere_radius = object_definition->object.bounding_radius;
 	
@@ -2955,6 +3468,119 @@ void object_compute_node_matrices(
 #undef ocnm_root_matrix_internal
 #undef ocnm_parent_matrix_custom
 #undef ocnm_parent_matrix_internal
+
+#ifdef STILL_NODES_BUILT
+/* port: (phase N107, build.py --still-nodes) a still object's node matrices kept. For an object whose
+definition has no animation graph, with no animation of its own, no parent and nothing interpolating,
+object_compute_node_matrices reads the definition's constant tag data (the model's default orientations, the
+physics' centre of mass, the origin and bounding offsets) and, of the object, only its position, forward, up,
+scale and mirrored flag; it writes the node matrices, the node orientations, the bounding sphere and the bounds
+cache's copy (which only a new game state voids), and no postprocess follows (object_postprocess_node_matrices
+runs only with a graph). So while those five inputs are as when it last ran, and the bounding sphere it wrote
+is still there (nothing else has written the object's place), running it again writes what is already
+there. Light fixtures and other devices without a graph stand still a whole game; they are made every tick
+otherwise. --still-nodes-check makes them anyway and compares the whole block */
+#define STILL_NODE_KEYS 128
+static struct still_node_key
+{
+	long object_index; /* NONE: none */
+	real_point3d position;
+	real_vector3d forward, up;
+	real scale;
+	unsigned long mirrored;
+	real_point3d bounding_sphere_center;
+	real bounding_sphere_radius;
+} still_node_keys[STILL_NODE_KEYS];
+#ifdef HALO_DC_STILL_NODES_CHECK
+static unsigned long still_nodes_checked, still_nodes_differ, still_nodes_made_count;
+#endif
+
+static boolean still_nodes_eligible(
+	struct object_datum const *object)
+{
+	struct object_definition *definition = object_definition_get(object->definition_index);
+
+	return !TEST_FLAG(_object_mask_unit | FLAG(_object_type_vehicle), object->object.type) &&
+		definition->object.animation_graph.index == NONE &&
+		object->object.animation.animation_graph_index == NONE &&
+		object->object.parent_object_index == NONE &&
+		object->object.animation.interpolation_frame_count == 0;
+}
+
+static void still_node_key_make(
+	struct object_datum const *object,
+	long object_index,
+	struct still_node_key *key)
+{
+	memset(key, 0, sizeof(*key));
+	key->object_index = object_index;
+	key->position = object->object.position;
+	key->forward = object->object.forward;
+	key->up = object->object.up;
+	key->scale = object->object.scale;
+	key->mirrored = TEST_FLAG(object->object.flags, _object_mirrored_bit) ? 1 : 0;
+	key->bounding_sphere_center = object->object.bounding_sphere_center;
+	key->bounding_sphere_radius = object->object.bounding_sphere_radius;
+}
+
+/* (TRUE: running object_compute_node_matrices again would write what is there) */
+static boolean still_nodes_kept(
+	long object_index,
+	struct object_datum const *object)
+{
+	struct still_node_key key;
+	struct still_node_key const *kept = &still_node_keys[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index) % STILL_NODE_KEYS];
+
+	if (kept->object_index != object_index || !still_nodes_eligible(object))
+		return FALSE;
+	still_node_key_make(object, object_index, &key);
+	return !memcmp(&key, kept, sizeof(key));
+}
+
+/* (after object_compute_node_matrices ran in object_update: the key it was made from, or none) */
+static void still_nodes_made(
+	long object_index,
+	struct object_datum const *object)
+{
+	struct still_node_key *kept = &still_node_keys[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index) % STILL_NODE_KEYS];
+
+	if (still_nodes_eligible(object))
+		still_node_key_make(object, object_index, kept);
+	else if (kept->object_index == object_index)
+		kept->object_index = NONE;
+}
+
+static void still_nodes_forget_all(
+	void)
+{
+	short i;
+
+	for (i = 0; i < STILL_NODE_KEYS; i++)
+		still_node_keys[i].object_index = NONE;
+}
+
+#ifdef HALO_DC_STILL_NODES_CHECK
+/* (the check: made anyway, the whole block compared with what it was) */
+static void still_nodes_check(
+	long object_index)
+{
+	static unsigned long before[1024];
+	struct object_header_datum *header = object_header_get(object_index);
+	unsigned long size = header->data_size > 0 ? (unsigned long)header->data_size : 0;
+
+	if (size > sizeof(before))
+		size = sizeof(before);
+	memcpy(before, header->datum, size);
+	object_compute_node_matrices(object_index);
+	still_nodes_checked++;
+	if (memcmp(before, header->datum, size))
+		still_nodes_differ++;
+	if (!(still_nodes_checked % 5000))
+		printf("halo: still-nodes: %lu kept (checked), %lu differ, %lu made\n", still_nodes_checked, still_nodes_differ,
+			still_nodes_made_count);
+}
+#endif
+#endif
 
 static void object_postprocess_node_matrices(
 	long object_index)
@@ -3432,6 +4058,21 @@ void object_translate(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): object_new's time, inclusive (dc_bench.c's hitch, slot 1) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static long object_new_untimed(struct object_placement_data *data);
+long object_new(struct object_placement_data *data)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(1);
+	long probe_r = object_new_untimed(data);
+
+	halo_dc_probe_part_end(1, probe_t);
+	return probe_r;
+}
+#define object_new object_new_untimed
+#endif
 long object_new(
 	struct object_placement_data *data)
 {
@@ -3488,6 +4129,10 @@ long object_new(
 			SET_FLAG(object_header->flags, _object_header_automatically_deactivate_bit, TRUE);
 
 			object_header->type = object_definition->object.type;
+#ifdef ITEM_INDEX_BUILT
+			if (_object_mask_item & FLAG(object_header->type))
+				item_slot_add(object_index);
+#endif
 			object->definition_index = definition_index;
 			object->object.type = object_definition->object.type;
 			
@@ -3695,6 +4340,9 @@ long object_new(
 	
 	return object_index;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef object_new
+#endif
 
 
 void object_attach_to_node(
@@ -3784,11 +4432,29 @@ void object_attach_to_node(
 		}
 
 		object_compute_node_matrices(child_object_index);
+#if defined(HALO_DC_HELD_WEAPON_FLARES) || defined(HALO_DC_HELD_WEAPON_FLARES_AB)
+		light_held_weapon_flares_update(child_object_index); /* port: (a weapon taken: object_lights.c) */
+#endif
 	}
 	
 	return;
 }
 
+#ifdef HALO_DC_PROBE_N150_FIRE
+/* port: PROBE (phase N150): object_force_inside_bsp's time and calls, inclusive (dc_bench.c's hitch, slot 35) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+boolean object_force_inside_bsp_untimed(long object_index, real_point3d const *known_good_point);
+boolean object_force_inside_bsp(long object_index, real_point3d const *known_good_point)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(35);
+	boolean probe_r = object_force_inside_bsp_untimed(object_index, known_good_point);
+
+	halo_dc_probe_part_end(35, probe_t);
+	return probe_r;
+}
+#define object_force_inside_bsp object_force_inside_bsp_untimed
+#endif
 boolean object_force_inside_bsp(
 	long object_index,
 	real_point3d const *known_good_point)
@@ -3821,6 +4487,172 @@ boolean object_force_inside_bsp(
 
 	return result;
 }
+#ifdef HALO_DC_PROBE_N150_FIRE
+#undef object_force_inside_bsp
+#endif
+
+/* port: a resting object's node matrices less often. On the Dreamcast,
+computing every animated object's nodes each tick (its animation decoded,
+its node matrices multiplied) was most of objects_update (bloodgulch:
+three quarters of it its scenery, then the weapons lying on the map). An
+object resting (at rest, or scenery, which has no physics to move it, or
+an item lying still), no player's unit, and not within NODE_MATRICES_NEAR
+of a local player's unit
+has them computed one tick in NODE_MATRICES_EVERY (staggered by its
+index): its position and physics still move every tick (an object that
+moves is no longer at rest); what is coarser is a distant idle animation,
+and the nodes a far, still object's collision and markers read lag it by
+at most NODE_MATRICES_EVERY - 1 ticks */
+#define NODE_MATRICES_EVERY 4
+#define NODE_MATRICES_NEAR 10.0f
+
+#ifdef HALO_DC_PHASE_TIMERS
+/* port: PROBE (phase N5's count; --phase-timers): the generic update of an
+object by type and by part, in microseconds, and how its resting objects
+fall (dc_phase_timers.c prints them) */
+enum
+{
+	OBJECT_PART_PRELUDE,
+	OBJECT_PART_TYPE_UPDATE,
+	OBJECT_PART_DAMAGE,
+	OBJECT_PART_EXPORT,
+	OBJECT_PART_NODES,
+	OBJECT_PART_FUNCTIONS,
+	OBJECT_PART_COLORS,
+	OBJECT_PART_LIGHTS,
+	OBJECT_PART_POSTPROCESS,
+	OBJECT_PART_COUNT
+};
+unsigned long long halo_dc_object_part_time[NUMBER_OF_OBJECT_TYPES][OBJECT_PART_COUNT];
+unsigned long halo_dc_object_calls[NUMBER_OF_OBJECT_TYPES];
+/* (per type: resting; of them computed on their staggered tick; held by a
+local player's unit within the near distance; deferred; nodes computed in all) */
+unsigned long halo_dc_object_rest[NUMBER_OF_OBJECT_TYPES][5];
+unsigned long long dc_bench_now(void);
+#define OBJECT_PART_START() unsigned long long part_clock = dc_bench_now()
+#define OBJECT_PART_END(part) \
+	do { unsigned long long part_now = dc_bench_now(); \
+		halo_dc_object_part_time[object->object.type][part] += part_now - part_clock; part_clock = part_now; } while (0)
+#define OBJECT_PART_RESTART() (part_clock = dc_bench_now())
+#else
+#define OBJECT_PART_START() do { } while (0)
+#define OBJECT_PART_END(part) do { } while (0)
+#define OBJECT_PART_RESTART() do { } while (0)
+#endif
+
+static boolean object_node_matrices_deferred(
+	long object_index,
+	struct object_datum const *object)
+{
+	short local_player_index;
+
+	boolean resting = TEST_FLAG(object->object.flags, _object_at_rest_bit) ||
+		object->object.type == _object_type_scenery || object->object.type == _object_type_sound_scenery ||
+		(TEST_FLAG(_object_mask_item, object->object.type) &&
+			object->object.translational_velocity.i == 0.0f && object->object.translational_velocity.j == 0.0f &&
+			object->object.translational_velocity.k == 0.0f && object->object.angular_velocity.i == 0.0f &&
+			object->object.angular_velocity.j == 0.0f && object->object.angular_velocity.k == 0.0f);
+
+#ifdef HALO_DC_PHASE_TIMERS
+	if (resting)
+		halo_dc_object_rest[object->object.type][0]++;
+#endif
+	if (!resting || (game_time_get() + DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index)) % NODE_MATRICES_EVERY == 0)
+	{
+#ifdef HALO_DC_PHASE_TIMERS
+		if (resting)
+			halo_dc_object_rest[object->object.type][1]++;
+#endif
+		return FALSE;
+	}
+	if (TEST_FLAG(_object_mask_unit, object->object.type) && unit_get(object_index)->unit.player_index != NONE)
+		return FALSE;
+	for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
+	{
+		long player_index = local_player_get_player_index(local_player_index);
+		long unit_index = player_index != NONE ? player_get(player_index)->unit_index : NONE;
+
+		if (unit_index != NONE &&
+			distance_squared3d(&object_get(unit_index)->object.position, &object->object.position) <
+				NODE_MATRICES_NEAR * NODE_MATRICES_NEAR)
+		{
+#ifdef HALO_DC_PHASE_TIMERS
+			halo_dc_object_rest[object->object.type][2]++;
+#endif
+			return FALSE;
+		}
+	}
+#ifdef HALO_DC_PHASE_TIMERS
+	halo_dc_object_rest[object->object.type][3]++;
+#endif
+	return TRUE;
+}
+
+/* port: a far player's lights every fourth tick. A unit (a match's other
+players: the bench's, build.py --test-bots) beyond FAR_UNIT_DISTANCE of
+every local player's unit, and no local player's own, has its lights
+connected one tick in FAR_UNIT_LIGHTS_EVERY (staggered by its index): its
+lighting lags it by three ticks at most. 51 us a biped a tick in Flycast,
+to 26. (Its node matrices every other tick saved nothing: the animations
+decode frame by frame, so the next tick's took twice as long) */
+#define FAR_UNIT_DISTANCE 12.0f
+#define FAR_UNIT_LIGHTS_EVERY 4
+
+static boolean object_is_far_unit(
+	long object_index,
+	struct object_datum const *object)
+{
+	short local_player_index;
+
+	if (!TEST_FLAG(_object_mask_unit, object->object.type))
+		return FALSE;
+	for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
+	{
+		long player_index = local_player_get_player_index(local_player_index);
+		long unit_index = player_index != NONE ? player_get(player_index)->unit_index : NONE;
+
+		if (unit_index == NONE)
+			continue;
+		if (unit_index == object_index ||
+			distance_squared3d(&object_get(unit_index)->object.position, &object->object.position) <
+				FAR_UNIT_DISTANCE * FAR_UNIT_DISTANCE)
+		{
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+#ifdef PARKED_NODES_BUILT
+#ifdef HALO_DC_PHASE_TIMERS
+/* port: PROBE (--phase-timers): a kept vehicle's node matrices made again
+and compared with the kept ones (kept, unlike: dc_phase_timers.c prints
+them); the made ones stay */
+unsigned long halo_dc_parked_checks[2];
+
+static void parked_nodes_check(
+	long object_index)
+{
+	static real_matrix4x3 kept[MAXIMUM_NODES_PER_MODEL];
+	struct object_datum *object = object_get(object_index);
+	real_matrix4x3 *nodes = (real_matrix4x3 *)object_header_block_get(object_index, &object->object.node_matrices);
+	short node_count = (short)MIN(object->object.node_matrices.size / (short)sizeof(real_matrix4x3), MAXIMUM_NODES_PER_MODEL);
+	real_point3d center = object->object.bounding_sphere_center;
+
+	memcpy(kept, nodes, node_count * sizeof(real_matrix4x3));
+	object_compute_node_matrices(object_index);
+	halo_dc_parked_checks[0]++;
+	if (memcmp(kept, nodes, node_count * sizeof(real_matrix4x3)) ||
+		memcmp(&center, &object->object.bounding_sphere_center, sizeof(center)))
+	{
+		halo_dc_parked_checks[1]++;
+	}
+	vehicle_node_matrices_made(object_index);
+}
+#else
+#define parked_nodes_check(object_index) do { } while (0)
+#endif
+#endif
 
 static boolean object_update(
 	long object_index)
@@ -3830,8 +4662,17 @@ static boolean object_update(
 	struct object_definition *object_definition = object_definition_get(object->definition_index);
 
 	boolean result = TRUE;
+#ifdef HALO_DC_PROBE_KINDS
+	int kind_saved = dc_kind_enter_object(object_index); /* (phase G2's probe) */
+
+	dc_kinds_look_count(object_index, 0);
+#endif
+	OBJECT_PART_START();
 	if (!TEST_FLAG(header->flags, _object_header_do_not_update_bit))
 	{
+#ifdef HALO_DC_PHASE_TIMERS
+		halo_dc_object_calls[object->object.type]++;
+#endif
 		if (TEST_FLAG(object->object.flags, _object_garbage_bit))
 		{
 			++object_globals->active_garbage_object_count;
@@ -3847,24 +4688,99 @@ static boolean object_update(
 			}
 		}
 
+		OBJECT_PART_END(OBJECT_PART_PRELUDE);
+#ifdef STILL_FIXTURES_BUILT
+		{
+		/* port: (phase FS's FT, above) */
+		boolean still = STILL_FIXTURES && still_fixture(object_index, object);
+
+		if (!still)
+#endif
 		object_type_update(object_index);
+		OBJECT_PART_END(OBJECT_PART_TYPE_UPDATE);
 		if (object_definition->object.collision_model.index!=NONE)
 		{
 			object_damage_update(object_index);
 		}
+		OBJECT_PART_END(OBJECT_PART_DAMAGE);
 
-		object_type_export_function_values(object_index);
-
-		if (!TEST_FLAG(object->object.flags, _object_do_not_recompute_node_matrices_bit))
+#ifdef STILL_FIXTURES_BUILT
+		if (still)
 		{
-			object_compute_node_matrices(object_index);
+#ifdef HALO_DC_STILL_FIXTURES_CHECK
+			still_fixture_check(object_index);
+#else
+			object_export_function_values(object_index);
+#endif
 		}
+		else
+#endif
+		object_type_export_function_values(object_index);
+#ifdef STILL_FIXTURES_BUILT
+		}
+#endif
+		OBJECT_PART_END(OBJECT_PART_EXPORT);
+
+#ifdef DC_RESTING_SKIP_BUILT
+		/* port: (phase N39) an update that made the node matrices, or that never
+		does, is one a resting object's record may follow (dc_resting.c) */
+		if (TEST_FLAG(object->object.flags, _object_do_not_recompute_node_matrices_bit))
+			dc_resting_nodes_made = TRUE;
+#endif
+		if (!TEST_FLAG(object->object.flags, _object_do_not_recompute_node_matrices_bit) &&
+			!object_node_matrices_deferred(object_index, object))
+		{
+#ifdef DC_RESTING_SKIP_BUILT
+			dc_resting_nodes_made = TRUE;
+#endif
+#ifdef PARKED_NODES_BUILT
+			/* port: a parked vehicle's node matrices kept (vehicles.c) */
+			if (PARKED_NODES && object->object.type == _object_type_vehicle)
+			{
+				if (vehicle_node_matrices_kept(object_index))
+				{
+					parked_nodes_check(object_index);
+				}
+				else
+				{
+					object_compute_node_matrices(object_index);
+					vehicle_node_matrices_made(object_index);
+				}
+			}
+			else
+#endif
+#ifdef STILL_NODES_BUILT
+			/* port: (phase N107, --still-nodes) a still object's node matrices kept (still_nodes_kept) */
+			if (STILL_NODES && still_nodes_kept(object_index, object))
+			{
+#ifdef HALO_DC_STILL_NODES_CHECK
+				still_nodes_check(object_index);
+#endif
+			}
+			else
+			{
+				object_compute_node_matrices(object_index);
+				if (STILL_NODES)
+					still_nodes_made(object_index, object);
+#ifdef HALO_DC_STILL_NODES_CHECK
+				still_nodes_made_count++;
+#endif
+			}
+#else
+			object_compute_node_matrices(object_index);
+#endif
+		}
+		OBJECT_PART_END(OBJECT_PART_NODES);
 
 		object_compute_function_values(object_index);
+		OBJECT_PART_END(OBJECT_PART_FUNCTIONS);
 		object_compute_change_colors(object_index);
+		OBJECT_PART_END(OBJECT_PART_COLORS);
 
 		if (
 			TEST_FLAG(object->object.flags, _object_dynamic_lighting_recompute_bit) &&
+			!((game_time_get() + DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index)) % FAR_UNIT_LIGHTS_EVERY &&
+				object_is_far_unit(object_index, object)) &&
 			(
 				!TEST_FLAG(object->object.flags, _object_invisible_bit) ||
 				object_definition_get(object->definition_index)->object.model.index==NONE
@@ -3873,6 +4789,7 @@ static boolean object_update(
 		{
 			object_connect_lights(object_index, TRUE, TRUE);
 		}
+		OBJECT_PART_END(OBJECT_PART_LIGHTS);
 
 		// Update children (if we have any)
 		if (object->object.first_child_object_index!=NONE)
@@ -3888,9 +4805,21 @@ static boolean object_update(
 			}
 		}
 
+		OBJECT_PART_RESTART();
 		object_postprocess_node_matrices(object_index);
+		OBJECT_PART_END(OBJECT_PART_POSTPROCESS);
+#ifdef DC_INERT_FIXTURES_BUILT
+		/* port: (phase LDB's LD1, above) an inert fixture's state as this update left it */
+		if (object->object.type == _object_type_light_fixture)
+		{
+			light_fixture_port_updated(object_index);
+		}
+#endif
 	}
 
+#ifdef HALO_DC_PROBE_KINDS
+	dc_kind_leave(kind_saved);
+#endif
 	return result;
 }
 
@@ -4511,14 +5440,69 @@ void objects_update(
 				!TEST_FLAG(object_header->flags, _object_header_being_created_bit))
 			{
 				long object_index = DATUM_INDEX_NEW(i, object_header->identifier);
-				match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 416, object_get(object_index)->object.parent_object_index==NONE);
-				match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 417, object_get(object_index)->object.next_object_index==NONE);
+				match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 416, DC_OBJECT_PEEK(object_index)->object.parent_object_index==NONE); /* port: (N107) reads */
+				match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 417, DC_OBJECT_PEEK(object_index)->object.next_object_index==NONE);
 			
 				if (!dont_update_object ||
 					TEST_FLAG(_object_mask_unit, object_header->type) &&
 					unit_get(object_index)->unit.player_index!=NONE)
 				{
+#ifdef HALO_DC_PROBE_SKIP_RESTING_ITEMS
+					/* port: PROBE (phase N37, build.py --probe-skip-resting, never a
+					play build): an object of the types in the mask (an item or a
+					vehicle only when at rest) is not updated at all, to size what such
+					objects cost a tick under the model. Not exact (its functions,
+					lights and timers stop) */
+					if ((HALO_DC_PROBE_SKIP_RESTING_ITEMS & FLAG(object_header->type)) &&
+						(!((_object_mask_item | FLAG(_object_type_vehicle)) & FLAG(object_header->type)) ||
+							TEST_FLAG(object_get(object_index)->object.flags, _object_at_rest_bit)))
+					{
+						++i; /* (the loop's own step moves object_header) */
+						continue;
+					}
+#endif
+#ifdef DC_INERT_FIXTURES_BUILT
+					/* port: (phase LDB's LD1, build.py --inert-fixtures: device_light_fixtures.c) an inert light
+					fixture whose block is as its last update left it is not updated: that update wrote only its
+					function values, which nothing reads. What object_update does for every object, the garbage
+					count, is done here */
+					if (object_header->type == _object_type_light_fixture && DC_INERT_FIXTURES &&
+						light_fixture_port_asleep(object_index))
+					{
+						if (TEST_FLAG(object_peek(object_index)->object.flags, _object_garbage_bit))
+						{
+							++object_globals->active_garbage_object_count;
+						}
+						++i; /* (the loop's own step moves object_header) */
+						continue;
+					}
+#endif
+#ifdef DC_RESTING_SKIP_BUILT
+					/* port: (phase N39, build.py --resting-skip) an object whose last
+					update left its state as it found it, and which nothing has touched
+					since, is not updated again (dc_resting.c). What object_update does
+					for every object, the garbage count, is done here */
+					if (DC_RESTING_SKIP && dc_resting_before(object_index, object_header))
+					{
+						if (TEST_FLAG(object_peek(object_index)->object.flags, _object_garbage_bit)) /* port: (phase W) reads */
+						{
+							++object_globals->active_garbage_object_count;
+						}
+#if defined(HALO_DC_TOUCH_CENSUS)
+						dc_touch_clear(object_index); /* port: PROBE (N107): the skip's own look */
+#endif
+					}
+					else
+					{
+						object_update(object_index);
+						if (DC_RESTING_SKIP)
+						{
+							dc_resting_after(object_index);
+						}
+					}
+#else
 					object_update(object_index);
+#endif
 				}
 			}
 		}
@@ -4586,6 +5570,22 @@ static void object_connect_lights(
 		{
 			if (!object->object.attachment_types[i] && object->object.attachment_indices[i]!=NONE)
 			{
+#if defined(HALO_DC_TICK_WORK) || defined(HALO_DC_TICK_WORK_AB)
+				/* port: (phase N5) a light kept where it is when it has not moved */
+				if (disconnect && reconnect)
+				{
+#ifdef DC_DARK_LIGHTS_BUILT
+					/* port: (phase N39, find 1) a light the renderer would colour black is
+					not put in its clusters again (object_lights.c, light_is_dark) */
+					if (DC_DARK_LIGHTS && light_dark_skip(object->object.attachment_indices[i]))
+					{
+						continue;
+					}
+#endif
+					light_refresh_connection(object->object.attachment_indices[i]);
+					continue;
+				}
+#endif
 				if (disconnect)
 				{
 					light_disconnect_from_map(object->object.attachment_indices[i]);
@@ -4726,7 +5726,7 @@ static long recursive_object_adder(
 	long maximum_count,
 	long *object_indices)
 {
-	struct object_datum *object = object_get(object_index);
+	struct object_datum const *object = object_peek(object_index); /* port: (phase W) reads */
 	
 	if (object_count<maximum_count)
 	{
@@ -5158,7 +6158,12 @@ static void object_compute_function_values(
 
 	struct object_datum *object = object_get(object_index);
 	struct object_definition *object_definition = object_definition_get(object->definition_index);
+#ifdef HALO_DC_PROBE_STATIC_LOOKS
+	real huh = (57 * DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index) + (STATIC_LOOK(object) ? 0 : game_time_get())) *
+		0.033333335f;
+#else
 	real huh = (57 * DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index) + game_time_get()) * 0.033333335f;
+#endif
 	/* port: no more functions than the object holds values for (a map's count;
 	past them are the attachments and the node blocks; retail has up to 4) */
 	short function_count = (short)MIN(object_definition->object.functions.count, NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS);

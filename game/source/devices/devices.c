@@ -99,6 +99,7 @@ symbols in this file:
 #include "sound/game_sound.h"
 #include "sound/sound_definitions.h"
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+#include "dc_resting.h" /* port: (phase N107) */
 
 /* ---------- constants */
 
@@ -422,6 +423,34 @@ void device_preprocess_node_orientations(
 
 	return;
 }
+
+#if defined(HALO_DC_RESTING_FIXTURES) && defined(DC_RESTING_SKIP_BUILT)
+/* port: (phase N107, build.py --resting-fixtures; dc_resting.c) the device's groups as its update reads them */
+void device_resting_digest(
+	long device_index,
+	unsigned long digest[DC_DIGEST_WORDS])
+{
+	struct device_datum *device = device_get(device_index);
+	short groups[2];
+	short i;
+
+	groups[0] = device->device.power_group_index;
+	groups[1] = device->device.position_group_index;
+	for (i = 0; i < 2; i++)
+	{
+		if (groups[i] == NONE)
+		{
+			dc_digest_word(digest, 0xFFFFFFFFUL);
+		}
+		else
+		{
+			struct device_group_datum *group = datum_get(device_groups_data, groups[i]);
+
+			dc_digest_words(digest, (unsigned long const *)group, sizeof(struct device_group_datum) / 4);
+		}
+	}
+}
+#endif
 
 boolean device_update(
 	long device_index)

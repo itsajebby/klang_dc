@@ -266,6 +266,9 @@ symbols in this file:
 #include "cseries/errors.h"
 #include "model_animation_definitions.h"
 #include "models.h"
+#ifdef HALO_DREAMCAST
+#include "dc_animations.h" /* port: animation_get_frame_data's encoded frames */
+#endif
 
 /* ---------- constants */
 
@@ -506,6 +509,16 @@ byte *animation_get_frame_data(struct animation const *animation, short frame_in
 	frame_data = tag_data_get_pointer(&animation->data, 0, 0);
 
 	match_assert("c:\\halo\\SOURCE\\models\\model_animation_definitions.c", 1147, frame_index>=0 && frame_index<animation->frame_count);
+
+#ifdef HALO_DREAMCAST
+	/* port: an animation the map converter encoded (dc_animations.h) holds
+	a blob in place of its frames: the frame is decoded into the frame ring,
+	laid out as the Xbox frame it replaces, and valid until
+	DC_ANIMATION_FRAME_SLOTS more frames are asked for. Readers only read
+	it, as they do the tag data. */
+	if ((animation->flags & DC_ANIMATION_ENCODED_FLAG))
+		return (byte *)dc_animation_frame(frame_data, frame_index);
+#endif
 
 	if (compressed)
 		frame_data += animation->compressed_data_offset;

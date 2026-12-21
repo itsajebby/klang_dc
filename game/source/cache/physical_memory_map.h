@@ -12,7 +12,14 @@ header included in hcex build.
 
 /* port: the tag cache's size, which the loader checks a map's tag data and
 structure bsps against (cache_files.c) */
+#ifdef HALO_PORT_TAG_CACHE_SIZE
+/* port: the Dreamcast's (halo_port_capacity.h); this header is force-included
+there (dreamcast/build.py), so that it replaces the one beside the game's
+cache sources */
+#define TAG_CACHE_SIZE HALO_PORT_TAG_CACHE_SIZE
+#else
 #define TAG_CACHE_SIZE 0x1600000
+#endif
 
 /* ---------- macros */
 

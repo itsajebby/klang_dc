@@ -142,6 +142,9 @@ symbols in this file:
 #include "scenario/scenario_definitions.h"
 #include "tag_files/tag_groups.h"
 #include "text/draw_string.h"
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h" /* port: (phase DV) */
+#endif
 #include "text/font_group.h"
 #include "text/text_group.h"
 #include "text/unicode.h"
@@ -540,8 +543,7 @@ static void render_state_bitmap(
 		frame_index,
 		&bitmap,
 		&clip);
-	if (bitmap && _texture_cache_bitmap_get_hardware_format(
-		(struct bitmap_data *)bitmap, FALSE, TRUE))
+	if (bitmap && hud_bitmap_resident(bitmap)) /* port: (hud_draw.h) */
 	{
 		scale = local_player_count() > 1 ? 0.75f : 1.0f;
 		point.x = (short)(icon->offset.x * scale + cursor_bounds->x0);
@@ -1471,6 +1473,17 @@ void hud_messaging_update(
 				render.camera.viewport_bounds.x0;
 			line_bounds.y0 = line_top;
 			line_bounds.y1 = line_top + 5 * line_height;
+#ifdef DC_DEAD_VIEW_BUILT
+			/* port: (phase DV's DV-F, dc_bench.h) the message band each local player's frozen view keeps drawing: the state message's
+			line (the respawn count) */
+			if (VALID_INDEX(local_player_index, 4))
+			{
+				dc_dead_view_hud_band[local_player_index][0] = line_bounds.y0;
+				dc_dead_view_hud_band[local_player_index][1] = (short)(line_bounds.y0 + line_height + 4); /* (the count's line) */
+				dc_dead_view_hud_block[local_player_index][0] = line_bounds.y0; /* (DV-B: the whole block: the kill line too) */
+				dc_dead_view_hud_block[local_player_index][1] = (short)(line_bounds.y0 + 3 * line_height + 4);
+			}
+#endif
 			line_cursor = line_bounds;
 			draw_string_set_draw_mode(
 				font_index,

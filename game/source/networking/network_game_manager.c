@@ -95,6 +95,9 @@ symbols in this file:
 #include "text/unicode.h"
 
 #include <xtl.h>
+#if defined(HALO_DC_ONE_PROGRAM)
+#include "dc_one_program.h" /* port: Dreamcast Live's host name (phase LUI) */
+#endif
 
 /* port: players.c's, called here undeclared, which WebAssembly cannot do with
 another type than its own */
@@ -273,6 +276,29 @@ void network_game_generate_local_machine_name(
 				joined_player_count++;
 			}
 		}
+#if defined(HALO_DC_ONE_PROGRAM)
+		/* port: Dreamcast Live (phase LUI, the user, 2026-12-01: "can we make host name the username of the player 1
+		player?"): always player 1's profile, the first local player who joined (else local player 0's profile), so
+		a game of two or more players on its host is shown by it too, not by the system's random nickname; with no
+		profile name, "Player", the name the host gives such a player (network_server_message_handler.c). System
+		Link keeps the rule above */
+		if (halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE)
+		{
+			struct player_profile profile;
+
+			for (local_player_index = 0; local_player_index < MAXIMUM_LOCAL_PLAYERS; local_player_index++)
+			{
+				if (player_ui_local_player_wants_to_play_multiplayer(local_player_index))
+					break;
+			}
+			player_ui_get_active_player_profile(local_player_index < MAXIMUM_LOCAL_PLAYERS ? local_player_index : 0,
+				&profile);
+			ustrncpy(machine_name, profile.player_name[0] ? profile.player_name : L"Player",
+				MAXIMUM_PLAYER_PROFILE_NAME_LENGTH);
+			machine_name[MIN(MAXIMUM_PLAYER_PROFILE_NAME_LENGTH, 32) - 1] = 0;
+			return;
+		}
+#endif
 		if (joined_player_count == 1)
 		{
 			struct player_profile profile;
@@ -833,6 +859,15 @@ boolean network_game_create_game_objects(
 				break;
 			}
 		}
+#ifdef HALO_DC_PLAYTEST
+		/* port: build.py --playtest: a target player beside the game's
+		(dreamcast/src/dc_game_test.c) */
+		{
+			extern void halo_dc_playtest_add_target(int engine);
+
+			halo_dc_playtest_add_target(FALSE);
+		}
+#endif
 	}
 	else
 	{

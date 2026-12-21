@@ -46,6 +46,9 @@ symbols in this file:
 #include "render/render.h"
 #include "saved games/game_state.h"
 #include "shaders/shaders.h"
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h" /* port: (phase PSK's LVK) DC_LIGHT_VOLUME_NATIVE */
+#endif
 
 /* ---------- constants */
 
@@ -224,6 +227,140 @@ static real pow1(
 	return exponent != 1.f ? pow(value, exponent) : value;
 }
 
+#ifdef DC_LIGHT_VOLUME_NATIVE_BUILT
+/* port: (phase PSK's LVK, build.py --light-volume-native: an internal note/)
+a light volume's sprites' places, radii, colours (their channels packed,
+the alpha before the view's brightness) depend on its object's marker and
+functions alone: made by the first view that draws it in a frame, kept for
+the frame, and read by the others, which make the brightness, the alpha and
+the billboard as before: the same expressions, so the same sprites. A volume
+of more sprites than are kept, and a fifth in a frame, as before */
+enum
+{
+	LIGHT_VOLUME_KEPT_MOST = 4,
+	LIGHT_VOLUME_KEPT_SPRITES = 32,
+};
+
+struct light_volume_kept_sprite
+{
+	real_point3d position;
+	real radius;
+	long rgb;
+	real alpha;
+};
+
+static struct
+{
+	long light_volume_index;
+	long object_index;
+	long frame_index;
+	struct light_volume_kept_sprite sprites[LIGHT_VOLUME_KEPT_SPRITES];
+} light_volume_kept[LIGHT_VOLUME_KEPT_MOST];
+static short light_volume_kept_next;
+
+#ifdef HALO_DC_LIGHT_VOLUME_NATIVE_CHECK
+static struct
+{
+	unsigned long volumes, sprites, differences;
+} light_volume_kept_check;
+#endif
+
+/* the loop's view-independent part, as light_volume_render makes it */
+static void light_volume_sprites_make(
+	struct light_volume_definition const *definition,
+	struct light_volume_frame const *frame,
+	struct object_marker const *marker,
+	short count,
+	struct light_volume_kept_sprite *sprites)
+{
+	short sprite_index;
+
+	for (sprite_index = 0; sprite_index < count; sprite_index++)
+	{
+		struct light_volume_kept_sprite *sprite = &sprites[sprite_index];
+		real offset_fraction = pow1((real)sprite_index / (real)(count - 1), frame->offset_exponent);
+		real radius_fraction = pow1(offset_fraction, frame->radius_exponent);
+		real color_fraction = pow1(offset_fraction, frame->color_exponent);
+		real brightness_fraction = pow1(offset_fraction, frame->brightness_exponent);
+		real_rgb_color rgb;
+		real scale = 255.0f;
+
+		sprite->radius = (1.f - radius_fraction) * frame->radius_hither + frame->radius_yon * radius_fraction;
+		point_from_line3d(
+			&marker->matrix.position,
+			&marker->matrix.forward,
+			offset_fraction * frame->length + frame->offset_from_marker,
+			&sprite->position);
+		rgb_colors_interpolate(
+			&rgb,
+			definition->flags &
+				(FLAG(_light_volume_color_interpolate_in_hsv_bit) |
+				 FLAG(_light_volume_color_interpolate_along_farthest_hue_path_bit)),
+			&frame->color_hither.rgb,
+			&frame->color_yon.rgb,
+			color_fraction);
+		/* (real_argb_color_to_pixel32's channels but the alpha) */
+		sprite->rgb = HALO_RINT_PRODUCT(rgb.blue, scale) |
+			(HALO_RINT_PRODUCT(rgb.green, scale) << 8) |
+			(HALO_RINT_PRODUCT(rgb.red, scale) << 16);
+		sprite->alpha =
+			(1.f - brightness_fraction) * frame->color_hither.alpha +
+			frame->color_yon.alpha * brightness_fraction;
+	}
+}
+
+/* the volume's kept sprites for this frame, made if not yet; NULL: not kept */
+static struct light_volume_kept_sprite const *light_volume_sprites_kept(
+	long object_index,
+	long light_volume_index,
+	struct light_volume_definition const *definition,
+	struct light_volume_frame const *frame,
+	struct object_marker const *marker)
+{
+	short count = definition->count;
+	short slot;
+
+	if (count > LIGHT_VOLUME_KEPT_SPRITES)
+		return NULL;
+	for (slot = 0; slot < LIGHT_VOLUME_KEPT_MOST; slot++)
+	{
+		if (light_volume_kept[slot].frame_index == render.frame_index &&
+			light_volume_kept[slot].light_volume_index == light_volume_index &&
+			light_volume_kept[slot].object_index == object_index)
+		{
+#ifdef HALO_DC_LIGHT_VOLUME_NATIVE_CHECK
+			/* (the check: this view's own against the kept) */
+			static struct light_volume_kept_sprite made[LIGHT_VOLUME_KEPT_SPRITES];
+
+			light_volume_sprites_make(definition, frame, marker, count, made);
+			light_volume_kept_check.volumes++;
+			light_volume_kept_check.sprites += (unsigned long)count;
+			if (memcmp(made, light_volume_kept[slot].sprites, sizeof(made[0]) * count) &&
+				light_volume_kept_check.differences++ < 8)
+			{
+				printf("light volume native: DIFFERENCE in a kept volume of %d sprites (frame %ld)\n", count,
+					render.frame_index);
+			}
+			if (light_volume_kept_check.volumes % 20 == 1)
+				printf("light volume native kept check: %lu views' volumes, %lu sprites compared, %lu differences\n",
+					light_volume_kept_check.volumes, light_volume_kept_check.sprites,
+					light_volume_kept_check.differences);
+#endif
+			return light_volume_kept[slot].sprites;
+		}
+	}
+	slot = light_volume_kept_next;
+	light_volume_kept_next = (short)((light_volume_kept_next + 1) % LIGHT_VOLUME_KEPT_MOST);
+	if (light_volume_kept[slot].frame_index == render.frame_index)
+		return NULL;
+	light_volume_kept[slot].frame_index = render.frame_index;
+	light_volume_kept[slot].light_volume_index = light_volume_index;
+	light_volume_kept[slot].object_index = object_index;
+	light_volume_sprites_make(definition, frame, marker, count, light_volume_kept[slot].sprites);
+	return light_volume_kept[slot].sprites;
+}
+#endif
+
 void light_volume_render(
 	long object_index,
 	long light_volume_index)
@@ -282,6 +419,31 @@ void light_volume_render(
 					definition->sequence_index);
 				rasterizer_widget_batch_sprites(TRUE); /* port: one draw */
 				count = definition->count;
+#ifdef DC_LIGHT_VOLUME_NATIVE_BUILT
+				if (DC_LIGHT_VOLUME_NATIVE)
+				{
+					struct light_volume_kept_sprite const *kept =
+						light_volume_sprites_kept(object_index, light_volume_index, definition, frame, &marker);
+
+					if (kept)
+					{
+						for (sprite_index = 0; sprite_index < count; sprite_index++)
+						{
+							real alpha = kept[sprite_index].alpha;
+							real scale = 255.0f;
+
+							alpha *= brightness;
+							rasterizer_widget_draw_sprite3d(
+								&kept[sprite_index].position,
+								kept[sprite_index].radius,
+								NULL,
+								0.0f,
+								(pixel32)(kept[sprite_index].rgb | (HALO_RINT_PRODUCT(alpha, scale) << 24)));
+						}
+						count = 0;
+					}
+				}
+#endif
 				for (sprite_index = 0; sprite_index < count; sprite_index++)
 				{
 					real offset_fraction = pow1((real)sprite_index / (real)(count - 1), frame->offset_exponent);

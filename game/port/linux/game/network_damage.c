@@ -56,6 +56,7 @@ being hit looks and feels like on the clients).
 #include "scenario/scenario.h"
 #include "units/units.h"
 #include "network_distributed.h"
+#include "network_counts.h"
 
 #include <math.h>
 
@@ -81,8 +82,25 @@ extern real global_gravity;
 
 enum
 {
+	/* port: 128 on the Dreamcast's network disc, 32 of them kept for
+	killing blows (256 and 64 took 34 KB of .bss with their destinations;
+	LAN M1) */
+#if defined(HALO_DC_NET_DIET)
+	/* port: 64, 16 of them kept for killing blows (phase ND, B3; build.py --no-net-diet bisects): see the
+	"damage events peak" line of a fight's log */
+	MAXIMUM_DAMAGE_EVENTS_PER_TICK = 64,
+#elif defined(HALO_DREAMCAST)
+	MAXIMUM_DAMAGE_EVENTS_PER_TICK = 128,
+#else
 	MAXIMUM_DAMAGE_EVENTS_PER_TICK = 256,
+#endif
+	/* port: a message's worth on the Dreamcast's network disc, sent when
+	full and at the tick's end (256 took 28 KB of .bss; LAN M1) */
+#if defined(HALO_DREAMCAST)
+	MAXIMUM_HIT_REPORTS_PER_TICK = 64,
+#else
 	MAXIMUM_HIT_REPORTS_PER_TICK = 256,
+#endif
 	MAXIMUM_ENTRIES_PER_MESSAGE = 64,
 	/* the weapons a player has carried lately, whose damage the host takes
 	from them (a grenade lands, a rocket arrives, after its thrower has
@@ -110,11 +128,35 @@ enum
 	EFFECT_HITS_PER_SECOND = 4,
 	/* the explosions' hits of a tick told apart, a player's (an explosion
 	and an object each) */
+	/* port: 32 on the Dreamcast's network disc (64 for each of 16 players
+	took 21 KB of .bss; LAN M1) */
+#if defined(HALO_DREAMCAST)
+	MAXIMUM_EXPLOSIONS_PER_TICK = 32,
+#else
 	MAXIMUM_EXPLOSIONS_PER_TICK = 64,
-	/* what weapons and grenades deal, remembered (a power of two) */
+#endif
+	/* what weapons and grenades deal, remembered (a power of two; port: 256
+	on the Dreamcast's network disc: a multiplayer map's weapons, grenades
+	and vehicles deal far fewer kinds, and past them the tags are walked;
+	1,024 took 29 KB of .bss, LAN M1) */
+#if defined(HALO_DC_NET_DIET)
+	/* port: 128 (phase ND, B3): a game's weapons, grenades and vehicles are well under it (the "damage rate cache
+	peak" line) */
+	DAMAGE_RATE_CACHE_SIZE = 128,
+#elif defined(HALO_DREAMCAST)
+	DAMAGE_RATE_CACHE_SIZE = 256,
+#else
 	DAMAGE_RATE_CACHE_SIZE = 1024,
-	/* the damage events kept for killing blows */
+#endif
+	/* the damage events kept for killing blows (port: a quarter of them on
+	the Dreamcast, as elsewhere) */
+#if defined(HALO_DC_NET_DIET)
+	RESERVED_KILL_EVENTS = 16,
+#elif defined(HALO_DREAMCAST)
+	RESERVED_KILL_EVENTS = 32,
+#else
 	RESERVED_KILL_EVENTS = 64,
+#endif
 	/* tags within tags followed looking for a damage effect */
 	MAXIMUM_TAG_DEPTH = 4,
 	/* the ticks of where players' units and vehicles were, a power of two
@@ -133,13 +175,24 @@ enum
 	/* where each player's unit was, every so many ticks, and how many of
 	those are kept (a power of two: about thirteen seconds; what they fire
 	outlives the history: a rocket's flight, a grenade its thrower) */
+	/* port: every 6 ticks, 64 points, on the Dreamcast's network disc: the
+	same thirteen seconds at half the points (a hit's reach widens by the
+	interval: the check reads it), 49 KB of .bss to 25 (LAN M1) */
+#if defined(HALO_DREAMCAST)
+	PLAYER_TRAIL_INTERVAL_TICKS = 6,
+#else
 	PLAYER_TRAIL_INTERVAL_TICKS = 3,
+#endif
 	/* ... looked over from no earlier than the report's machine's round
 	trip and this before now (a report made longer ago, sent again after a
 	loss, has its shooter where they were then; one that says it was made
 	long ago does not look further back than that) */
 	PLAYER_TRAIL_REPORT_SLACK_TICKS = TICKS_PER_SECOND,
+#if defined(HALO_DREAMCAST)
+	PLAYER_TRAIL_POINTS = 64,
+#else
 	PLAYER_TRAIL_POINTS = 128,
+#endif
 	PLAYER_TRAIL_TICKS = PLAYER_TRAIL_INTERVAL_TICKS * PLAYER_TRAIL_POINTS,
 };
 
@@ -358,7 +411,7 @@ static short damage_event_count;
 /* ... dealing a client's report */
 static boolean damage_dealing_report;
 /* ... each player's weapons of late, and hits left */
-static struct
+static struct damage_player
 {
 	long definition_indices[MAXIMUM_RECENT_WEAPONS];
 	long times[MAXIMUM_RECENT_WEAPONS];
@@ -372,10 +425,15 @@ static struct
 	long unarmed_time;
 	real hit_seconds;
 	long hit_seconds_time;
-} damage_players[MAXIMUM_TRACKED_PLAYERS];
+}
+#if defined(HALO_DC_NET_PLAYERS_BY_GAME)
+	*damage_players; /* port: TRACKED_PLAYERS of them, damage_players_fit */
+#else
+	damage_players[MAXIMUM_TRACKED_PLAYERS];
+#endif
 /* ... the explosions whose hits came this tick, each paid for once, and
 the objects each hit (each once), each player's */
-static struct
+static struct damage_explosion_set
 {
 	long time;
 	short count;
@@ -385,19 +443,29 @@ static struct
 		real_point3d epicenter;
 		long object_index;
 	} explosions[MAXIMUM_EXPLOSIONS_PER_TICK];
-} damage_explosions[MAXIMUM_TRACKED_PLAYERS];
+}
+#if defined(HALO_DC_NET_PLAYERS_BY_GAME)
+	*damage_explosions;
+#else
+	damage_explosions[MAXIMUM_TRACKED_PLAYERS];
+#endif
 /* ... where each player's unit and vehicle were at each of the last ticks
 (and whether they drove it) */
 static struct damage_history_tick
 {
 	long time;
-	struct
+	struct damage_history_object
 	{
 		long object_index;
 		real_point3d position;
 		real speed;
 		boolean driving;
-	} objects[MAXIMUM_TRACKED_PLAYERS][2];
+	}
+#if defined(HALO_DC_NET_PLAYERS_BY_GAME)
+		(*objects)[2]; /* port: TRACKED_PLAYERS rows in damage_history_objects */
+#else
+		objects[MAXIMUM_TRACKED_PLAYERS][2];
+#endif
 } damage_history[TARGET_HISTORY_TICKS];
 /* ... and where each player's living unit was every few ticks, longer (NONE
 for no time: none), how fast it or its vehicle went, and the size of the
@@ -408,7 +476,33 @@ static struct damage_trail_point
 	real_point3d position;
 	real speed;
 	real radius;
-} damage_trails[MAXIMUM_TRACKED_PLAYERS][PLAYER_TRAIL_POINTS];
+}
+#if defined(HALO_DC_NET_PLAYERS_BY_GAME)
+	(*damage_trails)[PLAYER_TRAIL_POINTS];
+#else
+	damage_trails[MAXIMUM_TRACKED_PLAYERS][PLAYER_TRAIL_POINTS];
+#endif
+
+#if defined(HALO_DC_NET_PLAYERS_BY_GAME)
+/* port: the Dreamcast's per-player tables taken from the heap for the game's
+players, not for the 16 the netcode can track (phase ONE-B, item 1,
+an internal note section 5): a game of up to 4 players (4
+consoles at 1 view) holds 4 players' worth (16 KB, not 64). A player is
+named by its datum's absolute index, and a player who leaves keeps its
+datum until the game ends, so a player who joins the game in progress may
+take a higher one: the tables grow to the players' data array's count
+(rounded up to 4) at every entry of this unit, before any index is read.
+If the heap cannot give them, they stay as they are, and a player past
+them is not tracked: every access below is bounded by TRACKED_PLAYERS. */
+#define TRACKED_PLAYERS damage_tracked_players
+static short damage_tracked_players;
+static struct damage_history_object (*damage_history_objects)[2];
+static void damage_players_fit(void);
+#define DAMAGE_PLAYERS_FIT() damage_players_fit()
+#else
+#define TRACKED_PLAYERS MAXIMUM_TRACKED_PLAYERS
+#define DAMAGE_PLAYERS_FIT() ((void)0)
+#endif
 /* ... what each weapon or grenade deals, as the tags have it (their walk
 is long): the hits a second of a damage effect from it, how it deals it
 (the _damage_source flags), and how far from its firer */
@@ -420,6 +514,7 @@ static struct damage_rate_cache_entry
 	byte kinds;
 	struct damage_reach reach;
 } damage_rate_cache[DAMAGE_RATE_CACHE_SIZE];
+static long damage_rate_cache_used; /* port: (phase ND's high-water line) */
 /* ... the players each damage event of this tick goes to the machines of
 (NONE for every machine), and the machine of its owner */
 static struct
@@ -437,6 +532,8 @@ static long damage_replayed_events;
 /* a client: its players' hits this tick */
 static struct distributed_hit_report damage_reports[MAXIMUM_HIT_REPORTS_PER_TICK];
 static short damage_report_count;
+/* ... sent to the host (port: also when full, on the Dreamcast) */
+static void distributed_send_hit_reports(void);
 /* ... replaying the host's killing blow (its player effect came before),
 and its killer and their score after it (NONE: none) */
 static boolean damage_replaying_kill;
@@ -634,6 +731,7 @@ boolean network_damage_deals(
 	real_vector3d const *object_normal,
 	boolean authorized)
 {
+	DAMAGE_PLAYERS_FIT();
 	if (game_connection() == _game_connection_network_client)
 	{
 		struct unit_datum *unit;
@@ -652,6 +750,11 @@ boolean network_damage_deals(
 
 			damage_replay_player_effect(unit->unit.player_index, &effect, 0.0f);
 		}
+		/* port: a full tick's reports go now, on the Dreamcast */
+#if defined(HALO_DREAMCAST)
+		if (damage_report_count == MAXIMUM_HIT_REPORTS_PER_TICK)
+			distributed_send_hit_reports();
+#endif
 		/* a hit of this machine's own player's, on the host's object */
 		if (distributed_player_is_local(damage->owner_player_index) &&
 			(network_objects_client_has(object_index) || static_target(object_index)) &&
@@ -659,6 +762,7 @@ boolean network_damage_deals(
 		{
 			struct distributed_hit_report *report = &damage_reports[damage_report_count++];
 
+			NET_PEAK("hit reports", damage_report_count, MAXIMUM_HIT_REPORTS_PER_TICK);
 			csmemset(report, 0, sizeof(*report));
 			report->object_index = object_index;
 			distributed_damage_from_data(damage, &report->damage);
@@ -699,6 +803,7 @@ players' screen effects (which came as their own) */
 boolean network_damage_replaying_kill(
 	void)
 {
+	DAMAGE_PLAYERS_FIT();
 	return damage_replaying_kill;
 }
 
@@ -708,6 +813,7 @@ boolean network_damage_killer_score(
 	long player_index,
 	long *score)
 {
+	DAMAGE_PLAYERS_FIT();
 	if (!damage_replaying_kill || damage_replaying_killer == NONE || player_index != damage_replaying_killer)
 		return FALSE;
 	*score = damage_replaying_killer_score;
@@ -720,8 +826,14 @@ void network_damage_player_effect(
 	struct damage_data const *damage,
 	real total_damage)
 {
+	DAMAGE_PLAYERS_FIT();
 	struct distributed_damage_event *event;
 
+	if (game_connection() == _game_connection_network_server &&
+		damage_event_count >= MAXIMUM_DAMAGE_EVENTS_PER_TICK - RESERVED_KILL_EVENTS)
+	{
+		NET_REFUSED("damage events");
+	}
 	/* (a weapon's own shake of the player firing it their machine shows
 	itself, network_damage_deals) */
 	if (game_connection() != _game_connection_network_server ||
@@ -756,7 +868,10 @@ static struct distributed_damage_event *damage_event_new(
 	struct distributed_damage_event *event;
 
 	if (damage_event_count >= MAXIMUM_DAMAGE_EVENTS_PER_TICK - (kill ? 0 : RESERVED_KILL_EVENTS))
+	{
+		NET_REFUSED("damage events");
 		return NULL;
+	}
 	event = &damage_events[damage_event_count++];
 	csmemset(event, 0, sizeof(*event));
 	event->kind = kind;
@@ -782,6 +897,7 @@ void network_damage_aftermath(
 	short material_index,
 	long victim_player_index)
 {
+	DAMAGE_PLAYERS_FIT();
 	struct distributed_damage_event *event;
 	struct unit_datum *unit;
 	boolean kill;
@@ -1127,6 +1243,7 @@ static real distributed_source_deals(
 		}
 		if (entry->source_index == NONE)
 		{
+			NET_PEAK("damage rate cache", ++damage_rate_cache_used, DAMAGE_RATE_CACHE_SIZE);
 			entry->source_index = source_index;
 			entry->damage_index = damage_index;
 			entry->rate = distributed_source_deals_uncached(source_index, damage_index, grenade, &entry->kinds,
@@ -1136,6 +1253,7 @@ static real distributed_source_deals(
 			return entry->rate;
 		}
 	}
+	NET_REFUSED("damage rate cache");
 	return distributed_source_deals_uncached(source_index, damage_index, grenade, kinds, reach);
 }
 
@@ -1310,7 +1428,7 @@ static void distributed_note_targets(
 	short player_index;
 
 	tick->time = game_time_get();
-	for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
+	for (player_index = 0; player_index < TRACKED_PLAYERS; player_index++)
 	{
 		long unit_index = distributed_living_unit(distributed_player(player_index));
 		short slot;
@@ -1402,7 +1520,7 @@ static short distributed_target_seen(
 			short player_index;
 
 			column_player_index = NONE;
-			for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS && column_player_index == NONE;
+			for (player_index = 0; player_index < TRACKED_PLAYERS && column_player_index == NONE;
 				player_index++)
 			{
 				short slot;
@@ -1552,7 +1670,7 @@ static void distributed_note_weapons(
 		long units[2];
 		short unit_number;
 
-		if (player_index >= MAXIMUM_TRACKED_PLAYERS || unit_index == NONE)
+		if (player_index >= TRACKED_PLAYERS || unit_index == NONE)
 			continue;
 		damage_players[player_index].unarmed_melee_damage_index = unit_unarmed_melee_damage(unit_index);
 		damage_players[player_index].unarmed_time = game_time_get();
@@ -1767,7 +1885,7 @@ static boolean distributed_report_valid(
 	short throw_index = NONE;
 
 	/* that machine's player */
-	if (player_index == NO_PLAYER || player_index >= MAXIMUM_TRACKED_PLAYERS ||
+	if (player_index == NO_PLAYER || player_index >= TRACKED_PLAYERS ||
 		!(player = distributed_player(player_index)) || !distributed_machine_has_player(machine_index, player_index))
 	{
 		return FALSE;
@@ -1956,6 +2074,7 @@ void network_damage_handle_reports(
 	void const *entries,
 	short count)
 {
+	DAMAGE_PLAYERS_FIT();
 	struct distributed_hit_report const *reports = (struct distributed_hit_report const *)entries;
 	short index;
 
@@ -2041,7 +2160,7 @@ static void distributed_note_event_destinations(
 		}
 		if (tick->time != game_time_get())
 			continue;
-		for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
+		for (player_index = 0; player_index < TRACKED_PLAYERS; player_index++)
 		{
 			if ((tick->objects[player_index][0].object_index == event->object_index ||
 				tick->objects[player_index][1].object_index == event->object_index) &&
@@ -2137,6 +2256,7 @@ static void distributed_send_kills_reliably(
 void network_damage_host_tick(
 	void)
 {
+	DAMAGE_PLAYERS_FIT();
 	struct distributed_damage_event_message message;
 	short limit = MIN(MAXIMUM_ENTRIES_PER_MESSAGE, RELIABLE_ENTRIES(struct distributed_damage_event));
 	long machine_indices[HALO_PORT_MAXIMUM_NETWORK_MACHINES];
@@ -2173,6 +2293,7 @@ void network_damage_host_tick(
 		}
 	}
 	distributed_send_kills_reliably();
+	NET_PEAK("damage events", damage_event_count, MAXIMUM_DAMAGE_EVENTS_PER_TICK);
 	damage_event_count = 0;
 }
 
@@ -2182,6 +2303,7 @@ void network_damage_handle_events(
 	void const *entries,
 	short count)
 {
+	DAMAGE_PLAYERS_FIT();
 	struct distributed_damage_event const *events = (struct distributed_damage_event const *)entries;
 	short index;
 
@@ -2270,6 +2392,14 @@ void network_damage_handle_events(
 void network_damage_client_tick(
 	void)
 {
+	DAMAGE_PLAYERS_FIT();
+	distributed_send_hit_reports();
+}
+
+/* port: the client's tick's sending, which a full tick's reports call too */
+static void distributed_send_hit_reports(
+	void)
+{
 	struct distributed_hit_report_message message;
 	short limit = MIN(MAXIMUM_ENTRIES_PER_MESSAGE, RELIABLE_ENTRIES(struct distributed_hit_report));
 	short index;
@@ -2302,6 +2432,7 @@ void network_damage_statistics(
 	long *rejected_reports,
 	long *replayed_events)
 {
+	DAMAGE_PLAYERS_FIT();
 	*sent_reports = damage_sent_reports;
 	*dealt_reports = damage_dealt_reports;
 	*rejected_reports = damage_rejected_reports;
@@ -2315,6 +2446,7 @@ void network_damage_note_grenade(
 	long unit_index,
 	short grenade_type)
 {
+	DAMAGE_PLAYERS_FIT();
 	struct unit_datum *unit = unit_get(unit_index);
 	long player_index;
 	short index;
@@ -2326,7 +2458,7 @@ void network_damage_note_grenade(
 		return;
 	}
 	player_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(unit->unit.player_index);
-	if (player_index >= MAXIMUM_TRACKED_PLAYERS)
+	if (player_index >= TRACKED_PLAYERS)
 		return;
 	/* (in a free place, else the oldest's) */
 	for (index = 0; index < MAXIMUM_GRENADE_THROWS; index++)
@@ -2343,6 +2475,134 @@ void network_damage_note_grenade(
 	damage_players[player_index].throw_types[slot] = grenade_type;
 }
 
+/* a player's own rows, as a new game has them */
+static void damage_player_reset(
+	short player_index)
+{
+	short index;
+
+	csmemset(&damage_players[player_index], 0, sizeof(damage_players[player_index]));
+	for (index = 0; index < MAXIMUM_RECENT_WEAPONS; index++)
+		damage_players[player_index].definition_indices[index] = NONE;
+	damage_players[player_index].unarmed_melee_damage_index = NONE;
+	for (index = 0; index < MAXIMUM_GRENADE_THROWS; index++)
+		damage_players[player_index].throw_times[index] = NONE;
+	damage_players[player_index].driven_time = -RECENT_WEAPON_TICKS - 1;
+	damage_players[player_index].hit_seconds = HIT_REPORT_BURST_SECONDS;
+	damage_explosions[player_index].time = NONE;
+	damage_explosions[player_index].count = 0;
+	for (index = 0; index < PLAYER_TRAIL_POINTS; index++)
+		damage_trails[player_index][index].time = NONE;
+}
+
+#if defined(HALO_DC_NET_PLAYERS_BY_GAME)
+/* the tables for the players' data array's count (rounded up to 4, at least
+4, at most MAXIMUM_TRACKED_PLAYERS), grown in place of the old with the
+rows kept; a new player's rows as a new game's, its history rows no object */
+static void damage_players_fit(
+	void)
+{
+	short needed = player_data ? player_data->count : 0;
+	short capacity;
+	short old = damage_tracked_players;
+	short player_index;
+	short tick;
+	struct damage_player *players;
+	struct damage_explosion_set *explosions;
+	struct damage_trail_point (*trails)[PLAYER_TRAIL_POINTS];
+	struct damage_history_object (*objects)[2];
+
+	if (needed <= old && damage_players)
+		return;
+	capacity = (short)((needed + 3) & ~3);
+	if (capacity < 4)
+		capacity = 4;
+	if (capacity > MAXIMUM_TRACKED_PLAYERS)
+		capacity = MAXIMUM_TRACKED_PLAYERS;
+	if (capacity <= old && damage_players)
+		return;
+	players = malloc(capacity * sizeof(*players));
+	explosions = malloc(capacity * sizeof(*explosions));
+	trails = malloc(capacity * sizeof(*trails));
+	objects = malloc(TARGET_HISTORY_TICKS * capacity * sizeof(*objects));
+	if (!players || !explosions || !trails || !objects)
+	{
+		static boolean logged;
+
+		if (players)
+			free(players);
+		if (explosions)
+			free(explosions);
+		if (trails)
+			free(trails);
+		if (objects)
+			free(objects);
+		if (!logged)
+		{
+			logged = TRUE;
+			error(2, "network damage: no heap for %d players' tables: players past %d not tracked",
+				capacity, old);
+		}
+		return;
+	}
+	if (old)
+	{
+		csmemcpy(players, damage_players, old * sizeof(*players));
+		csmemcpy(explosions, damage_explosions, old * sizeof(*explosions));
+		csmemcpy(trails, damage_trails, old * sizeof(*trails));
+	}
+	for (tick = 0; tick < TARGET_HISTORY_TICKS; tick++)
+	{
+		if (old)
+			csmemcpy(objects + tick * capacity, damage_history_objects + tick * old, old * sizeof(*objects));
+		for (player_index = old; player_index < capacity; player_index++)
+		{
+			csmemset(objects[tick * capacity + player_index], 0, sizeof(*objects));
+			objects[tick * capacity + player_index][0].object_index = NONE;
+			objects[tick * capacity + player_index][1].object_index = NONE;
+		}
+		damage_history[tick].objects = objects + tick * capacity;
+	}
+	if (damage_players)
+		free(damage_players);
+	if (damage_explosions)
+		free(damage_explosions);
+	if (damage_trails)
+		free(damage_trails);
+	if (damage_history_objects)
+		free(damage_history_objects);
+	damage_players = players;
+	damage_explosions = explosions;
+	damage_trails = trails;
+	damage_history_objects = objects;
+	damage_tracked_players = capacity;
+	for (player_index = old; player_index < capacity; player_index++)
+		damage_player_reset(player_index);
+}
+#endif
+
+#if defined(HALO_DC_ONE_PROGRAM) && defined(HALO_DC_NET_PLAYERS_BY_GAME)
+/* port: (the Dreamcast's one program, phase OP1) the tables given back as a network mode ends: the next game frees them
+otherwise, and the one program's split screen has no next network game (dc_one_program.c) */
+void network_damage_release(
+	void)
+{
+	if (damage_players)
+		free(damage_players);
+	if (damage_explosions)
+		free(damage_explosions);
+	if (damage_trails)
+		free(damage_trails);
+	if (damage_history_objects)
+		free(damage_history_objects);
+	damage_players = NULL;
+	damage_explosions = NULL;
+	damage_trails = NULL;
+	damage_history_objects = NULL;
+	damage_tracked_players = 0;
+}
+#endif
+
 void network_damage_new_game(
 	void)
 {
@@ -2352,25 +2612,29 @@ void network_damage_new_game(
 	damage_report_count = 0;
 	damage_dealing_report = FALSE;
 	damage_replaying_kill = FALSE;
-	csmemset(damage_players, 0, sizeof(damage_players));
 	for (player_index = 0; player_index < TARGET_HISTORY_TICKS; player_index++)
 		damage_history[player_index].time = NONE;
+#if defined(HALO_DC_NET_PLAYERS_BY_GAME)
+	/* (a new game's tables, for its players: the last game's are given back) */
+	if (damage_players)
+		free(damage_players);
+	if (damage_explosions)
+		free(damage_explosions);
+	if (damage_trails)
+		free(damage_trails);
+	if (damage_history_objects)
+		free(damage_history_objects);
+	damage_players = NULL;
+	damage_explosions = NULL;
+	damage_trails = NULL;
+	damage_history_objects = NULL;
+	damage_tracked_players = 0;
+	damage_players_fit();
+#else
 	for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
-	{
-		short index;
-
-		for (index = 0; index < MAXIMUM_RECENT_WEAPONS; index++)
-			damage_players[player_index].definition_indices[index] = NONE;
-		damage_players[player_index].unarmed_melee_damage_index = NONE;
-		for (index = 0; index < MAXIMUM_GRENADE_THROWS; index++)
-			damage_players[player_index].throw_times[index] = NONE;
-		damage_players[player_index].driven_time = -RECENT_WEAPON_TICKS - 1;
-		damage_players[player_index].hit_seconds = HIT_REPORT_BURST_SECONDS;
-		damage_explosions[player_index].time = NONE;
-		damage_explosions[player_index].count = 0;
-		for (index = 0; index < PLAYER_TRAIL_POINTS; index++)
-			damage_trails[player_index][index].time = NONE;
-	}
+		damage_player_reset(player_index);
+#endif
 	for (player_index = 0; player_index < DAMAGE_RATE_CACHE_SIZE; player_index++)
 		damage_rate_cache[player_index].source_index = NONE;
+	damage_rate_cache_used = 0;
 }

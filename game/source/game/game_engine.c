@@ -541,6 +541,13 @@ symbols in this file:
 #include "errors.h"
 #include "aim_assist.h"
 #include "game_engine.h"
+#include "dc_resting.h" /* port: (phase N107, the probe's --touch-peek) */
+#include "dc_tick_wins.h" /* port: (phase OB-TICK's GE-L) */
+/* (the header's datum without the touch mark: dc_resting.h's DC_OBJECT_PEEK only under the probe's --touch-peek) */
+#define DC_OBJECT_PEEK_DIRECT(index) ((struct object_datum *)object_header_get(index)->datum)
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h" /* port: (phase AO: DC_AIM_ORDER, DC_AIM_PLAYERS) */
+#endif
 #include "game_engine_list.h"
 #include "game_engine_place.h"
 
@@ -593,6 +600,9 @@ struct network_game *network_game_server_get_game(struct network_game_server *se
 #include "units/bipeds.h"
 #include "units/units.h"
 #include "custom_edition_cache.h" /* port: port/linux/game/custom_edition_cache.c */
+#ifdef HALO_DC_DESPAWN
+#include "dc_despawn.h" /* port: phase DSP (dreamcast/src/dc_despawn.c) */
+#endif
 
 /* network_game_globals.c's */
 boolean network_game_distributed_client(void);
@@ -918,6 +928,14 @@ its goal index, so every player needs a goal slot */
 struct netgame_goal global_goal[MAX(32, MULTIPLAYER_MAXIMUM_PLAYERS)] = { 0 };
 struct game_variant global_variant = { 0 };
 struct game_engine *game_engine = NULL;
+#ifdef HALO_DC_DISC_CAMPAIGN
+/* port: the campaign disc has no game engine (build.py --disc campaign:
+dreamcast/src/dc_multiplayer_units.c's list names none), so game_engine is
+NULL throughout. Here it reads as the constant it is, and the compiler drops
+what only an engine's game runs (the other units read the variable, which
+stays NULL) */
+#define game_engine ((struct game_engine *)NULL)
+#endif
 
 extern struct game_engine_globals game_engine_globals;
 extern struct game_engine_stage global_stage;
@@ -2963,6 +2981,70 @@ void game_engine_post_rasterize_post_game(
 	return;
 }
 
+#ifdef DC_AIM_PLAYERS_BUILT
+/* port: (phase AO's AO2) whether any biped of the world passes the crosshair name's callback, distance and angle (the
+tests that need no ray): a superset of what find_closest_player_index's walk could take */
+static boolean aim_name_any_biped(
+	long player_index,
+	real_point3d const *camera_position,
+	real_vector3d const *facing_direction)
+{
+	struct object_iterator iterator;
+	struct object_datum *object;
+
+	object_iterator_new(&iterator, _object_mask_biped, 0);
+	while ((object = object_iterator_next(&iterator)) != NULL)
+	{
+		if (find_closest_player_callback(iterator.index, &player_index) &&
+			distance_squared3d(camera_position, &object->object.position) < 400.0f &&
+			autoaim_compute_target_name_angle(iterator.index, camera_position, facing_direction))
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+#ifdef HALO_DC_AIM_PLAYERS_CHECK
+/* (its check: where the walk is left out, the walk and the old tests run anyway; none of its candidates may pass) */
+static void aim_players_check(
+	long player_index,
+	real_point3d const *camera_position,
+	real_vector3d const *facing_direction)
+{
+	static unsigned long skipped, differ;
+	struct player_datum *player = player_get(player_index);
+	long object_indices[32];
+	long object_count = find_objects_from_point_vector(camera_position, facing_direction,
+		find_closest_player_callback, &player_index, NUMBEROF(object_indices), object_indices);
+	long k;
+
+	for (k = 0; k < object_count; k++)
+	{
+		struct unit_datum *candidate = unit_get(object_indices[k]);
+		real distance_squared = distance_squared3d(camera_position, &candidate->object.position);
+		real_point3d target_position;
+		real_vector3d target_direction;
+		real target_distance;
+		real target_angle;
+
+		if ((candidate->unit.active_camouflage < 1.0f ||
+			player->player_display_index == player_index_from_unit_index(object_indices[k])) &&
+			autoaim_compute_target(object_indices[k], camera_position, facing_direction, player->unit_index,
+				&target_position, &target_direction, &target_distance, &target_angle) &&
+			fabs(target_angle) < 0.13083334267139435 && distance_squared < 400.0f && distance_squared < 900.0f)
+		{
+			differ++;
+			printf("halo: aim players check: DIFFERENCE candidate %ld passes where the walk was left out\n",
+				object_indices[k]);
+		}
+	}
+	if ((++skipped & 255) == 0)
+		printf("halo: aim players check: %lu walks left out, %lu differ\n", skipped, differ);
+}
+#endif
+#endif
+
 static long find_closest_player_index(
 	long player_index)
 {
@@ -2988,6 +3070,20 @@ static long find_closest_player_index(
 		player_control_get_facing_direction(
 			player->local_player_index,
 			&facing_direction);
+#ifdef DC_AIM_PLAYERS_BUILT
+		/* port: (phase AO's AO2; build.py --aim-players) the PVS's walk (every collideable object of every cluster the
+		eye's cluster sees, about 150 us a view on the console) only when some biped could pass: every candidate it can
+		give is a biped the callback takes, so when no biped in the world is both nearer than the name's 20 units and
+		within its angle, the answer is NONE without it. Exact (--aim-players-check walks anyway and compares) */
+		if (DC_AIM_PLAYERS && !aim_name_any_biped(player_index, &camera_position, &facing_direction))
+		{
+#ifdef HALO_DC_AIM_PLAYERS_CHECK
+			aim_players_check(player_index, &camera_position, &facing_direction);
+#endif
+			object_count = 0;
+		}
+		else
+#endif
 		object_count = find_objects_from_point_vector(
 			&camera_position,
 			&facing_direction,
@@ -3008,6 +3104,48 @@ static long find_closest_player_index(
 			real target_distance;
 			real target_angle;
 
+#ifdef DC_AIM_ORDER_BUILT
+			/* port: (phase AO, N124's find; build.py --aim-order) the same tests, the line of sight last. The ray
+			(about 200 us a candidate on the console) went to every live biped in the eye's PVS before the angle and
+			the distance said no; now the distance, then the target point's angle (autoaim_compute_target's own
+			arithmetic), the ray only for a candidate both pass (aim_assist.c). The same answer: every test is
+			side-effect free (--aim-order-check compares the old order's verdict for every candidate) */
+			if (DC_AIM_ORDER)
+			{
+				boolean hit = (candidate->unit.active_camouflage < 1.0f ||
+					player->player_display_index == player_index_from_unit_index(candidate_object_index)) &&
+					distance_squared < 400.0f &&
+					autoaim_compute_target_name_check(candidate_object_index, &camera_position, &facing_direction,
+						player->unit_index);
+
+#ifdef HALO_DC_AIM_ORDER_CHECK
+				{
+					static unsigned long checked, hits, differ;
+					boolean old = (candidate->unit.active_camouflage < 1.0f ||
+						player->player_display_index == player_index_from_unit_index(candidate_object_index)) &&
+						autoaim_compute_target(candidate_object_index, &camera_position, &facing_direction,
+							player->unit_index, &target_position, &target_direction, &target_distance,
+							&target_angle) &&
+						fabs(target_angle) < 0.13083334267139435 && distance_squared < 400.0f &&
+						distance_squared < 900.0f;
+
+					hits += old;
+					if (old != hit)
+					{
+						differ++;
+						printf("halo: aim order check: DIFFERENCE candidate %ld: old %d new %d\n",
+							candidate_object_index, (int)old, (int)hit);
+					}
+					if ((++checked & 255) == 0)
+						printf("halo: aim order check: %lu candidates, %lu passing, %lu differ\n", checked, hits,
+							differ);
+				}
+#endif
+				if (hit)
+					best_object_index = candidate_object_index;
+				continue;
+			}
+#endif
 			if ((candidate->unit.active_camouflage < 1.0f ||
 				player->player_display_index == player_index_from_unit_index(candidate_object_index)) &&
 				autoaim_compute_target(
@@ -3620,7 +3758,7 @@ static boolean find_closest_player_callback(
 {
 	long excluded_player = *(long *)custom_data;
 	boolean result = FALSE;
-	struct object_datum *object = object_get(object_index);
+	struct object_datum *object = DC_OBJECT_PEEK(object_index); /* port: (N107) reads */
 
 	if (!TEST_FLAG(object->object.flags, _object_invisible_bit) &&
 		TEST_FLAG(_object_mask_biped, object->object.type) &&
@@ -3645,9 +3783,26 @@ static void game_engine_update_purge(
 		struct object_iterator item_iterator;
 
 		object_iterator_new(&item_iterator, _object_mask_item, 0);
+#if defined(HALO_DC_TOUCH_PEEK)
+		/* port: (N107, the probe's --touch-peek) reads; object_delete marks what it deletes */
+		while (object_iterator_next_peek(&item_iterator))
+		{
+			struct item_datum *item = (struct item_datum *)DC_OBJECT_PEEK(item_iterator.index);
+#elif defined(DC_TICK_GEL_BUILT)
+		/* port: (phase OB-TICK's GE-L, build.py --engine-item-peek) the scan reads: without the touch mark (a resting item then
+		stays unmarked, its skip needing no digest of its block); object_delete marks what it deletes */
+		boolean peek = DC_TICK_GEL();
+
+		while (peek ? object_iterator_next_peek(&item_iterator) != NULL : object_iterator_next(&item_iterator) != NULL)
+		{
+			struct item_datum *item = peek ? (struct item_datum *)((struct object_header_datum *)((char *)object_header_data->data +
+				sizeof(struct object_header_datum) * DATUM_INDEX_TO_ABSOLUTE_INDEX(item_iterator.index)))->datum :
+				item_get(item_iterator.index);
+#else
 		while (object_iterator_next(&item_iterator))
 		{
 			struct item_datum *item = item_get(item_iterator.index);
+#endif
 
 			if (item->item.last_owned_time < cutoff_time &&
 				!TEST_FLAG(item->item.flags, _item_attached_to_unit_bit))
@@ -3677,6 +3832,13 @@ static void game_engine_update_purge(
 			}
 		}
 	}
+
+#ifdef HALO_DC_DESPAWN
+	/* port: phase DSP (build.py --despawn-*; B1 and S1 on by default in the multiplayer disc since 2026-11-12, the
+	user's choice, the project plan D103-D104): bodies and dropped items gone sooner than the 30 s above (dc_despawn.c) */
+	if (!network_game_distributed_client())
+		dc_despawn_update();
+#endif
 
 	return;
 }
@@ -4186,7 +4348,9 @@ void game_engine_dispose(
 		if (game_engine->dispose)
 			game_engine->dispose();
 
+#ifndef HALO_DC_DISC_CAMPAIGN /* port: (a constant there: above) */
 		game_engine = NULL;
+#endif
 	}
 
 	return;
@@ -4216,6 +4380,8 @@ static void game_engine_build_lighting(
 	void)
 {
 	long player_count = 0;
+	/* port: the Xbox's (D2, an internal note) */
+	long object_count = 0;
 
 	{
 		struct data_iterator iterator;
@@ -4225,10 +4391,55 @@ static void game_engine_build_lighting(
 			player_count++;
 	}
 
-	/* port: the Xbox turned dynamic lights off past 13 players, or past 8
-	with two vehicles, and the flashlight off past 4 players or 4 vehicles.
-	A match on a map with a few vehicles then had a flashlight, and the next
-	one did not. The beam is a dynamic light, so both stay on. */
+	/* port: the Xbox's code (D2: lights off in busy multiplayer games; an internal note) */
+	if (global_variant.universal_variant.vehicle_set != _game_engine_vehicles_none)
+	{
+		if (global_variant.game_engine_index == game_engine_race)
+		{
+			struct scenario *scenario = global_scenario_get();
+			short flag_index;
+
+			for (flag_index = 0;
+				flag_index < scenario->netgame_flags.count;
+				flag_index++)
+			{
+				struct scenario_netgame_flag *flag = TAG_BLOCK_GET_ELEMENT(
+					&scenario->netgame_flags,
+					flag_index,
+					struct scenario_netgame_flag);
+
+				if (flag->type == _netgame_flag_race_vehicle)
+					object_count++;
+			}
+
+			if (object_count > player_count)
+				object_count = player_count;
+		}
+		else
+		{
+			struct object_iterator object_iterator;
+
+			object_iterator_new(
+				&object_iterator,
+				_object_mask_vehicle,
+				0);
+			while (object_iterator_next(&object_iterator))
+				object_count++;
+		}
+	}
+
+	if ((player_count > 8 && object_count >= 2) ||
+		player_count >= 13)
+	{
+		SET_FLAG(game_engine_globals.flags, _game_engine_disable_dynamic_light_bit, TRUE);
+	}
+
+	if (player_count > 4 ||
+		object_count >= 4 ||
+		TEST_FLAG(game_engine_globals.flags, _game_engine_disable_dynamic_light_bit))
+	{
+		SET_FLAG(game_engine_globals.flags, _game_engine_disable_integrated_lights_bit, TRUE);
+	}
 
 	if (player_count >= 5)
 		SET_FLAG(game_engine_globals.flags, _game_engine_5_or_more_players_bit, TRUE);
@@ -4239,9 +4450,127 @@ static void game_engine_build_lighting(
 	return;
 }
 
+/* port: (small-wins step 17, build.py --teleporter-index; N37 row 7: a game's
+every player walked every netgame flag of the map each tick for a teleporter
+source within half a unit, 0.3 ms at 4 views in CTF; a map has a few sources
+or none) the map's teleporter source flags made once, in their order, and the
+first within half a unit of the unit found from them: the walk's answer (the
+first flag in order of that type within that distance), as the same test of
+the same floats */
+#if defined(HALO_DC_SMALL_WINS_4_AB)
+#include "dc_bench.h"
+#define teleporter_index() (DC_AB3(DC_AB3_TELEPORTER_INDEX) != 0)
+#elif defined(HALO_DC_TELEPORTER_INDEX)
+#define teleporter_index() TRUE
+#else
+#define teleporter_index() FALSE
+#endif
+#if defined(HALO_DC_TELEPORTER_INDEX) || defined(HALO_DC_SMALL_WINS_4_AB)
+#define HALO_DC_TELEPORTER_INDEX_CODE 1
+enum { TELEPORTER_SOURCES_MAXIMUM = 64 };
+static struct
+{
+	boolean valid;
+	struct scenario const *scenario;
+	void const *flags;
+	long flag_count;
+	long count;
+	long indices[TELEPORTER_SOURCES_MAXIMUM];
+#ifdef HALO_DC_TELEPORTER_INDEX_CHECK
+	unsigned long checks, differs;
+#endif
+} teleporter_sources;
+
+/* the first source flag within half a unit of the point, NONE for none, by
+the walk's own test; -2 when the list could not be made (more sources than it
+holds): the walk is made */
+static long teleporter_source_find(
+	struct scenario *scenario,
+	real_point3d const *position)
+{
+	long index;
+
+	if (!teleporter_sources.valid || teleporter_sources.scenario != scenario ||
+		teleporter_sources.flags != scenario->netgame_flags.address ||
+		teleporter_sources.flag_count != scenario->netgame_flags.count)
+	{
+		long flag_index;
+
+		teleporter_sources.valid = TRUE;
+		teleporter_sources.scenario = scenario;
+		teleporter_sources.flags = scenario->netgame_flags.address;
+		teleporter_sources.flag_count = scenario->netgame_flags.count;
+		teleporter_sources.count = 0;
+		for (flag_index = 0; flag_index < scenario->netgame_flags.count; flag_index++)
+		{
+			struct scenario_netgame_flag *flag = TAG_BLOCK_GET_ELEMENT(
+				&scenario->netgame_flags,
+				flag_index,
+				struct scenario_netgame_flag);
+
+			if (flag->type == _netgame_flag_teleporter_source)
+			{
+				if (teleporter_sources.count == TELEPORTER_SOURCES_MAXIMUM)
+				{
+					teleporter_sources.count = -1;
+					break;
+				}
+				teleporter_sources.indices[teleporter_sources.count++] = flag_index;
+			}
+		}
+	}
+	if (teleporter_sources.count < 0)
+		return -2;
+	for (index = 0; index < teleporter_sources.count; index++)
+	{
+		struct scenario_netgame_flag *flag = TAG_BLOCK_GET_ELEMENT(
+			&scenario->netgame_flags,
+			teleporter_sources.indices[index],
+			struct scenario_netgame_flag);
+		real radius_squared = 0.5f * 0.5f;
+
+		if (!(distance_squared3d(&flag->position, position) > radius_squared))
+			return teleporter_sources.indices[index];
+	}
+
+	return NONE;
+}
+#endif
+
+#if defined(HALO_DC_ITEM_SPAWN_ONCE) || defined(HALO_DC_FTIS_AB)
+/* port: (phase IS, build.py --item-spawn-once; N199's, an internal note) the netgame equipment of the game's
+type and each one's period, made once a game (a new map, or another game type or equipment block, makes it again):
+each tick tests only the game time against the distinct periods, and on a tick one divides, spawns from the list in
+the block's order, as the walk does (the same spawns, the same random calls) */
+#define HALO_DC_ITEM_SPAWN_ONCE_CODE 1
+enum { ITEM_SPAWNS_MAXIMUM = 128, ITEM_SPAWN_PERIODS_MAXIMUM = 8 };
+static struct
+{
+	boolean valid;
+	struct scenario const *scenario;
+	void const *equipment;
+	long equipment_count;
+	long game_type;
+	short count; /* (-1: more than the list holds, the walk is made) */
+	short period_count;
+	long indices[ITEM_SPAWNS_MAXIMUM];
+	long periods[ITEM_SPAWNS_MAXIMUM];
+	long distinct[ITEM_SPAWN_PERIODS_MAXIMUM];
+#ifdef HALO_DC_ITEM_SPAWN_ONCE_CHECK
+	unsigned long checks, differs, spawned;
+#endif
+} item_spawns;
+#endif
+
 void game_engine_dispose_from_old_map(
 	void)
 {
+#ifdef HALO_DC_TELEPORTER_INDEX_CODE
+	teleporter_sources.valid = FALSE;
+#endif
+#ifdef HALO_DC_ITEM_SPAWN_ONCE_CODE
+	item_spawns.valid = FALSE; /* port: (phase IS) */
+#endif
 	if (game_engine && game_engine->dispose_from_old_map)
 		game_engine->dispose_from_old_map();
 
@@ -4425,6 +4754,42 @@ static void game_engine_update_teleporter(
 	}
 
 	source_flag_index = NONE;
+#ifdef HALO_DC_TELEPORTER_INDEX_CODE
+	if (teleporter_index())
+	{
+		long found = teleporter_source_find(scenario, &unit->object.position);
+
+#ifdef HALO_DC_TELEPORTER_INDEX_CHECK
+		{
+			long walked = NONE;
+
+			find_netgame_flags(&unit->object.position, 0.5f, 0.0f, _netgame_flag_teleporter_source, NONE, 1, &walked);
+			teleporter_sources.checks++;
+			if (found != -2 && found != walked && teleporter_sources.differs++ < 10)
+				printf("halo: teleporter index check: found %ld, the walk %ld\n", found, walked);
+			if (teleporter_sources.checks % 2000 == 0)
+				printf("halo: teleporter index check: %lu checks (%ld sources), %lu differ\n", teleporter_sources.checks,
+					teleporter_sources.count, teleporter_sources.differs);
+		}
+#endif
+		if (found == -2)
+		{
+			find_netgame_flags(
+				&unit->object.position,
+				0.5f,
+				0.0f,
+				_netgame_flag_teleporter_source,
+				NONE,
+				1,
+				&source_flag_index);
+		}
+		else
+		{
+			source_flag_index = found;
+		}
+	}
+	else
+#endif
 	find_netgame_flags(
 		&unit->object.position,
 		0.5f,
@@ -4605,7 +4970,13 @@ enum
 {
 	/* (a map places up to 80 vehicles, a Custom Edition map more: those
 	past this never came back) */
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast plays the Xbox levels only: 128 homes, not the
+	Custom Edition maps' 1024 (53 KB) */
+	MAXIMUM_VEHICLE_HOMES = 128
+#else
 	MAXIMUM_VEHICLE_HOMES = 1024
+#endif
 };
 
 static struct
@@ -4842,6 +5213,16 @@ void game_engine_update(
 
 		if (game_engine->update)
 			game_engine->update();
+
+#ifdef HALO_DC_VMU_SCORES
+		/* port: the match scores on the players' VMUs (build.py --vmu-scores, dc_vmu_scores_game.c): one load while no
+		VMU is on the bus; otherwise the scoreboard read every 15th tick and handed to a thread when it changed */
+		{
+			void halo_dc_vmu_scores_tick(void);
+
+			halo_dc_vmu_scores_tick();
+		}
+#endif
 
 		switch (game_engine_globals.postgame_state)
 		{
@@ -5580,6 +5961,13 @@ boolean game_engine_should_end_game(
 	{
 		should_end_game = TRUE;
 	}
+#ifdef HALO_DC_TEST_GAME_SECONDS
+	/* port: TEST ONLY (build.py --test-game-seconds, phase MSS): the game ends
+	after this many seconds, as a time limit ends it, so a scripted run reaches
+	the game's own end, scores and return to the menu */
+	if (game_engine && game_time_get() >= HALO_DC_TEST_GAME_SECONDS * (long)TICKS_PER_SECOND)
+		should_end_game = TRUE;
+#endif
 
 	return should_end_game;
 }
@@ -5791,6 +6179,11 @@ short game_engine_player_get_custom_motion_sensor_positions(
 void game_engine_render_nav_points(
 	short local_player_index)
 {
+#ifdef HALO_DC_PROBE_NO_GOAL_NAV
+	/* port: PROBE (N120): the game type's goal nav points not drawn, to size
+	their share of the HUD line */
+	return;
+#endif
 	if (game_engine &&
 		global_variant.universal_variant.goal_radar == _radar_nav_point &&
 		local_player_index != NONE)
@@ -7368,7 +7761,9 @@ void game_engine_initialize(
 		global_variant = *variant;
 		game_engine_variant_cleanup(&global_variant);
 		/* port: the cleaned variant's (the one given may be any number) */
+#ifndef HALO_DC_DISC_CAMPAIGN /* port: (none there: above) */
 		game_engine = game_engines[global_variant.game_engine_index];
+#endif
 	}
 
 	return;
@@ -7400,7 +7795,9 @@ void game_engine_initialize_for_new_map(
 				if (game_engine->dispose)
 					game_engine->dispose();
 
+#ifndef HALO_DC_DISC_CAMPAIGN /* port: (a constant there: above) */
 				game_engine = NULL;
+#endif
 			}
 		}
 
@@ -8041,24 +8438,31 @@ static void update_weapon_inventory(
 	return;
 }
 
-static void game_engine_update_weapons(
-	void)
+/* port: (N67 K1, build.py --item-index, or the A/B window of --item-index-ab) */
+#if defined(HALO_DC_ITEM_INDEX_AB)
+#include "dc_bench.h"
+#define ITEM_INDEX_ON (DC_AB3(DC_AB3_ITEM_INDEX) != 0)
+#else
+#define ITEM_INDEX_ON 1
+#endif
+
+/* port: (N67 K1) one item of the per-tick scan */
+static void game_engine_update_item(
+	long item_index)
 {
-	struct object_iterator iterator;
+#if defined(HALO_DC_TOUCH_PEEK) || defined(DC_TICK_GEL_BUILT)
+#if defined(HALO_DC_TOUCH_PEEK)
+	boolean peek = TRUE;
+#else
+	boolean peek = DC_TICK_GEL();
+#endif
+	/* port: (N107, the probe's --touch-peek; phase OB-TICK's GE-L, build.py --engine-item-peek) the scale written only when it
+	differs (the same value otherwise: the same state), through the marking getter */
+	struct item_datum *item = peek ? (struct item_datum *)DC_OBJECT_PEEK_DIRECT(item_index) : item_get(item_index);
+	real scale = 1.f;
 
-	match_assert(
-		"c:\\halo\\SOURCE\\game\\game_engine.c",
-		0x828,
-		NULL != game_engine);
-
-	object_iterator_new(
-		&iterator,
-		_object_mask_item,
-		0);
-	while (object_iterator_next(&iterator))
+	if (!peek)
 	{
-		struct item_datum *item = item_get(iterator.index);
-
 		if (TEST_FLAG(item->item.flags, _item_attached_to_unit_bit))
 		{
 			item->object.scale = 1.f;
@@ -8072,31 +8476,207 @@ static void game_engine_update_weapons(
 				definition->item.scale != 0.f
 					? definition->item.scale
 					: 1.f;
-
+		}
+		if (!TEST_FLAG(item->item.flags, _item_attached_to_unit_bit))
+		{
 			match_assert(
 				"c:\\halo\\SOURCE\\game\\game_engine.c",
 				0x83E,
 				(item->object.scale >= 0.5f) &&
 					(item->object.scale <= 3.f));
 		}
-
-		/*
-		 * Slot 0x38 is populated by the CTF and oddball engines. It receives
-		 * each objective weapon during the per-tick item scan.
-		 */
-		if (game_engine->objective_weapon_update)
+	}
+	else
+	{
+		if (!TEST_FLAG(item->item.flags, _item_attached_to_unit_bit))
 		{
-			struct weapon_datum *weapon = weapon_try_and_get(iterator.index);
+			struct item_definition *definition =
+				item_definition_get(item->definition_index);
 
-			if (weapon && weapon_is_flag(iterator.index))
+			scale = definition->item.scale != 0.f ? definition->item.scale : 1.f;
+		}
+		if (item->object.scale != scale)
+			item_get(item_index)->object.scale = scale;
+		if (!TEST_FLAG(item->item.flags, _item_attached_to_unit_bit))
+		{
+			match_assert(
+				"c:\\halo\\SOURCE\\game\\game_engine.c",
+				0x83E,
+				(item->object.scale >= 0.5f) &&
+					(item->object.scale <= 3.f));
+		}
+	}
+#else
+	struct item_datum *item = item_get(item_index);
+
+	if (TEST_FLAG(item->item.flags, _item_attached_to_unit_bit))
+	{
+		item->object.scale = 1.f;
+	}
+	else
+	{
+		struct item_definition *definition =
+			item_definition_get(item->definition_index);
+
+		item->object.scale =
+			definition->item.scale != 0.f
+				? definition->item.scale
+				: 1.f;
+
+		match_assert(
+			"c:\\halo\\SOURCE\\game\\game_engine.c",
+			0x83E,
+			(item->object.scale >= 0.5f) &&
+				(item->object.scale <= 3.f));
+	}
+#endif
+
+	/*
+	 * Slot 0x38 is populated by the CTF and oddball engines. It receives
+	 * each objective weapon during the per-tick item scan.
+	 */
+	if (game_engine->objective_weapon_update)
+	{
+#if defined(HALO_DC_TOUCH_PEEK) || defined(DC_TICK_GEL_BUILT)
+		if (peek)
+		{
+			/* port: (N107; phase OB-TICK's GE-L) read; a flag is got for its update */
+			struct object_header_datum *flag_header = object_header_try_and_get(item_index);
+			struct weapon_datum *weapon = flag_header && flag_header->type == _object_type_weapon &&
+				((weapon_definition_get(((struct weapon_datum *)flag_header->datum)->definition_index)->weapon.flags >> 3) & 1)
+				? weapon_try_and_get(item_index) : NULL;
+
+			if (weapon)
 			{
-				update_weapon_inventory(iterator.index);
+				update_weapon_inventory(item_index);
 				game_engine->objective_weapon_update(
-					iterator.index,
+					item_index,
+					weapon);
+			}
+		}
+		else
+#endif
+		{
+			struct weapon_datum *weapon = weapon_try_and_get(item_index);
+
+			if (weapon && weapon_is_flag(item_index))
+			{
+				update_weapon_inventory(item_index);
+				game_engine->objective_weapon_update(
+					item_index,
 					weapon);
 			}
 		}
 	}
+
+	return;
+}
+
+#ifdef HALO_DC_ITEM_INDEX_CHECK
+/* (the items the walk finds and the list holds, in order, compared) */
+static void game_engine_item_index_check(
+	short const *slots,
+	long slot_count)
+{
+	static unsigned long checks, differs;
+	struct object_iterator iterator;
+	long position = 0;
+	boolean differ = FALSE;
+
+	object_iterator_new(&iterator, _object_mask_item, 0);
+	while (object_iterator_next(&iterator))
+	{
+		struct object_header_datum const *header = (struct object_header_datum const *)
+			((char const *)object_header_data->data + sizeof(struct object_header_datum) * DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.index));
+
+		if (position >= slot_count || slots[position] != DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.index) ||
+			!header->identifier)
+			differ = TRUE;
+		position++;
+	}
+	if (position != slot_count)
+		differ = TRUE;
+	checks++;
+	if (differ && differs++ < 20)
+		printf("halo: item-index: DIFFERENCE: the walk finds %ld items, the list holds %ld\n", position, slot_count);
+	if (checks == 1 || !(checks % 500))
+		printf("halo: item-index: %lu scans checked, %lu differences\n", checks, differs);
+}
+#endif
+
+static void game_engine_update_weapons(
+	void)
+{
+	struct object_iterator iterator;
+#ifdef ITEM_INDEX_BUILT
+	long slot_count;
+	short const *slots = ITEM_INDEX_ON ? object_item_slots(&slot_count) : NULL;
+#endif
+
+	match_assert(
+		"c:\\halo\\SOURCE\\game\\game_engine.c",
+		0x828,
+		NULL != game_engine);
+
+#ifdef ITEM_INDEX_BUILT
+	/* port: (N67 K1, build.py --item-index) the items by the list the object code keeps, in the walk's order;
+	a call that can make or delete objects (the flags' update) has the place found again by the last slot done */
+	if (slots)
+	{
+		long position = 0;
+		long last = -1;
+
+#ifdef HALO_DC_ITEM_INDEX_CHECK
+		game_engine_item_index_check(slots, slot_count);
+#endif
+		while (position < slot_count)
+		{
+			short slot = slots[position];
+			struct object_header_datum const *header = (struct object_header_datum const *)
+				((char const *)object_header_data->data + sizeof(struct object_header_datum) * slot);
+
+			if (!header->identifier)
+			{
+				position++;
+				continue;
+			}
+			last = slot;
+			if (game_engine->objective_weapon_update)
+			{
+				long item_index = DATUM_INDEX_NEW(slot, header->identifier);
+
+				game_engine_update_item(item_index);
+				slots = object_item_slots(&slot_count);
+				if (!slots)
+				{
+					/* (the list dropped by a crowd of items: the walk from the slot after) */
+					object_iterator_new(&iterator, _object_mask_item, 0);
+					while (object_iterator_next(&iterator))
+					{
+						if (DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.index) > last)
+							game_engine_update_item(iterator.index);
+					}
+					return;
+				}
+				position = 0;
+				while (position < slot_count && slots[position] <= last)
+					position++;
+			}
+			else
+			{
+				game_engine_update_item(DATUM_INDEX_NEW(slot, header->identifier));
+				position++;
+			}
+		}
+		return;
+	}
+#endif
+	object_iterator_new(
+		&iterator,
+		_object_mask_item,
+		0);
+	while (object_iterator_next(&iterator))
+		game_engine_update_item(iterator.index);
 
 	return;
 }
@@ -8290,6 +8870,23 @@ static void game_engine_verify_current_map(
 	return;
 }
 
+/* port: (small-wins step 19, build.py --crosshair-stagger; N52 find 2, the user's yes 2026-10-30,
+the project plan section 3, cut tier 2) the player under the crosshair found every other frame a view
+(find_closest_player_index: a ray along the view and the aim assist's test of each unit it meets, 2.8 ms in
+CTF at 4 views): the frame between takes the last frame's answer, the name a frame later (33-130 ms) when
+the crosshair moves onto or off a player. Views alternate (the local player's index in the parity). */
+#if defined(HALO_DC_SMALL_WINS_6_AB)
+#include "dc_bench.h"
+#define crosshair_stagger() (DC_AB3(DC_AB3_CROSSHAIR_STAGGER) != 0)
+#elif defined(HALO_DC_CROSSHAIR_STAGGER)
+#define crosshair_stagger() TRUE
+#else
+#define crosshair_stagger() FALSE
+#endif
+#if defined(HALO_DC_CROSSHAIR_STAGGER) || defined(HALO_DC_SMALL_WINS_6_AB)
+#define HALO_DC_CROSSHAIR_STAGGER_CODE 1
+#endif
+
 static void internal_rasterize_target_name(
 	long player_index)
 {
@@ -8300,7 +8897,36 @@ static void internal_rasterize_target_name(
 	target_player_index = NONE;
 	if (player->local_player_index != NONE && player->unit_index != NONE)
 	{
+#ifdef HALO_DC_CROSSHAIR_STAGGER_CODE
+		{
+			static struct
+			{
+				long frame;
+				long player_index;
+				long target;
+			} kept[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
+			short local = player->local_player_index;
+			long frame = render.frame_index;
+
+			if (crosshair_stagger() && local >= 0 && local < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS &&
+				((frame + local) & 1) && kept[local].frame == frame - 1 && kept[local].player_index == player_index)
+			{
+				target_player_index = kept[local].target;
+			}
+			else
+			{
+				target_player_index = find_closest_player_index(player_index);
+				if (local >= 0 && local < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS)
+				{
+					kept[local].frame = frame;
+					kept[local].player_index = player_index;
+					kept[local].target = target_player_index;
+				}
+			}
+		}
+#else
 		target_player_index = find_closest_player_index(player_index);
+#endif
 		if (target_player_index == player_index)
 			target_player_index = NONE;
 	}
@@ -8829,6 +9455,184 @@ static long random_item(
 }
 
 
+#ifdef HALO_DC_PRELOAD_FIRST_SIGHT
+/* port: (build.py --preload-first-sight, phase N60) for the map-start
+preload (dc_xbox_pvr.c), the game type's multiplayer items: every
+permutation of its netgame equipment's and starting equipment's item
+collections (no scenario palette lists them: the first sight of a weapon on
+the floor read its textures in its frame) */
+static void halo_dc_predict_item_collection(
+	long item_collection_index)
+{
+	struct item_collection_definition *definition;
+	long permutation_index;
+
+	if (item_collection_index == NONE ||
+		tag_get_group_tag(item_collection_index) != ITEM_COLLECTION_DEFINITION_TAG)
+	{
+		return;
+	}
+	definition = item_collection_definition_get(item_collection_index);
+	for (permutation_index = 0; permutation_index < definition->permutations.count; permutation_index++)
+	{
+		struct item_permutation_definition *permutation = TAG_BLOCK_GET_ELEMENT(
+			&definition->permutations,
+			permutation_index,
+			struct item_permutation_definition);
+
+		if (permutation->item.index != NONE)
+			object_definition_predict(permutation->item.index);
+	}
+}
+
+void halo_dc_predict_netgame_items(
+	void)
+{
+	struct scenario *scenario = global_scenario_get();
+	long index;
+	short collection;
+
+	if (!scenario)
+		return;
+	for (index = 0; index < scenario->netgame_equipment.count; index++)
+	{
+		struct scenario_netgame_equipment *equipment = TAG_BLOCK_GET_ELEMENT(
+			&scenario->netgame_equipment, index, struct scenario_netgame_equipment);
+
+		/* (the game type's: game_engine.c's item spawn) */
+		if (match_game_type(game_engine_get_type(), NUMBEROF(equipment->game_type), equipment->game_type))
+			halo_dc_predict_item_collection(equipment->item_collection.index);
+	}
+	for (index = 0; index < scenario->scenario_starting_equipment.count; index++)
+	{
+		struct scenario_starting_equipment *equipment = TAG_BLOCK_GET_ELEMENT(
+			&scenario->scenario_starting_equipment, index, struct scenario_starting_equipment);
+
+		if (!match_game_type(game_engine_get_type(), NUMBEROF(equipment->game_type), equipment->game_type))
+			continue;
+		for (collection = 0; collection < (short)NUMBEROF(equipment->item_collection); collection++)
+			halo_dc_predict_item_collection(equipment->item_collection[collection].index);
+	}
+}
+#endif
+
+/* port: (phase IS: the walk's own period, made a function the list shares) an equipment's respawn period in ticks */
+static long item_spawn_period(
+	struct scenario_netgame_equipment const *equipment)
+{
+	long respawn_period = 30 * TICKS_PER_SECOND;
+	short respawn_time = equipment->spawn_time;
+
+	if (respawn_time == 0)
+	{
+		if (equipment->item_collection.index != NONE)
+		{
+			struct item_collection_definition *item_collection =
+				item_collection_definition_get(
+					equipment->item_collection.index);
+
+			respawn_time = item_collection->spawn_time;
+			if (respawn_time != 0)
+				respawn_period = respawn_time * TICKS_PER_SECOND;
+		}
+	}
+	else
+	{
+		respawn_period = respawn_time * TICKS_PER_SECOND;
+	}
+
+	return respawn_period;
+}
+
+/* port: (phase IS: the walk's own spawn, made a function the list shares) the equipment's item placed */
+static void item_spawn_place(
+	struct scenario_netgame_equipment const *equipment,
+	long respawn_period)
+{
+	long definition_index =
+		random_item(equipment->item_collection.index);
+	struct object_placement_data placement_data;
+	long object_index;
+
+	/* port: the gametype's no weapons on the map */
+	if (definition_index != NONE && game_variant_options_get()->no_map_weapons &&
+		object_definition_get(definition_index)->object.type == _object_type_weapon)
+	{
+		return;
+	}
+	object_placement_data_new(
+		&placement_data,
+		definition_index,
+		NONE);
+	placement_data.position = equipment->position;
+	/* port: Halo PC faces a Custom Edition map's items the way
+	their placements do, where the Xbox copied only the position */
+	if (custom_edition_cache_tags_loaded())
+		vector3d_from_angle(&placement_data.forward, equipment->facing);
+	object_index = object_new(&placement_data);
+	if (object_index != NONE)
+	{
+		struct item_datum *item = item_get(object_index);
+
+		object_set_garbage(object_index, FALSE);
+		if (TEST_FLAG(
+			equipment->flags,
+			_equipment_created_at_rest_bit))
+		{
+			SET_FLAG(item->object.flags, _object_at_rest_bit, TRUE);
+		}
+		item->item.last_owned_time +=
+			respawn_period - 30 * TICKS_PER_SECOND;
+	}
+}
+
+#ifdef HALO_DC_ITEM_SPAWN_ONCE_CODE
+/* the list made for this scenario, block and game type (FALSE: it could not be: the walk is made) */
+static boolean item_spawns_make(
+	struct scenario *scenario)
+{
+	long game_type = game_engine_get_type();
+	long equipment_index;
+
+	if (item_spawns.valid && item_spawns.scenario == scenario &&
+		item_spawns.equipment == scenario->netgame_equipment.address &&
+		item_spawns.equipment_count == scenario->netgame_equipment.count && item_spawns.game_type == game_type)
+		return item_spawns.count >= 0;
+	item_spawns.valid = TRUE;
+	item_spawns.scenario = scenario;
+	item_spawns.equipment = scenario->netgame_equipment.address;
+	item_spawns.equipment_count = scenario->netgame_equipment.count;
+	item_spawns.game_type = game_type;
+	item_spawns.count = 0;
+	item_spawns.period_count = 0;
+	for (equipment_index = 0; equipment_index < scenario->netgame_equipment.count; equipment_index++)
+	{
+		struct scenario_netgame_equipment *equipment = TAG_BLOCK_GET_ELEMENT(
+			&scenario->netgame_equipment, equipment_index, struct scenario_netgame_equipment);
+		long period;
+		short k;
+
+		if (!match_game_type(game_type, NUMBEROF(equipment->game_type), equipment->game_type))
+			continue;
+		period = item_spawn_period(equipment);
+		for (k = 0; k < item_spawns.period_count && item_spawns.distinct[k] != period; k++)
+			;
+		if (item_spawns.count == ITEM_SPAWNS_MAXIMUM || period <= 0 ||
+			(k == item_spawns.period_count && k == ITEM_SPAWN_PERIODS_MAXIMUM))
+		{
+			item_spawns.count = -1;
+			return FALSE;
+		}
+		if (k == item_spawns.period_count)
+			item_spawns.distinct[item_spawns.period_count++] = period;
+		item_spawns.indices[item_spawns.count] = equipment_index;
+		item_spawns.periods[item_spawns.count++] = period;
+	}
+
+	return TRUE;
+}
+#endif
+
 static void game_engine_update_item_spawn(
 	void)
 {
@@ -8841,6 +9645,58 @@ static void game_engine_update_item_spawn(
 	if (network_game_distributed_client())
 		return;
 
+#ifdef HALO_DC_ITEM_SPAWN_ONCE_CODE
+	if (DC_ITEM_SPAWN_ONCE && item_spawns_make(scenario))
+	{
+		long time = game_time_get();
+		short k;
+
+#ifdef HALO_DC_ITEM_SPAWN_ONCE_CHECK
+		/* (the walk's own list and periods, compared each tick) */
+		{
+			short at = 0;
+
+			for (equipment_index = 0; equipment_index < scenario->netgame_equipment.count; equipment_index++)
+			{
+				struct scenario_netgame_equipment *equipment = TAG_BLOCK_GET_ELEMENT(
+					&scenario->netgame_equipment, equipment_index, struct scenario_netgame_equipment);
+
+				if (!match_game_type(game_engine_get_type(), NUMBEROF(equipment->game_type), equipment->game_type))
+					continue;
+				if (at >= item_spawns.count || item_spawns.indices[at] != equipment_index ||
+					item_spawns.periods[at] != item_spawn_period(equipment))
+				{
+					item_spawns.differs++;
+					break;
+				}
+				at++;
+			}
+			if (at != item_spawns.count && equipment_index == scenario->netgame_equipment.count)
+				item_spawns.differs++;
+			if (!(++item_spawns.checks & 255) || item_spawns.checks == 1)
+				printf("halo: item-spawn-once-check: %lu ticks compared, %lu differ (%d spawns, %d periods, %lu placed)\n",
+					item_spawns.checks, item_spawns.differs, (int)item_spawns.count, (int)item_spawns.period_count,
+					item_spawns.spawned);
+		}
+#endif
+		for (k = 0; k < item_spawns.period_count && time % item_spawns.distinct[k] != 0; k++)
+			;
+		if (k == item_spawns.period_count)
+			return;
+		for (k = 0; k < item_spawns.count; k++)
+		{
+			if (time % item_spawns.periods[k] == 0)
+			{
+#ifdef HALO_DC_ITEM_SPAWN_ONCE_CHECK
+				item_spawns.spawned++;
+#endif
+				item_spawn_place(TAG_BLOCK_GET_ELEMENT(&scenario->netgame_equipment, item_spawns.indices[k],
+					struct scenario_netgame_equipment), item_spawns.periods[k]);
+			}
+		}
+		return;
+	}
+#endif
 	for (equipment_index = 0;
 		equipment_index < scenario->netgame_equipment.count;
 		equipment_index++)
@@ -8855,65 +9711,11 @@ static void game_engine_update_item_spawn(
 			NUMBEROF(equipment->game_type),
 			equipment->game_type))
 		{
-			long respawn_period = 30 * TICKS_PER_SECOND;
-			short respawn_time = equipment->spawn_time;
-
-			if (respawn_time == 0)
-			{
-				if (equipment->item_collection.index != NONE)
-				{
-					struct item_collection_definition *item_collection =
-						item_collection_definition_get(
-							equipment->item_collection.index);
-
-					respawn_time = item_collection->spawn_time;
-					if (respawn_time != 0)
-						respawn_period = respawn_time * TICKS_PER_SECOND;
-				}
-			}
-			else
-			{
-				respawn_period = respawn_time * TICKS_PER_SECOND;
-			}
+			/* port: (phase IS: the period and the spawn as functions the list shares, the same code) */
+			long respawn_period = item_spawn_period(equipment);
 
 			if (game_time_get() % respawn_period == 0)
-			{
-				long definition_index =
-					random_item(equipment->item_collection.index);
-				struct object_placement_data placement_data;
-				long object_index;
-
-				/* port: the gametype's no weapons on the map */
-				if (definition_index != NONE && game_variant_options_get()->no_map_weapons &&
-					object_definition_get(definition_index)->object.type == _object_type_weapon)
-				{
-					continue;
-				}
-				object_placement_data_new(
-					&placement_data,
-					definition_index,
-					NONE);
-				placement_data.position = equipment->position;
-				/* port: Halo PC faces a Custom Edition map's items the way
-				their placements do, where the Xbox copied only the position */
-				if (custom_edition_cache_tags_loaded())
-					vector3d_from_angle(&placement_data.forward, equipment->facing);
-				object_index = object_new(&placement_data);
-				if (object_index != NONE)
-				{
-					struct item_datum *item = item_get(object_index);
-
-					object_set_garbage(object_index, FALSE);
-					if (TEST_FLAG(
-						equipment->flags,
-						_equipment_created_at_rest_bit))
-					{
-						SET_FLAG(item->object.flags, _object_at_rest_bit, TRUE);
-					}
-					item->item.last_owned_time +=
-						respawn_period - 30 * TICKS_PER_SECOND;
-				}
-			}
+				item_spawn_place(equipment, respawn_period);
 		}
 	}
 
@@ -9070,6 +9872,90 @@ static void game_engine_give_loadout(
 	}
 }
 
+#ifdef HALO_DC_BENCH_LOADOUT
+#include <stdio.h>
+#include <stdlib.h>
+/* port: BENCH ONLY (build.py --bench-loadout NAME, phase FL, 2026-11-26): every
+bench scene's players carry the same weapons and grenades, whatever the map's
+starting profile or the game type give, so that maps and view counts compare
+like for like. Each spawn, the first and every respawn, the unit's weapons
+are the loadout's (its others deleted, none left on the floor), readied as a
+starting weapon is, its grenades set. A map without one of the loadout's
+weapons says so ("halo: LOADOUT:", a strict failure) and stops: no fallback.
+bench.py puts it on every CTF, game type, fight and stress scene; never in a
+shipping or play build */
+static void game_engine_bench_loadout(
+	long unit_index)
+{
+	static struct
+	{
+		char const *name;
+		short primary, secondary;
+		char frag, plasma;
+	} const loadouts[] =
+	{
+		{ "default", _weapon_list_assault_rifle, _weapon_list_pistol, 2, 0 }, /* (Halo's own default) */
+		{ "shotgun", _weapon_list_shotgun, _weapon_list_pistol, 2, 0 },
+		{ "sniper", _weapon_list_sniper_rifle, _weapon_list_pistol, 2, 0 },
+		{ "rockets", _weapon_list_rocket_launcher, _weapon_list_pistol, 2, 0 },
+		{ "plasma", _weapon_list_plasma_rifle, _weapon_list_plasma_pistol, 0, 2 },
+		{ "needler", _weapon_list_needler, _weapon_list_pistol, 2, 0 },
+	};
+	static boolean told;
+	char const *name = HALO_DC_BENCH_LOADOUT;
+	long definitions[2];
+	short which, index;
+	boolean first = TRUE;
+	struct unit_datum *unit;
+
+	for (which = 0; which < NUMBEROF(loadouts) && strcmp(loadouts[which].name, name); which++)
+		;
+	if (which >= NUMBEROF(loadouts))
+	{
+		printf("halo: LOADOUT: no bench loadout named %s\n", name);
+		exit(1);
+	}
+	definitions[0] = list_index_to_weapon_definition_index(loadouts[which].primary);
+	definitions[1] = list_index_to_weapon_definition_index(loadouts[which].secondary);
+	for (index = 0; index < 2; index++)
+	{
+		if (definitions[index] == NONE)
+		{
+			printf("halo: LOADOUT: this map has no %s tag for the bench loadout %s (its weapon list holds %ld)\n",
+				index ? "secondary" : "primary", name, (long)scenario_get_game_globals()->weapon_list.count);
+			exit(1);
+		}
+	}
+	unit_delete_all_weapons(unit_index);
+	for (index = 0; index < 2; index++)
+	{
+		struct object_placement_data placement_data;
+		long weapon_index;
+
+		object_placement_data_new(&placement_data, definitions[index], NONE);
+		weapon_index = object_new(&placement_data);
+		if (weapon_index == NONE || !unit_add_weapon_to_inventory(unit_index, weapon_index, first ? 2 : 0))
+		{
+			printf("halo: LOADOUT: the %s weapon %s was not given\n", index ? "secondary" : "primary",
+				tag_get_name(definitions[index]));
+			if (weapon_index != NONE)
+				object_delete(weapon_index);
+			exit(1);
+		}
+		first = FALSE;
+	}
+	unit = object_get_and_verify_type(unit_index, _object_mask_unit);
+	unit->unit.grenade_counts[_unit_grenade_human_fragmentation] = loadouts[which].frag;
+	unit->unit.grenade_counts[_unit_grenade_covenant_plasma] = loadouts[which].plasma;
+	if (!told)
+	{
+		told = TRUE;
+		printf("halo: bench loadout %s: %s + %s, %d frag, %d plasma\n", name, tag_get_name(definitions[0]),
+			tag_get_name(definitions[1]), (int)loadouts[which].frag, (int)loadouts[which].plasma);
+	}
+}
+#endif
+
 void game_engine_postspawn_player_update(
 	long player_index)
 {
@@ -9086,6 +9972,10 @@ void game_engine_postspawn_player_update(
 	if (game_engine->player_update)
 	{
 		game_engine->player_update(player_index);
+#ifdef HALO_DC_BENCH_LOADOUT
+		if (player_get(player_index)->unit_index != NONE)
+			game_engine_bench_loadout(player_get(player_index)->unit_index);
+#endif
 		return;
 	}
 
@@ -9178,6 +10068,9 @@ void game_engine_postspawn_player_update(
 			unit->unit.grenade_counts[
 				_unit_grenade_covenant_plasma] =
 				(char)starting_plasma_grenade_count;
+#ifdef HALO_DC_BENCH_LOADOUT
+			game_engine_bench_loadout(unit_index);
+#endif
 		}
 	}
 
@@ -9598,3 +10491,18 @@ void game_engine_read_network_state(
 	if (postgame_state != 0 && game_engine_globals.postgame_state == 0)
 		game_engine_end_game();
 }
+
+#ifdef HALO_DC_PROBE_N150_GP
+/* port: PROBE (phase N150's GP): the fonts the game's multiplayer text draws with (the messages', the HUD's) for
+rasterizer_text.c's preload at a map's first string */
+void rasterizer_text_preload_font(long font_index); /* rasterizer_text.c */
+boolean halo_dc_n150_text_preload(void)
+{
+	/* (only in a game: the menus' strings come before the map's HUD globals) */
+	if (!game_engine_running() || !hud_globals)
+		return FALSE;
+	rasterizer_text_preload_font(hud_globals->messaging.multi_player_font.index);
+	rasterizer_text_preload_font(hud_get_font_index());
+	return TRUE;
+}
+#endif

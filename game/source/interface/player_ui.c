@@ -1053,6 +1053,10 @@ static void set_local_player_controls_from_player_profile(
 		180.0f, 200.0f, 220.0f, 240.0f, 260.0f
 	};
 	struct player_profile_controller_settings *controls;
+#if defined(HALO_DC_CTL_SCREEN)
+	struct player_profile_controller_settings standard_controls;
+	short profile_button_preset, profile_joystick_preset, pad_index, two_stick;
+#endif
 	long look_sensitivity;
 	long yaw_index;
 	short pitch_index;
@@ -1064,6 +1068,29 @@ static void set_local_player_controls_from_player_profile(
 		(local_player_index>=0) && (local_player_index<MAXIMUM_NUMBER_OF_LOCAL_PLAYERS));
 
 	controls = &player_ui_globals.local_players[local_player_index].profile.controller_settings;
+#if defined(HALO_DC_CTL_SCREEN)
+	/* port: (phase CTL) the profile's thumbstick and button settings are the two-stick pad's: the Xbox's layouts, which
+	dc_xbox_input.c gives it button for button. A standard Dreamcast pad (and the keyboard and mouse, port A's) has the
+	port's own layout there, the standard table whatever the profile holds: its look, invert and flight settings stay the
+	profile's */
+	{
+		extern int halo_dc_controller_two_stick(short controller_index);
+
+		pad_index = player_ui_globals.single_player_controller[local_player_index];
+		if (pad_index == NONE)
+			pad_index = local_player_index;
+		profile_button_preset = controls->button_preset;
+		profile_joystick_preset = controls->joystick_preset;
+		two_stick = (short)halo_dc_controller_two_stick(pad_index);
+		if (!two_stick)
+		{
+			standard_controls = *controls;
+			standard_controls.button_preset = _button_preset_standard;
+			standard_controls.joystick_preset = _joystick_preset_standard;
+			controls = &standard_controls;
+		}
+	}
+#endif
 	look_sensitivity = controls->look_sensitivity;
 	yaw_index = look_sensitivity - 1;
 	if (look_sensitivity - 1 < 0)
@@ -1173,6 +1200,18 @@ static void set_local_player_controls_from_player_profile(
 
 	preferences.invert_look = controls->invert_look;
 	preferences.invert_look_aircraft_control = controls->flight_stick_aircraft_controls;
+#if defined(HALO_DC_CTL_SCREEN)
+	{
+		/* (--log-input and the scripts' log: which layout the profile's choices made for this pad) */
+		extern void halo_dc_input_log(const char *format, ...);
+
+		halo_dc_input_log("input: profile controls: player %d pad %d two-stick %d, profile buttons %d sticks %d -> "
+			"jump %d melee %d grenade %d sticks %d", (int)local_player_index, (int)pad_index, (int)two_stick,
+			(int)profile_button_preset, (int)profile_joystick_preset,
+			(int)preferences.game_control_to_xbox_buttons[0], (int)preferences.game_control_to_xbox_buttons[4],
+			(int)preferences.game_control_to_xbox_buttons[6], (int)preferences.joystick_controls);
+	}
+#endif
 	controller_index = player_ui_globals.single_player_controller[local_player_index];
 	if (controller_index != NONE)
 	{

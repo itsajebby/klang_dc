@@ -8,6 +8,10 @@ header included in hcex build.
 #define __RASTERIZER_H
 #pragma once
 
+/* port: the rasterizer's units force-include this overlay (dreamcast/build.py),
+ahead of their own headers: the game's types first, as every unit has them */
+#include "cseries/cseries.h"
+
 /* ---------- headers */
 
 #include "real_math.h"
@@ -27,7 +31,13 @@ enum
 	/* port: the Xbox pool (0x18000) held a frame of 1024 particles. The
 	native particle pool is larger, and a full co-op Library spends the Xbox
 	pool before the frame is drawn */
+#ifdef HALO_DC_POOL_SHRINK
+	/* port: (phase PS, build.py --pool-shrink; an internal note) the frame's most, 3 KB at the
+	worst in every fight and stress run (MX's probe): 16 KB. A full pool returns NULL as before */
+	RASTERIZER_MEMORY_POOL_SIZE = 0x4000,
+#else
 	RASTERIZER_MEMORY_POOL_SIZE = 0x18000 * (HALO_PORT_MAXIMUM_PARTICLES / 1024),
+#endif
 	RASTERIZER_MAXIMUM_TRIANGLES_PER_TRIANGLE_BUFFER = 24576,
 	RASTERIZER_MAXIMUM_DEBUG_PRIMITIVES = 131072,
 	RASTERIZER_MAXIMUM_DEBUG_VERTICES = 393216,
@@ -37,14 +47,54 @@ enum
 	/* port: the structure's 32768 triangles (render.h) and, past them, as
 	much again as the Xbox's 16384 left a frame for its lights, shadows and
 	contrails (a request that would fill the buffer is refused) */
+#ifdef HALO_DREAMCAST
+	/* port: the Xbox's, on the Dreamcast: the index buffer is 96 KB (OpenCE's
+	49152 took 288 KB) */
+#ifdef HALO_DC_POOL_SHRINK
+	/* port: (phase PS) a frame's most, 7,375 at the worst (MX's probe), 40% over: 60 KB of 96 */
+#ifdef HALO_DC_CAMPAIGN_POOLS
+	/* port: (phase CM2) the campaign keeps the Xbox's 16384: b30's landing needs 10,102 of the shrunk 10752 (build.py
+	--campaign-pools; MX's multiplayer peak was 7,375) */
+	RASTERIZER_MAXIMUM_DYNAMIC_TRIANGLES = 16384,
+#else
+	RASTERIZER_MAXIMUM_DYNAMIC_TRIANGLES = 10752,
+#endif
+#else
+	RASTERIZER_MAXIMUM_DYNAMIC_TRIANGLES = 16384,
+#endif
+#else
 	RASTERIZER_MAXIMUM_DYNAMIC_TRIANGLES = 49152,
+#endif
 	RASTERIZER_MAXIMUM_DYNAMIC_TRIANGLE_BUFFERS = 1024,
 	/* four per particle (build_sprites_begin), for the native builds' larger
 	particle pool (halo_port_capacity.h) */
+#ifdef HALO_DC_POOL_SHRINK
+	/* port: (phase PS) a frame's most, 2,548 at the worst (Sidewinder's 4-player hosted fight, 2 views a machine; MX's
+	1,430 was a lighter fight, and 2048 refused sprites in this one), 40% over: 84 KB of 96 */
+#ifdef HALO_DC_CAMPAIGN_POOLS
+	/* port: (phase CM2) the campaign keeps the Xbox's 4 * 1024: a10's opening cutscene reached 3,540 of the shrunk 3584 and
+	refused 2 sprites (MX's multiplayer peak was 2,548) */
+	RASTERIZER_MAXIMUM_DYNAMIC_UNLIT_VERTICES = 4096,
+#else
+	RASTERIZER_MAXIMUM_DYNAMIC_UNLIT_VERTICES = 3584,
+#endif
+#else
 	RASTERIZER_MAXIMUM_DYNAMIC_UNLIT_VERTICES = 4 * HALO_PORT_MAXIMUM_PARTICLES,
+#endif
 	RASTERIZER_MAXIMUM_DYNAMIC_LIT_VERTICES = 2,
+#ifdef HALO_DREAMCAST
+	/* port: a 640x480 frame's text and interface (16384 took 4x the memory) */
+	RASTERIZER_MAXIMUM_DYNAMIC_SCREEN_VERTICES = 4096,
+#else
 	RASTERIZER_MAXIMUM_DYNAMIC_SCREEN_VERTICES = 16384,
+#endif
+#ifdef HALO_DC_POOL_SHRINK
+	/* port: (phase PS) the King of the Hill boundary's quads (4 a quad, 12 at most, a draw a view) and the flags'
+	cloth where it is not the native path: 512 serves four views of the hill with room over */
+	RASTERIZER_MAXIMUM_DYNAMIC_MODEL_VERTICES = 512,
+#else
 	RASTERIZER_MAXIMUM_DYNAMIC_MODEL_VERTICES = 2048,
+#endif
 	RASTERIZER_MAXIMUM_DYNAMIC_MODEL_PROCESSED_VERTICES = 8192,
 	RASTERIZER_MAXIMUM_DYNAMIC_VERTEX_BUFFERS = 1024,
 	RASTERIZER_MAXIMUM_DETAIL_OBJECTS_PER_FRAME = 4096,

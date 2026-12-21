@@ -583,6 +583,14 @@ typedef char verify_sound_manager_channel_count_offset[
 
 /* ---------- prototypes */
 
+#ifdef HALO_DC_PROBE_N145_COUNT
+#include "dc_n145.h" /* port: phase N145's counts (a probe) */
+extern unsigned long long dc_bench_now(void); /* (dc_bench.c: microseconds) */
+#define N145(field, amount) (dc_n145[field] += (amount))
+#else
+#define N145(field, amount) ((void)0)
+#endif
+
 static void sound_update_time(
 	void);
 static void detail_sound_random_offset(
@@ -2412,6 +2420,26 @@ void sound_stop_all(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_N150
+/* port: PROBE (phase N150): sound_new_impulse's time and calls, inclusive (dc_bench.c's hitch, slot 30) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+long sound_new_impulse_untimed(long definition_index, struct sound_source *source, long source_identifier,
+	boolean (*track_proc)(long source_identifier, void const *track_data, struct sound_source *source),
+	void const *track_data, short track_data_size);
+long sound_new_impulse(long definition_index, struct sound_source *source, long source_identifier,
+	boolean (*track_proc)(long source_identifier, void const *track_data, struct sound_source *source),
+	void const *track_data, short track_data_size)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(30);
+	long probe_r = sound_new_impulse_untimed(definition_index, source, source_identifier, track_proc, track_data,
+		track_data_size);
+
+	halo_dc_probe_part_end(30, probe_t);
+	return probe_r;
+}
+#define sound_new_impulse sound_new_impulse_untimed
+#endif
 long sound_new_impulse(
 	long definition_index,
 	struct sound_source *source,
@@ -2597,6 +2625,9 @@ long sound_new_impulse(
 
 	return sound_index;
 }
+#ifdef HALO_DC_PROBE_N150
+#undef sound_new_impulse
+#endif
 
 boolean sound_refresh_looping(
 	long definition_index,
@@ -3112,6 +3143,7 @@ static void process_looping_sounds(
 		struct looping_sound_definition *definition =
 			looping_sound_definition_get(looping_sound->definition_index);
 
+		N145(N145_LOOPING, 1);
 		if (looping_sound->flip_flop != sound_manager_globals.flip_flop)
 		{
 			datum_delete(looping_sound_data, looping_sound_index);
@@ -3260,11 +3292,21 @@ void sound_dispose_from_old_map(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_N151_COUNT
+/* port: PROBE (phase N151): the obstruction rays source_audible's callers cast, by caller, and those for a source
+beyond its maximum distance (NONE whatever the ray finds) */
+unsigned long n151_sound_rays;
+unsigned long n151_sound_callers[8][3]; /* return address, rays, rays beyond the maximum distance */
+__attribute__((noinline))
+#endif
 static short source_audible(
 	struct sound_source *source,
 	real maximum_distance)
 {
 	short nearest_listener_index = NONE;
+#ifdef HALO_DC_PROBE_N151_COUNT
+	unsigned long n151_rays = n151_sound_rays;
+#endif
 
 	if (source->spatialization_mode == _sound_spatialization_mode_none)
 	{
@@ -3301,6 +3343,7 @@ static short source_audible(
 			}
 		}
 
+		N145(N145_AUDIBLE_3D, 1);
 		if (nearest_listener_index != NONE)
 		{
 			compute_sound_obstruction(
@@ -3309,6 +3352,18 @@ static short source_audible(
 				square_root(nearest_distance_squared));
 		}
 
+#ifdef HALO_DC_PROBE_N151_COUNT
+		if (n151_sound_rays != n151_rays)
+		{
+			unsigned long site = (unsigned long)__builtin_return_address(0);
+			int c;
+
+			for (c = 0; c < 7 && n151_sound_callers[c][0] && n151_sound_callers[c][0] != site; c++);
+			n151_sound_callers[c][0] = site;
+			n151_sound_callers[c][1]++;
+			n151_sound_callers[c][2] += nearest_distance_squared > maximum_distance * maximum_distance;
+		}
+#endif
 		if (nearest_distance_squared > maximum_distance * maximum_distance ||
 			source->occlusion == 1.f)
 		{
@@ -3333,6 +3388,7 @@ static void refresh_sounds(
 			sound_definition_get(sound->definition_index);
 		boolean stop_sound = FALSE;
 
+		N145(N145_SOUNDS, 1);
 		if (sound->playing_channel_index != NONE &&
 			!channel_get_state(sound->playing_channel_index) &&
 			sound->type != _sound_loop_track &&
@@ -3458,6 +3514,8 @@ static void update_channels(
 		struct sound_channel_datum *channel = channel_get(channel_index);
 
 		if (channel->sound_index != NONE)
+			N145(N145_CHANNELS_BUSY, 1);
+		if (channel->sound_index != NONE)
 		{
 			struct sound_datum *sound = sound_get(channel->sound_index);
 			struct sound_definition *definition =
@@ -3546,21 +3604,12 @@ static void update_channels(
 			else
 			{
 				real_point3d relative_position = sound->source.location.position;
-				/* port: what a 3D channel is given of its sound's surroundings,
-				for a stereo one's (dsound_port_set_channel_stereo_position) */
-				real stereo_obstruction = 0.f;
-				real stereo_occlusion = 0.f;
-				boolean stereo_underwater = FALSE;
+				/* port: the Xbox's code (D5: stereo world sounds unpanned, linear fade; an internal note) */
 
 				switch (sound->source.spatialization_mode)
 				{
 				case _sound_spatialization_mode_none:
-					/* port: (unpanned and dry: dsound_port_set_channel_stereo_position) */
-					if (TEST_FLAG(channel->type_flags, _sound_channel_stereo_bit))
-					{
-						dsound_port_set_channel_stereo_position(channel_index, FALSE, 0.f, 0.f, 0.f, 1.f,
-							0.f, 0.f, FALSE);
-					}
+					/* port: the Xbox's code (D5: stereo world sounds unpanned, linear fade; an internal note) */
 					break;
 
 				case _sound_spatialization_mode_absolute:
@@ -3576,9 +3625,7 @@ static void update_channels(
 							&listener->matrix,
 							&sound->source.location.position,
 							&relative_position);
-						stereo_obstruction = sound->source.obstruction;
-						stereo_occlusion = sound->source.occlusion;
-						stereo_underwater = listener->underwater;
+						/* port: the Xbox's code (D5: stereo world sounds unpanned, linear fade; an internal note) */
 					}
 					/* fall through */
 
@@ -3597,42 +3644,10 @@ static void update_channels(
 						real attenuation = 1.f -
 							(distance - minimum_distance) /
 							(maximum_distance - minimum_distance);
-						real distance_fade = PIN(attenuation, 0.f, 1.f);
+						/* port: the Xbox's code (D5: stereo world sounds unpanned, linear fade; an internal note) */
 
-						/* port: positioned stereo uses a 2D stream, so it misses
-						the 3D stream's inverse-distance gain: it takes that
-						instead of the linear fade (the listener's rolloff
-						factor is 1), so that it fades as a mono sound does. A
-						3D sound is not cut off at the tag's maximum distance
-						either: none starts past it. */
-						if (TEST_FLAG(channel->type_flags, _sound_channel_stereo_bit))
-						{
-							distance_fade = minimum_distance > 0.f && distance > minimum_distance ?
-								minimum_distance / distance : 1.f;
-						}
-						fade *= distance_fade;
-						/* port: and a stereo sound is panned towards where it
-						is, as the mixer pans a 3D one (port/linux/src/dsound_sdl.c,
-						spatialize: ahead is x, right -y; centred when close),
-						and muffled and reverberated as one is, which the Xbox's
-						stereo channels never were: a Custom Edition map's stereo
-						gunfire came from nowhere. (Obstruction and occlusion go
-						where the 3D channels' call above puts them.) */
-						if (TEST_FLAG(channel->type_flags, _sound_channel_stereo_bit))
-						{
-							real horizontal = square_root(
-								relative_position.x * relative_position.x +
-								relative_position.y * relative_position.y);
-							real pan = horizontal > 1.0e-4f ? -relative_position.y / horizontal : 0.f;
-
-							if (distance < minimum_distance && minimum_distance > 0.f)
-							{
-								pan *= distance / minimum_distance;
-							}
-							dsound_port_set_channel_stereo_position(channel_index, TRUE, 0.75f * pan,
-								distance, minimum_distance, distance_fade,
-								stereo_obstruction, stereo_occlusion, stereo_underwater);
-						}
+						/* port: the Xbox's code (D5: stereo world sounds unpanned, linear fade; an internal note) */
+						fade *= PIN(attenuation, 0.f, 1.f);
 					}
 					break;
 
@@ -3960,6 +3975,9 @@ void sound_render(
 	void)
 {
 	profile_enter(sound_render_section);
+#ifdef HALO_DC_PROBE_N145_COUNT
+	unsigned long long n145_start = dc_bench_now();
+#endif
 
 	if (sound_manager_globals.initialized && sound_manager_globals.enabled)
 	{
@@ -3986,11 +4004,33 @@ void sound_render(
 				leftover_ticks -= (real)ticks;
 				sound_classes_update(ticks);
 			}
+#ifdef HALO_DC_PROBE_N150
+			/* port: PROBE (phase N150): the steps' times (dc_bench.c's hitch, slots 25-28) */
+			{
+				unsigned long long halo_dc_probe_part_begin(int slot);
+				void halo_dc_probe_part_end(int slot, unsigned long long start);
+				unsigned long long probe_t = halo_dc_probe_part_begin(25);
+
+				refresh_listener();
+				process_looping_sounds();
+				halo_dc_probe_part_end(25, probe_t);
+				probe_t = halo_dc_probe_part_begin(26);
+				refresh_sounds();
+				halo_dc_probe_part_end(26, probe_t);
+				probe_t = halo_dc_probe_part_begin(27);
+				prioritize_sounds();
+				halo_dc_probe_part_end(27, probe_t);
+				probe_t = halo_dc_probe_part_begin(28);
+				update_channels();
+				halo_dc_probe_part_end(28, probe_t);
+			}
+#else
 			refresh_listener();
 			process_looping_sounds();
 			refresh_sounds();
 			prioritize_sounds();
 			update_channels();
+#endif
 			sound_manager_globals.flip_flop = !sound_manager_globals.flip_flop;
 		}
 
@@ -3999,9 +4039,23 @@ void sound_render(
 
 	if (!sound_manager_globals.paused)
 	{
+#ifdef HALO_DC_PROBE_N150
+		unsigned long long halo_dc_probe_part_begin(int slot);
+		void halo_dc_probe_part_end(int slot, unsigned long long start);
+		unsigned long long probe_t = halo_dc_probe_part_begin(29);
+
 		sound_cache_idle();
+		halo_dc_probe_part_end(29, probe_t);
+#else
+		sound_cache_idle();
+#endif
 	}
 
+#ifdef HALO_DC_PROBE_N145_COUNT
+	dc_n145[N145_RENDER_US] += (unsigned long)(dc_bench_now() - n145_start);
+	if (++dc_n145[N145_FRAMES] % 300 == 0)
+		dc_n145_print();
+#endif
 	profile_exit(sound_render_section);
 
 	return;

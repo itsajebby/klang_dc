@@ -1,0 +1,72 @@
+# KLANG! for Linux x86_64 as an AppImage, built on GitHub's Ubuntu runner (phase APPIMG). The same steps as
+# dreamcast/tools/builder/linux/build_appimage.sh, which is what to run on your own Linux/WSL2. Started by hand (Actions, "linux", Run workflow);
+# it needs the kit zip (the Mac's payload data, no game data): by default the KLANG-0.1-linux.zip asset of a published release.
+# Ubuntu 22.04 on purpose: the AppImage runs on its glibc (2.35) and newer, so on most current distributions and WSL2.
+name: linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "the release whose kit zip is the payload (it must carry the kit asset)"
+        required: false
+        default: "v0.1"
+      kit_asset:
+        description: "the kit's asset name in that release"
+        required: false
+        default: "KLANG-0.1-linux.zip"
+      kit_url:
+        description: "or any https URL of the kit zip (used instead of the release when given)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  appimage:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Python 3.13 (x64, with tkinter)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: x64
+
+      - name: Packages (compiler, mkdcdisc's build, Tk, AppImage tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git meson ninja-build pkg-config libisofs-dev libpng-dev patchelf unzip curl libfuse2 libtk8.6 tk-dev
+
+      - name: Get the kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIT_URL: ${{ inputs.kit_url }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          KIT_ASSET: ${{ inputs.kit_asset }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p kit-download
+          if [ -n "$KIT_URL" ]; then
+            curl -fL -o kit-download/kit.zip "$KIT_URL"
+          else
+            gh release download "$RELEASE_TAG" --repo "$REPO" --pattern "$KIT_ASSET" --dir kit-download
+            mv "kit-download/$KIT_ASSET" kit-download/kit.zip
+          fi
+          ls -l kit-download
+
+      - name: Build the AppImage
+        run: ./dreamcast/tools/builder/linux/build_appimage.sh --kit "$PWD/kit-download/kit.zip" --python python
+
+      - name: Upload the AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: KLANG-linux-appimage
+          path: |
+            dist/KLANG-*-x86_64.AppImage
+            dist/KLANG-*-x86_64.AppImage.sha256
+          if-no-files-found: error

@@ -351,6 +351,58 @@ unsigned int _clearfp(void)
 	__builtin_arm_wsr64("fpsr", __builtin_arm_rsr64("fpsr") & ~0x9fULL);
 	return status;
 }
+#elif defined(HALO_DREAMCAST)
+/* port: SH-4: the rounding mode lives in FPSCR.RM (bits 0-1: 0 nearest,
+1 toward zero; the FPU has no other modes), the sticky exception flags in
+FPSCR bits 2-6 (inexact, underflow, overflow, zero divide, invalid).
+Precision control and exception unmasking have no equivalent; the rest of
+the MSVC control word is only remembered. The builtins keep FPSCR's PR, SZ
+and FR mode bits. */
+static unsigned int msvc_control_word = CW_DEFAULT;
+
+unsigned int _control87(unsigned int new_value, unsigned int mask)
+{
+	unsigned int fpscr;
+
+	if (mask)
+	{
+		msvc_control_word = (msvc_control_word & ~mask) | (new_value & mask);
+		fpscr = __builtin_sh_get_fpscr() & ~3U;
+		if ((msvc_control_word & _MCW_RC) == _RC_CHOP)
+			fpscr |= 1;
+		__builtin_sh_set_fpscr(fpscr);
+	}
+	return msvc_control_word;
+}
+
+unsigned int _controlfp(unsigned int new_value, unsigned int mask)
+{
+	/* _controlfp ignores the denormal mask */
+	return _control87(new_value, mask & ~_EM_DENORMAL);
+}
+
+unsigned int _statusfp(void)
+{
+	unsigned int fpscr = __builtin_sh_get_fpscr();
+	unsigned int result = 0;
+
+	/* as the x87 status word's low bits: invalid, denormal, zero divide,
+	overflow, underflow, precision */
+	if (fpscr & 0x40) result |= 0x01;
+	if (fpscr & 0x20) result |= 0x04;
+	if (fpscr & 0x10) result |= 0x08;
+	if (fpscr & 0x08) result |= 0x10;
+	if (fpscr & 0x04) result |= 0x20;
+	return result;
+}
+
+unsigned int _clearfp(void)
+{
+	unsigned int status = _statusfp();
+
+	__builtin_sh_set_fpscr(__builtin_sh_get_fpscr() & ~0x7cU);
+	return status;
+}
 #elif defined(HALO_WEB)
 /* WebAssembly: rounding to nearest and no exception flags, always. The MSVC
 control word is only remembered, so that the game reads back what it set. */

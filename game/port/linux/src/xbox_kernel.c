@@ -490,8 +490,27 @@ static void thread_release(struct platform_handle *handle)
 	}
 }
 
+#ifdef HALO_DREAMCAST
+/* port: each thread paints its stack for dreamcast/src/dc_stack.c */
+void halo_dc_stack_paint(const char *label);
+#endif
 static void *thread_main(void *context)
 {
+#ifdef HALO_DREAMCAST
+	/* (named by its start routine: dreamcast/tools/where.sh) */
+	static char labels[8][24];
+	static LONG label_count = 0;
+	LONG label = halo_linux_InterlockedIncrement(&label_count) - 1;
+	char const *name = "CreateThread";
+
+	if (label < 8)
+	{
+		snprintf(labels[label], sizeof(labels[label]), "thread %p",
+			(void *)((struct platform_thread *)context)->start);
+		name = labels[label];
+	}
+	halo_dc_stack_paint(name);
+#endif
 	struct platform_thread *thread = context;
 	struct platform_handle *handle = thread->handle;
 	DWORD exit_code;
@@ -503,6 +522,12 @@ static void *thread_main(void *context)
 	pthread_mutex_unlock(&handle->lock);
 
 	exit_code = thread->start(thread->parameter);
+#ifdef HALO_DREAMCAST
+	{
+		extern void halo_dc_stack_retire(void); /* dc_stack.c: the stack is no longer this thread's to report */
+		halo_dc_stack_retire();
+	}
+#endif
 
 	pthread_mutex_lock(&handle->lock);
 	thread->exit_code = exit_code;
@@ -521,6 +546,11 @@ static void *thread_main(void *context)
 	}
 	return NULL;
 }
+
+#ifdef HALO_DREAMCAST
+/* port: the smallest stack CreateThread gives (below) */
+unsigned long halo_dc_thread_stack_floor = 0x4000;
+#endif
 
 HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES attributes, DWORD stack_size,
 	LPTHREAD_START_ROUTINE start, LPVOID parameter, DWORD flags, LPDWORD thread_id)
@@ -551,8 +581,22 @@ HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES attributes, DWORD stack_size,
 
 	pthread_attr_init(&thread_attributes);
 	pthread_attr_setdetachstate(&thread_attributes, PTHREAD_CREATE_DETACHED);
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast's stacks are real memory: what the game asks for,
+	and halo_dc_thread_stack_floor at least. The game asks 16 KB for its
+	cache file and input threads, which reach under 1 KB; the main menu's
+	saved-game check (ui_widget.c, filesystem_initialization_thread_proc)
+	reaches 22 KB (build.py --stacks, 2026-11-13; an earlier reading of 64 KB
+	was its freed stack, read after the thread had ended), and at 32 KB KOS stopped on "Thread stack underrun"
+	(build.py --stacks), so ui_widget.c raises the floor to 64 KB for that
+	thread alone. A 64 KB floor for every thread took 96 KB of the heap
+	bloodgulch needs on 16 MB (an internal note), a 1 MB floor 2 MB */
+	pthread_attr_setstacksize(&thread_attributes,
+		stack_size > halo_dc_thread_stack_floor ? stack_size : halo_dc_thread_stack_floor);
+#else
 	/* Xbox stacks are small; give the host a comfortable minimum */
 	pthread_attr_setstacksize(&thread_attributes, stack_size > 0x100000 ? stack_size : 0x100000);
+#endif
 	if (pthread_create(&thread->thread, &thread_attributes, thread_main, thread) != 0)
 	{
 		pthread_attr_destroy(&thread_attributes);

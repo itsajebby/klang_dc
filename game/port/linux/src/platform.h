@@ -114,7 +114,16 @@ that window at start-up and hands out page-granular blocks from it, so the
 physical/virtual arithmetic the game and Direct3D rely on keeps working. */
 
 #define PLATFORM_CONTIGUOUS_BASE 0x80000000UL
-#if defined(HALO_ARM64_GUEST) || defined(HALO_WEB)
+#if defined(HALO_DREAMCAST)
+/* port: the Dreamcast has no window: its RAM (0x8C000000-0x8D000000) is in
+the SH-4's P1 area, which the macros below take to physical 0x0C000000 and
+back, and dreamcast/src/dc_xbox_memory.c hands out its blocks. The size
+here bounds only d3d8_gl.c's mirror (the OpenGL renderer's copy of the
+window, a table per page of it); one segment of it keeps those tables
+small, and the mirror, which no Dreamcast address falls in, unused. This
+header is force-included for OpenCE's platform units (dreamcast/build.py). */
+#define PLATFORM_CONTIGUOUS_SIZE 0x00400000UL
+#elif defined(HALO_ARM64_GUEST) || defined(HALO_WEB)
 /* 128 MB, a development kit's: Android's guest image is linked just above
 the window (port/android/include/halo_android_abi.h), and the web build's
 WebAssembly memory ends with it (tools/web_build.py) */

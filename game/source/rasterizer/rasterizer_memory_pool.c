@@ -54,16 +54,34 @@ void *rasterizer_memory_alloc(
 	{
 		pointer = (byte *)global_memory_pool+global_memory_index;
 		global_memory_index+= size;
+#ifdef HALO_DC_PROBE_MX_HEAP
+		{
+			extern long halo_dc_probe_mx_pool_peak; /* port: (phase MX's heap census, a probe) */
+
+			if (global_memory_index > halo_dc_probe_mx_pool_peak)
+				halo_dc_probe_mx_pool_peak = global_memory_index;
+		}
+#endif
 
 		if (src)
 		{
 			memcpy(pointer, src, size);
 		}
 	}
-	else if (!pool_exceeded_logged)
+	else
 	{
-		pool_exceeded_logged = TRUE;
-		error(_error_silent, "### ERROR rasterizer memory pool exceeded (not logged again)");
+#ifdef HALO_DC_PROBE_MX_HEAP
+		{
+			extern long halo_dc_probe_mx_refused[4]; /* port: (phase PS's check, a probe: the pools' refusals) */
+
+			halo_dc_probe_mx_refused[0]++;
+		}
+#endif
+		if (!pool_exceeded_logged)
+		{
+			pool_exceeded_logged = TRUE;
+			error(_error_silent, "### ERROR rasterizer memory pool exceeded (not logged again)");
+		}
 	}
 
 	return pointer;

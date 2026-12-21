@@ -198,7 +198,7 @@ enum
 
 enum
 {
-	MAXIMUM_DECALS_PER_MAP = 2048,
+	MAXIMUM_DECALS_PER_MAP = HALO_PORT_MAXIMUM_DECALS, /* port: (halo_port_capacity.h; 2048 outside the campaign's pools, phase CM2) */
 	DECAL_VERTEX_CACHE_PAGE_SIZE_BITS = 6,
 	DECAL_VERTEX_CACHE_PAGE_COUNT = 2560,
 	DECAL_VERTEX_CACHE_SIZE = DECAL_VERTEX_CACHE_PAGE_COUNT << DECAL_VERTEX_CACHE_PAGE_SIZE_BITS
@@ -306,6 +306,44 @@ static struct
 	byte color[4];
 } decal_batch[DECAL_BATCH_MAXIMUM_DECALS];
 static short decal_batch_count = 0;
+
+/* port: a layer begun (_rasterizer_decals_begin) whose state is not yet set
+(--decals-lazy): set at its first decal */
+static boolean decals_state_pending = FALSE;
+#ifdef HALO_DC_EFFECTS_CENSUS
+#include "dc_effects_census.h" /* port: PROBE (phase N40), the decals' draw counted */
+#endif
+#if defined(HALO_DC_SMALL_KERNELS_AB)
+#include "dc_bench.h"
+#define decals_lazy() (DC_AB2(DC_AB2_DECALS_LAZY) != 0)
+#else
+#define decals_lazy() TRUE
+#endif
+
+/* port: phase N42 (build.py --native-decals): a decal's corners measured once at its birth, and a layer's
+decals of a cluster kept in the order they are drawn in, made again when the
+cluster's list changes; a view walks the list natively (dc_decals.c), a decal
+that cannot show in it never touching the device's state */
+#if defined(HALO_DC_NATIVE_DECALS) || defined(HALO_DC_NATIVE_DECALS_AB) || defined(HALO_DC_NATIVE_DECALS_CHECK)
+#include "dc_bench.h"
+#include "dc_decals.h"
+#ifdef HALO_DC_HV_DECALS
+#include "dc_hv.h"
+#endif
+#define RETAINED_DECALS_BUILT 1
+typedef char verify_decal_datum_flags_offset[offsetof(struct decal_datum, flags) == DC_DECAL_DATUM_FLAGS ? 1 : -1];
+typedef char verify_decal_datum_color_offset[offsetof(struct decal_datum, color) == DC_DECAL_DATUM_COLOR ? 1 : -1];
+typedef char verify_decal_datum_intensity_offset[
+	offsetof(struct decal_datum, intensity) == DC_DECAL_DATUM_INTENSITY ? 1 : -1];
+typedef char verify_decal_datum_quad_count_offset[
+	offsetof(struct decal_datum, quad_count) == DC_DECAL_DATUM_QUADS ? 1 : -1];
+typedef char verify_decal_vertex_size[sizeof(struct decal_vertex) == DC_DECAL_VERTEX_BYTES ? 1 : -1];
+#if defined(HALO_DC_NATIVE_DECALS_AB)
+#define decals_retained() (DC_AB3(DC_AB3_NATIVE_DECALS) != 0)
+#else
+#define decals_retained() TRUE
+#endif
+#endif
 
 static void rasterizer_decals_draw_batch(void);
 
@@ -452,6 +490,56 @@ void _rasterizer_decal_vertices_unlock(
 	return;
 }
 
+#ifdef RETAINED_DECALS_BUILT
+/* port: a decal's corners are written (decals.c, before it unlocks them): its
+record (dc_decals.c) */
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): rasterizer_decal_record's time, inclusive (dc_bench.c's hitch, slot 16) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void rasterizer_decal_record_untimed(long decal_index, void const *vertices);
+void rasterizer_decal_record(long decal_index, void const *vertices)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(16);
+
+	rasterizer_decal_record_untimed(decal_index, vertices);
+	halo_dc_probe_part_end(16, probe_t);
+}
+#define rasterizer_decal_record rasterizer_decal_record_untimed
+#endif
+void rasterizer_decal_record(
+	long decal_index,
+	void const *vertices)
+{
+	struct decal_datum *decal = DECAL_GET(decal_index);
+	struct decal_definition *definition = decal_definition_get(decal->definition_index);
+
+	dc_decals_birth(
+		decal_index,
+		decal,
+		(unsigned long)lruv_block_get_address(local_vertex_cache, decal_index),
+		definition->shader.map.index,
+		definition->shader.framebuffer_blend_function,
+		decal->bitmap_index,
+		vertices,
+		4 * decal->quad_count);
+#ifdef HALO_DC_HV_DECALS
+	/* port: (phase HV4's C3a) the structure meshlets the decal lies on, noted for the views' sets */
+	dc_hv_decal_born(decal_index, dc_decal_records[decal_index & 0xFFFF].center, dc_decal_records[decal_index & 0xFFFF].radius);
+#endif
+
+	return;
+}
+#ifdef HALO_DC_PROBE_HITCH
+#undef rasterizer_decal_record
+#endif
+#endif
+
+#ifdef HALO_DC_HV_DECAL_QUEUE
+void dc_hv_decals_idle(void); /* port: dc_hv.h's */
+void dc_hv_decals_reset(void);
+#endif
+
 void _rasterizer_decals_initialize_for_new_map(
 	void)
 {
@@ -466,6 +554,9 @@ void _rasterizer_decals_dispose_from_old_map(
 		131,
 		local_vertex_cache);
 	decals_unlock(TRUE);
+#ifdef HALO_DC_HV_DECAL_QUEUE
+	dc_hv_decals_reset();
+#endif
 	lruv_flush(local_vertex_cache);
 
 	return;
@@ -475,6 +566,10 @@ void rasterizer_decal_vertices_begin_update(
 	void)
 {
 	lruv_idle(local_vertex_cache);
+#ifdef HALO_DC_HV_DECAL_QUEUE
+	/* port: (phase DH's HVD (b)) the frame's queued decal births made */
+	dc_hv_decals_idle();
+#endif
 
 	return;
 }
@@ -533,6 +628,13 @@ void _rasterizer_decals_initialize(
 		"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_decals.c",
 		106,
 		local_vertex_cache);
+#ifdef HALO_DC_LRUV_GAPS
+	/* port: (phase DH's LRV) the cache's free spans kept, 256 at the most (more: the walk) */
+	lruv_gap_index_enable(
+		local_vertex_cache,
+		game_state_malloc("decal vertex gaps", "lruv gaps", lruv_gap_index_allocation_size(256)),
+		256);
+#endif
 
 	return;
 }
@@ -593,6 +695,8 @@ void _rasterizer_decal_vertices_delete(
 	return;
 }
 
+static void rasterizer_decals_set_up(short layer);
+
 void _rasterizer_decals_begin(
 	short layer)
 {
@@ -616,6 +720,7 @@ void _rasterizer_decals_begin(
 	}
 
 	local_layer = layer;
+	decals_state_pending = FALSE;
 	if (rasterizer_debug_options.drawing_mode != _rasterizer_drawing_mode_normal)
 		return;
 	if (!rasterizer_debug_options.draw_environment_decals)
@@ -625,6 +730,25 @@ void _rasterizer_decals_begin(
 		"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_decals.c",
 		307,
 		layer>=0 && layer<NUMBER_OF_DECAL_LAYERS);
+#if defined(HALO_DC_DECALS_LAZY) || defined(HALO_DC_SMALL_KERNELS_AB)
+	/* port: the device's state for the decals is set where the first of
+	them is drawn (rasterizer_decals_set_up in _rasterizer_decals_draw):
+	most layers of most views have none, and set-up and end were 0.46 and
+	0.03 ms of the 4-view frame (build.py --decals-lazy) */
+	if (decals_lazy())
+	{
+		decals_state_pending = TRUE;
+		return;
+	}
+#endif
+	rasterizer_decals_set_up(layer);
+}
+
+/* port: the device's state for a layer's decals, which _rasterizer_decals_begin
+set (now where the first decal is drawn, with --decals-lazy) */
+static void rasterizer_decals_set_up(
+	short layer)
+{
 	local_framebuffer_blend_function = NONE;
 	rasterizer_decal_cached_bitmap_index = NONE;
 	rasterizer_decal_cached_bitmap_group_index = NONE;
@@ -743,6 +867,305 @@ void _rasterizer_decals_begin(
 	return;
 }
 
+/* port: the device's state for a blend function (the body of the draw's change of blend, which
+the retained walk shares) */
+static void rasterizer_decals_set_blend(
+	short framebuffer_blend_function)
+{
+	local_framebuffer_blend_function = framebuffer_blend_function;
+	if (framebuffer_blend_function == _shader_framebuffer_blend_function_multiply ||
+		framebuffer_blend_function == _shader_framebuffer_blend_function_double_multiply)
+	{
+		IDirect3DDevice8_SetRenderState(
+			global_d3d_device,
+			D3DRS_COLORWRITEENABLE,
+			D3DCOLORWRITEENABLE_ALL);
+	}
+	else
+	{
+		IDirect3DDevice8_SetRenderState(
+			global_d3d_device,
+			D3DRS_COLORWRITEENABLE,
+			D3DCOLORWRITEENABLE_RED|D3DCOLORWRITEENABLE_GREEN|D3DCOLORWRITEENABLE_BLUE);
+	}
+	switch (local_framebuffer_blend_function)
+	{
+		case _shader_framebuffer_blend_function_add:
+		case _shader_framebuffer_blend_function_reverse_subtract:
+		case _shader_framebuffer_blend_function_max:
+			pixel_shader.rgb_inputs[0] = 0x08040000;
+			pixel_shader.rgb_inputs[1] = 0x340c0000;
+			break;
+
+		case _shader_framebuffer_blend_function_multiply:
+		case _shader_framebuffer_blend_function_min:
+			pixel_shader.rgb_inputs[0] = 0x28240820;
+			pixel_shader.rgb_inputs[1] = 0x340c1420;
+			pixel_shader.alpha_inputs[1] = 0x341c1420;
+			break;
+
+		case _shader_framebuffer_blend_function_double_multiply:
+			pixel_shader.rgb_inputs[0] = 0xa8240820;
+			pixel_shader.rgb_inputs[1] = 0x340c14a0;
+			pixel_shader.alpha_inputs[1] = 0x341c14a0;
+			break;
+
+		case _shader_framebuffer_blend_function_alpha_blend:
+			pixel_shader.rgb_inputs[0] = 0x08040000;
+			pixel_shader.rgb_inputs[1] = 0x200c0000;
+			pixel_shader.alpha_inputs[1] = 0x34180000;
+			break;
+
+		case _shader_framebuffer_blend_function_alpha_multiply_add:
+			pixel_shader.rgb_inputs[0] = 0x08040000;
+			pixel_shader.rgb_inputs[1] = 0x340c0000;
+			pixel_shader.alpha_inputs[1] = 0x34180000;
+			break;
+
+		default:
+			match_vassert(
+				"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_decals.c",
+				470,
+				FALSE,
+				"### ERROR unsupported framebuffer blend function");
+			break;
+	}
+	rasterizer_set_framebuffer_blend_function(local_framebuffer_blend_function);
+	rasterizer_set_pixel_shader(&pixel_shader);
+	if (rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_geometry)
+		rasterizer_frame_statistics.decal_shader_change_count++;
+
+	return;
+}
+
+/* port: the texture of a bitmap (the body of the draw's change of bitmap) */
+static void rasterizer_decals_set_bitmap(
+	long bitmap_group_index,
+	byte bitmap_index)
+{
+	rasterizer_decal_cached_bitmap_group_index = bitmap_group_index;
+	rasterizer_decal_cached_bitmap_index = (char)bitmap_index;
+	rasterizer_set_texture(
+		0,
+		0,
+		1,
+		rasterizer_decal_cached_bitmap_group_index,
+		rasterizer_decal_cached_bitmap_index);
+	if (rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_geometry)
+		rasterizer_frame_statistics.decal_texture_change_count++;
+
+	return;
+}
+
+#ifdef RETAINED_DECALS_BUILT
+/* port: phase N42. A blend function for the native draw, which reads from the
+device only what draws the same for every blend (the colour write, which it
+needs on; its texture, filter and address states): the pixel shader's
+combiner table and the framebuffer blend function are set by the next draw
+that wants them, as every draw sets its own. The device's path
+(rasterizer_decals_set_blend) is unchanged */
+static void rasterizer_decals_set_blend_native(
+	short framebuffer_blend_function)
+{
+	local_framebuffer_blend_function = framebuffer_blend_function;
+	IDirect3DDevice8_SetRenderState(
+		global_d3d_device,
+		D3DRS_COLORWRITEENABLE,
+		(framebuffer_blend_function == _shader_framebuffer_blend_function_multiply ||
+			framebuffer_blend_function == _shader_framebuffer_blend_function_double_multiply) ?
+			D3DCOLORWRITEENABLE_ALL :
+			(D3DCOLORWRITEENABLE_RED|D3DCOLORWRITEENABLE_GREEN|D3DCOLORWRITEENABLE_BLUE));
+	if (rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_geometry)
+		rasterizer_frame_statistics.decal_shader_change_count++;
+
+	return;
+}
+
+/* port: phase N42. The cluster's decals of the layer, in the order they are
+drawn in (rasterizer_decals_draw_order), kept: made again when the cluster's
+list changed (decals.c tells dc_decals.c) */
+static void rasterizer_decals_retained_order(
+	short cluster_index)
+{
+	long count = rasterizer_decals_draw_order(cluster_index);
+
+	dc_decals_ordered(cluster_index, local_layer, decal_draw_order, count);
+
+	return;
+}
+
+/* port: the decals of a list from its head, each drawn if it can show in the view, a decal's state (blend function,
+bitmap) set only for one that does (rasterizer_decals_draw_retained's loop; phase DCL's pass does the same in one unit) */
+static void rasterizer_decals_draw_list(
+	long index,
+	const byte *vertex_data)
+{
+	const struct dc_decal_record *record;
+
+	for (; index >= 0; index = record->next)
+	{
+		const byte *datum;
+
+		record = &dc_decal_records[index];
+#ifdef HALO_DC_HV_DECALS
+		/* port: (phase HV4's C3a) a decal whose meshlets the view's cell hides */
+		if (dc_hv_decal_hidden(index))
+			continue;
+#endif
+		if (!dc_decals_visible(record))
+		{
+#ifdef HALO_DC_NATIVE_DECALS_CHECK
+			dc_decals_check_hidden(record, vertex_data + record->offset);
+#endif
+			continue;
+		}
+#if defined(HALO_DC_PROBE_REACH) && defined(HALO_DC_PROBE_HIDDEN)
+		/* PROBE (phase N117, dc_bench.h): each decal drawn */
+		if (DC_REACH_DUMP)
+			printf("reach: d stop=%d view=%d cluster=%ld layer=%d c=%.3f,%.3f,%.3f r=%.3f\n", dc_bench_hidden_stop,
+				dc_bench_hidden_view, (long)cluster_index, (int)local_layer, (double)record->center[0],
+				(double)record->center[1], (double)record->center[2], (double)record->radius);
+#endif
+#ifdef HALO_DC_NATIVE_DECALS_CHECK
+		match_assert(
+			"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_decals.c",
+			510,
+			record->offset == (unsigned long)lruv_block_get_address(local_vertex_cache, index));
+#endif
+		if (decals_state_pending)
+		{
+			decals_state_pending = FALSE;
+			rasterizer_decals_set_up(local_layer);
+		}
+		if (local_framebuffer_blend_function != record->blend ||
+			rasterizer_decal_cached_bitmap_group_index != record->map ||
+			rasterizer_decal_cached_bitmap_index != (char)record->bitmap)
+		{
+			dc_decals_flush();
+			if (!dc_decals_run_kept(local_layer, record->map, record->bitmap, record->blend))
+			{
+				/* (the state the device makes of the run, kept for the frame) */
+				rasterizer_decals_set_blend_native(record->blend);
+				rasterizer_decals_set_bitmap(record->map, record->bitmap);
+				dc_decals_run_begin(local_layer, record->map, record->bitmap, record->blend);
+			}
+			else
+			{
+				local_framebuffer_blend_function = record->blend;
+				rasterizer_decal_cached_bitmap_group_index = record->map;
+				rasterizer_decal_cached_bitmap_index = (char)record->bitmap;
+			}
+		}
+		dc_decals_emit(record, vertex_data + record->offset);
+#ifdef HALO_DC_NATIVE_DECALS_CHECK
+		dc_decals_check_emitted(record, vertex_data + record->offset, local_layer);
+#endif
+		if (rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_geometry)
+		{
+			datum = (const byte *)record->datum;
+			rasterizer_frame_statistics.decal_draw_count++;
+			rasterizer_frame_statistics.decal_triangle_count += 2 * *(const short *)(datum + DC_DECAL_DATUM_QUADS);
+			rasterizer_frame_statistics.decal_vertex_count += 4 * *(const short *)(datum + DC_DECAL_DATUM_QUADS);
+		}
+	}
+}
+
+#ifdef DC_DECALS_NATIVE_BUILT
+/* port: phase DCL (build.py --decals-native): the pass's two hooks, the device's state as the loop above sets it */
+static void rasterizer_decals_pass_set_up(
+	void)
+{
+	if (decals_state_pending)
+	{
+		decals_state_pending = FALSE;
+		rasterizer_decals_set_up(local_layer);
+	}
+}
+
+static void rasterizer_decals_pass_bind(
+	const struct dc_decal_record *record)
+{
+	rasterizer_decals_set_blend_native(record->blend);
+	rasterizer_decals_set_bitmap(record->map, record->bitmap);
+}
+
+static void rasterizer_decals_pass_old_walk(
+	int index,
+	const unsigned char *vertex_data)
+{
+	rasterizer_decals_draw_list(index, vertex_data);
+}
+#endif
+
+/* port: the cluster's decals drawn from the retained list, a decal's state
+(blend function, bitmap) set only for one that can show in the view. FALSE:
+not drawn this way (the view is not the back buffer's): the device's batches */
+static boolean rasterizer_decals_draw_retained(
+	short cluster_index)
+{
+	byte *vertex_data = NULL;
+	long index;
+
+	index = dc_decals_head(cluster_index, local_layer);
+	if (index == DC_DECAL_REBUILD)
+	{
+		rasterizer_decals_retained_order(cluster_index);
+		index = dc_decals_head(cluster_index, local_layer);
+	}
+	if (index < 0)
+		return TRUE;
+	if (!dc_decals_view_begin())
+	{
+#ifdef HALO_DC_PROBE_DCL
+		extern void dc_decals_probe_fallback(int head, int why);
+		dc_decals_probe_fallback((int)index, 0);
+#endif
+		return FALSE;
+	}
+	IDirect3DVertexBuffer8_Lock(local_d3d_vertex_buffer, 0, 0, &vertex_data, D3DLOCK_READONLY);
+	if (!vertex_data)
+	{
+#ifdef HALO_DC_PROBE_DCL
+		extern void dc_decals_probe_fallback(int head, int why);
+		dc_decals_probe_fallback((int)index, 1);
+#endif
+		return FALSE;
+	}
+	dc_bench_detail_begin(DC_BENCH_DRAWS);
+#ifdef DC_DECALS_NATIVE_BUILT
+	if (DC_DECALS_NATIVE)
+	{
+		struct dc_decal_pass pass;
+
+		memset(&pass, 0, sizeof(pass));
+		pass.vertex_data = vertex_data;
+		pass.layer = local_layer;
+		pass.statistics = rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_geometry;
+		pass.blend = &local_framebuffer_blend_function;
+		pass.group = &rasterizer_decal_cached_bitmap_group_index;
+		pass.bitmap = &rasterizer_decal_cached_bitmap_index;
+		pass.set_up = rasterizer_decals_pass_set_up;
+		pass.bind = rasterizer_decals_pass_bind;
+		pass.old_walk = rasterizer_decals_pass_old_walk;
+		dc_decals_pass(index, &pass);
+		if (pass.statistics)
+		{
+			rasterizer_frame_statistics.decal_draw_count += pass.drawn;
+			rasterizer_frame_statistics.decal_triangle_count += 2 * pass.quads;
+			rasterizer_frame_statistics.decal_vertex_count += 4 * pass.quads;
+		}
+	}
+	else
+#endif
+		rasterizer_decals_draw_list(index, vertex_data);
+	dc_bench_detail_end(DC_BENCH_DRAWS);
+	/* (the staged quads go on into the next cluster's decals, as the batch does:
+	_rasterizer_decals_end sends them) */
+
+	return TRUE;
+}
+#endif
+
 void _rasterizer_decals_draw(
 	short cluster_index)
 {
@@ -758,8 +1181,26 @@ void _rasterizer_decals_draw(
 	if (!rasterizer_debug_options.draw_environment_decals)
 		return;
 
+#ifdef RETAINED_DECALS_BUILT
+	/* port: phase N42 (build.py --native-decals): from the retained list */
+	if (decals_retained() && rasterizer_decals_draw_retained(cluster_index))
+		return;
+#endif
 	/* port: in the order rasterizer_decals_draw_order gives */
 	decal_count = rasterizer_decals_draw_order(cluster_index);
+#ifdef HALO_DC_EFFECTS_CENSUS
+	/* port: PROBE (phase N40): the decals' draw counted */
+	if (decal_count > 0)
+	{
+		dc_effects_census_add(DC_EFFECTS_CENSUS_DECAL_CLUSTERS, 1);
+		dc_effects_census_add(DC_EFFECTS_CENSUS_DECALS_DRAWN, (unsigned long)decal_count);
+	}
+#endif
+	if (decal_count > 0 && decals_state_pending)
+	{
+		decals_state_pending = FALSE;
+		rasterizer_decals_set_up(local_layer);
+	}
 	for (decal_order_index = 0; decal_order_index < decal_count; decal_order_index++)
 	{
 		struct decal_datum *decal = DECAL_GET(decal_index = decal_draw_order[decal_order_index]);
@@ -773,84 +1214,14 @@ void _rasterizer_decals_draw(
 		if (local_framebuffer_blend_function != framebuffer_blend_function)
 		{
 			rasterizer_decals_draw_batch(); /* port: (decal_batch) */
-			local_framebuffer_blend_function = framebuffer_blend_function;
-			if (framebuffer_blend_function == _shader_framebuffer_blend_function_multiply ||
-				framebuffer_blend_function == _shader_framebuffer_blend_function_double_multiply)
-			{
-				IDirect3DDevice8_SetRenderState(
-					global_d3d_device,
-					D3DRS_COLORWRITEENABLE,
-					D3DCOLORWRITEENABLE_ALL);
-			}
-			else
-			{
-				IDirect3DDevice8_SetRenderState(
-					global_d3d_device,
-					D3DRS_COLORWRITEENABLE,
-					D3DCOLORWRITEENABLE_RED|D3DCOLORWRITEENABLE_GREEN|D3DCOLORWRITEENABLE_BLUE);
-			}
-			switch (local_framebuffer_blend_function)
-			{
-				case _shader_framebuffer_blend_function_add:
-				case _shader_framebuffer_blend_function_reverse_subtract:
-				case _shader_framebuffer_blend_function_max:
-					pixel_shader.rgb_inputs[0] = 0x08040000;
-					pixel_shader.rgb_inputs[1] = 0x340c0000;
-					break;
-
-				case _shader_framebuffer_blend_function_multiply:
-				case _shader_framebuffer_blend_function_min:
-					pixel_shader.rgb_inputs[0] = 0x28240820;
-					pixel_shader.rgb_inputs[1] = 0x340c1420;
-					pixel_shader.alpha_inputs[1] = 0x341c1420;
-					break;
-
-				case _shader_framebuffer_blend_function_double_multiply:
-					pixel_shader.rgb_inputs[0] = 0xa8240820;
-					pixel_shader.rgb_inputs[1] = 0x340c14a0;
-					pixel_shader.alpha_inputs[1] = 0x341c14a0;
-					break;
-
-				case _shader_framebuffer_blend_function_alpha_blend:
-					pixel_shader.rgb_inputs[0] = 0x08040000;
-					pixel_shader.rgb_inputs[1] = 0x200c0000;
-					pixel_shader.alpha_inputs[1] = 0x34180000;
-					break;
-
-				case _shader_framebuffer_blend_function_alpha_multiply_add:
-					pixel_shader.rgb_inputs[0] = 0x08040000;
-					pixel_shader.rgb_inputs[1] = 0x340c0000;
-					pixel_shader.alpha_inputs[1] = 0x34180000;
-					break;
-
-				default:
-					match_vassert(
-						"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_decals.c",
-						470,
-						FALSE,
-						"### ERROR unsupported framebuffer blend function");
-					break;
-			}
-			rasterizer_set_framebuffer_blend_function(local_framebuffer_blend_function);
-			rasterizer_set_pixel_shader(&pixel_shader);
-			if (rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_geometry)
-				rasterizer_frame_statistics.decal_shader_change_count++;
+			rasterizer_decals_set_blend(framebuffer_blend_function);
 		}
 
 		if (rasterizer_decal_cached_bitmap_group_index != shader->map.index ||
 			rasterizer_decal_cached_bitmap_index != (char)decal->bitmap_index)
 		{
 			rasterizer_decals_draw_batch(); /* port: (decal_batch) */
-			rasterizer_decal_cached_bitmap_group_index = shader->map.index;
-			rasterizer_decal_cached_bitmap_index = (char)decal->bitmap_index;
-			rasterizer_set_texture(
-				0,
-				0,
-				1,
-				rasterizer_decal_cached_bitmap_group_index,
-				rasterizer_decal_cached_bitmap_index);
-			if (rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_geometry)
-				rasterizer_frame_statistics.decal_texture_change_count++;
+			rasterizer_decals_set_bitmap(shader->map.index, decal->bitmap_index);
 		}
 
 		vertex_data_offset = (unsigned long)lruv_block_get_address(local_vertex_cache, decal_index);
@@ -876,6 +1247,9 @@ void _rasterizer_decals_draw(
 					rasterizer_decals_draw_batch();
 				decal_batch[decal_batch_count].vertices = (struct decal_vertex const *)(vertex_data + vertex_data_offset);
 				decal_batch[decal_batch_count].vertex_count = (short)(4 * decal->quad_count);
+#ifdef HALO_DC_EFFECTS_CENSUS
+				dc_effects_census_add(DC_EFFECTS_CENSUS_DECAL_QUADS, (unsigned long)decal->quad_count);
+#endif
 				decal_batch[decal_batch_count].color[0] = (byte)(color >> 16);
 				decal_batch[decal_batch_count].color[1] = (byte)(color >> 8);
 				decal_batch[decal_batch_count].color[2] = (byte)color;
@@ -903,8 +1277,30 @@ static void rasterizer_decals_draw_batch(
 {
 	short batch_index;
 
+#ifdef RETAINED_DECALS_BUILT
+	dc_decals_flush(); /* port: (the retained list's staged quads; none without it) */
+#endif
 	if (!decal_batch_count)
 		return;
+#ifdef HALO_DC_EFFECTS_CENSUS
+	dc_effects_census_add(DC_EFFECTS_CENSUS_DECAL_BATCHES, 1);
+#endif
+#ifdef HALO_DREAMCAST
+	/* port: drawn natively, a pass each by the blend function and within a
+	range by their size (dc_xbox_native.c's dc_native_decals_draw: the
+	device's recipes for them drew black squares). The batch's entries are
+	its struct dc_native_decal */
+	{
+		extern int dc_native_decals_draw(short framebuffer_blend_function, short layer, void const *decals,
+			long count);
+
+		if (dc_native_decals_draw(local_framebuffer_blend_function, local_layer, decal_batch, decal_batch_count))
+		{
+			decal_batch_count = 0;
+			return;
+		}
+	}
+#endif
 	IDirect3DDevice8_Begin(global_d3d_device, D3DPT_QUADLIST);
 	for (batch_index = 0; batch_index < decal_batch_count; batch_index++)
 	{
@@ -931,9 +1327,14 @@ static void rasterizer_decals_draw_batch(
 void _rasterizer_decals_end(
 	void)
 {
-	rasterizer_decals_draw_batch(); /* port: (decal_batch) */
-	if (local_layer == _decal_layer_alpha_tested)
-		rasterizer_set_stencil_mode(RASTERIZER_STENCIL_MODE_REJECT);
+	if (decals_state_pending)
+		decals_state_pending = FALSE; /* port: (no decal came: nothing was set, nothing to put back) */
+	else
+	{
+		rasterizer_decals_draw_batch(); /* port: (decal_batch) */
+		if (local_layer == _decal_layer_alpha_tested)
+			rasterizer_set_stencil_mode(RASTERIZER_STENCIL_MODE_REJECT);
+	}
 
 	{
 		short decal_layer_profiles[NUMBER_OF_DECAL_LAYERS] =

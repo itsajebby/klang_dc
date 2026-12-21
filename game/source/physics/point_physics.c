@@ -182,6 +182,21 @@ unsigned long point_physics_update(
 		match_assert("c:\\halo\\SOURCE\\physics\\point_physics.c", 269, global_current_collision_user_depth < MAXIMUM_COLLISION_USER_STACK_DEPTH);
 		global_current_collision_users[global_current_collision_user_depth++] = _collision_user_point_physics;
 
+#ifdef HALO_DREAMCAST
+		/* port: a point that collides with nothing (a smoke puff) moves
+		without its ray: collision_test_vector found only the end's place in
+		the structure, a walk of the BSP a point a tick (the Warthog's dust,
+		a hundred puffs: most of a frame's ray casts with the gravel). Its
+		location stays the one it had, near enough for a puff's life */
+		if (!TEST_FLAG(collision_flags, _collision_test_media_bit) &&
+			!TEST_FLAG(collision_flags, _collision_test_structure_bit))
+		{
+			position->x += translational_velocity->i * dt;
+			position->y += translational_velocity->j * dt;
+			position->z += translational_velocity->k * dt;
+			dt = 0.0f;
+		}
+#endif
 		for (i = 0; dt != 0.0f && i < MAXIMUM_POINT_PHYSICS_COLLISIONS; i++)
 		{
 			delta.i = translational_velocity->i * dt;
@@ -247,6 +262,70 @@ unsigned long point_physics_update(
 	}
 
 	return result;
+}
+
+/* port: (build.py --flag-update-kernel, phase FL) point_physics_update's
+work of a call with _point_physics_ignore_position_bit, a translational force,
+no collision normal or material and dt != 0 that is the same at every point,
+the same expressions in the same order (the game builds with
+-ffp-contract=off, so the same values); the caller adds the per-point rest
+(flags.c, flag_update_kernel). FALSE where the call would test a collision
+(the point then goes through point_physics_update) or draw its debug */
+boolean point_physics_ignore_position_prepare(
+	struct point_physics_definition const *definition,
+	boolean underwater,
+	real radius,
+	real dt,
+	struct point_physics_ignore_position_constants *constants)
+{
+	real radius_squared;
+	real radius_cubed;
+	real mass;
+	real buoyancy_scale;
+	real friction;
+	long wind_flags = 0;
+
+	if (debug_point_physics || dt == 0.0f || !(radius >= 0.0f) ||
+		TEST_FLAG(definition->flags, _point_physics_water_collisions_bit) ||
+		TEST_FLAG(definition->flags, _point_physics_structure_collisions_bit))
+	{
+		return FALSE;
+	}
+	SET_FLAG(wind_flags, _scenario_current_simple_bit, TEST_FLAG(definition->flags, _point_physics_simple_wind_bit));
+	SET_FLAG(wind_flags, _scenario_current_damped_bit, TEST_FLAG(definition->flags, _point_physics_damped_wind_bit));
+	radius_squared = radius * radius;
+	radius_cubed = radius_squared * radius;
+	mass = definition->runtime_mass_over_radius_cubed;
+	if (underwater)
+	{
+		mass += global_water_mass_over_radius_cubed;
+		buoyancy_scale = definition->runtime_water_buoyancy_scale;
+		friction = definition->water_friction * radius_squared;
+	}
+	else
+	{
+		mass += global_air_mass_over_radius_cubed;
+		buoyancy_scale = definition->runtime_air_buoyancy_scale;
+		friction = definition->air_friction * radius_squared;
+	}
+	mass = mass * radius_cubed;
+	constants->dt_over_mass = dt / mass;
+	if (TEST_FLAG(definition->flags, _point_physics_no_gravity_bit))
+		buoyancy_scale = 0.0f;
+	constants->force_applied = mass != 0.0f;
+	constants->gravity_term = ((global_gravity * TICKS_PER_SECOND) * TICKS_PER_SECOND) * buoyancy_scale * dt;
+	if (mass == 0.0f)
+	{
+		constants->t = (friction == 0.0f) ? 0.0f : 1.0f;
+	}
+	else
+	{
+		constants->t = constants->dt_over_mass * friction;
+		constants->t = PIN(constants->t, 0.0f, 1.0f);
+	}
+	constants->wind_flags = wind_flags;
+	constants->dt = dt;
+	return TRUE;
 }
 
 struct point_physics_definition *point_physics_definition_interpolate(

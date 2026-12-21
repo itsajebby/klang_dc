@@ -92,6 +92,10 @@ boolean network_game_server_kick_player(
 boolean network_game_server_kick_machine_of_player(
 	long machine_index,
 	boolean ban);
+/* port: Dreamcast Live's lobby (phase LUI item 7): whether every player, the host's too, is ready (TRUE outside
+Dreamcast Live); a countdown neither starts nor goes on without it, and starts by itself with it */
+boolean network_game_server_port_all_ready(
+	struct network_game_server *server);
 short network_game_server_matching_player_names(
 	char const *text,
 	char (*names)[NETWORK_GAME_SERVER_NAME_TEXT_SIZE],

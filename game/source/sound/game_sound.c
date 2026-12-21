@@ -115,6 +115,9 @@ symbols in this file:
 #include "structures/structure_bsp_definitions.h"
 #include "structures/structures.h"
 #include "units/units.h"
+#ifdef HALO_DC_PROBE_N145_COUNT
+#include "dc_n145.h" /* port: phase N145's counts (a probe) */
+#endif
 
 /* ---------- constants */
 
@@ -874,7 +877,7 @@ void game_sound_update(
 			update_potentially_audible_looping_sound(looping_sound_index, NULL);
 		}
 		else if (TEST_FLAG(sound->flags, _game_looping_sound_unattached_bit)
-			&& !object_try_and_get(sound->object_index))
+			&& !object_try_and_peek(sound->object_index)) /* port: (phase W) reads */
 		{
 			struct looping_sound_definition *definition =
 				looping_sound_definition_get(sound->definition_index);
@@ -887,7 +890,7 @@ void game_sound_update(
 		}
 		else
 		{
-			struct object_datum *object = object_get(sound->object_index);
+			struct object_datum const *object = object_peek(sound->object_index); /* port: (N107, phase W) reads */
 
 			if (TEST_FLAG(object->object.flags, _object_connected_to_map_bit))
 			{
@@ -956,6 +959,9 @@ void compute_sound_obstruction(
 	long slot = obstruction_cache_slot(local_player_index, &source->location.position);
 	long now = game_time_get();
 
+#ifdef HALO_DC_PROBE_N145_COUNT
+	dc_n145[N145_OBSTRUCTIONS]++; /* port: phase N145's counts (a probe) */
+#endif
 	if (obstruction_cache[slot].valid &&
 		obstruction_cache[slot].game_time == now &&
 		obstruction_cache[slot].local_player_index == local_player_index &&
@@ -965,6 +971,9 @@ void compute_sound_obstruction(
 	{
 		source->obstruction = obstruction_cache[slot].obstruction;
 		source->occlusion = obstruction_cache[slot].occlusion;
+#ifdef HALO_DC_PROBE_N145_COUNT
+		dc_n145[N145_OBSTRUCTION_HITS]++;
+#endif
 		return;
 	}
 
@@ -1005,6 +1014,16 @@ void compute_sound_obstruction(
 				struct collision_result collision;
 
 				source->obstruction = 0.45f;
+#ifdef HALO_DC_PROBE_N145_COUNT
+				dc_n145[N145_RAYS]++;
+#endif
+#ifdef HALO_DC_PROBE_N151_COUNT
+				{
+					extern unsigned long n151_sound_rays; /* port: PROBE (phase N151, sound_manager.c's source_audible) */
+
+					n151_sound_rays++;
+				}
+#endif
 				vector_from_points3d(
 					&camera->position,
 					&source->location.position,
@@ -1137,7 +1156,7 @@ boolean track_object_impulse_sound(
 	void const *attachment_data,
 	struct sound_source *source)
 {
-	struct object_datum *object = object_try_and_get(object_index);
+	struct object_datum const *object = object_try_and_peek(object_index); /* port: (phase W) reads */
 	struct sound_attachment_data const *attachment = attachment_data;
 	struct location location;
 	real_matrix4x3 const *node_matrix;
@@ -1156,7 +1175,7 @@ boolean track_object_impulse_sound(
 		object_get_location(object_index, &location);
 		if (location.cluster_index != NONE)
 		{
-			node_matrix = object_get_node_matrix(
+			node_matrix = object_peek_node_matrix( /* port: (phase W) reads */
 				object_index,
 				attachment->node_index == NONE ? 0 : attachment->node_index);
 			source->location.game_location = location;
@@ -1212,7 +1231,7 @@ static void update_potentially_audible_looping_sound(
 	{
 		if (sound->object_index != NONE)
 		{
-			real_matrix4x3 const *node_matrix = object_get_node_matrix(
+			real_matrix4x3 const *node_matrix = object_peek_node_matrix( /* port: (phase W) reads */
 				sound->object_index,
 				sound->node_index);
 

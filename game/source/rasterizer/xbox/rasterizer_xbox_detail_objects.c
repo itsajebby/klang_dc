@@ -91,8 +91,16 @@ symbols in this file:
 
 enum
 {
+#ifdef HALO_DREAMCAST
+	/* port: a quarter of the Xbox's, 32 KB of the heap: the converter's trim
+	(--trim-detail-objects) takes them out of multiplayer maps, and a frame
+	of more draws the first 1024 (an internal note, "The heap diet") */
+	DETAIL_OBJECT_VERTEX_BUFFER_SIZE = 0x8000,
+	MAXIMUM_DETAIL_OBJECTS_PER_FRAME = 0x400,
+#else
 	DETAIL_OBJECT_VERTEX_BUFFER_SIZE = 0x20000,
 	MAXIMUM_DETAIL_OBJECTS_PER_FRAME = 0x1000,
+#endif
 	MAXIMUM_DETAIL_OBJECT_TYPES_PER_COLLECTION = 16,
 	MAXIMUM_DETAIL_OBJECT_SPRITES_PER_COLLECTION = 128,
 	DETAIL_OBJECT_CELL_SIZE = 8,

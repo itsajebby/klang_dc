@@ -517,6 +517,13 @@ void bink_playback_start(
 		return;
 	if (cache_files_precache_in_progress())
 		return;
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast plays no Bink movie (port/linux/src/bink_null.c), and
+	its texture cache is too small to lend one a memory pool
+	(texture_cache_steal_memory): a movie is not started, as while a map is
+	precached */
+	return;
+#endif
 
 	match_dassert(
 		"c:\\halo\\SOURCE\\bink\\bink_playback.c",

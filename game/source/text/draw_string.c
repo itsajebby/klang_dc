@@ -235,6 +235,9 @@ static void draw_unicode_string_partial(
 	wchar_t const *string,
 	short string_index,
 	short string_length);
+#if defined(HALO_DC_HUD_TEXT_QUADS) || defined(HALO_DC_HUD_TEXT_QUADS_AB)
+static void text_bounds_kept_reset(void); /* port: (phase N90) */
+#endif
 
 /* ---------- globals */
 
@@ -274,6 +277,9 @@ void draw_string_initialize_for_new_map(
 {
 	long localization_string_list_index = interface_get_tag_index(_interface_string_list_localization);
 	font_drawing_globals.string_list_index = localization_string_list_index;
+#if defined(HALO_DC_HUD_TEXT_QUADS) || defined(HALO_DC_HUD_TEXT_QUADS_AB)
+	text_bounds_kept_reset(); /* port: (phase N90, below) */
+#endif
 
 	if (localization_string_list_index != NONE)
 	{
@@ -297,6 +303,9 @@ void draw_string_dispose_from_old_map(
 	void)
 {
 	font_drawing_globals.string_list_index = NONE;
+#if defined(HALO_DC_HUD_TEXT_QUADS) || defined(HALO_DC_HUD_TEXT_QUADS_AB)
+	text_bounds_kept_reset(); /* port: (phase N90, below) */
+#endif
 	return;
 }
 
@@ -499,6 +508,121 @@ void draw_string_set_highlight(
 
 	return;
 }
+
+#if defined(HALO_DC_HUD_TEXT_QUADS) || defined(HALO_DC_HUD_TEXT_QUADS_AB)
+/* port: (phase N90, build.py --hud-text-quads) what draw_unicode_string's
+layout reads of the draw mode, as words of rasterizer_text.c's key for a
+string's quads kept: all of it but the colour (the quads are tinted again
+each time they are drawn). 0 with a highlight set: the draw clears it, and
+its characters' colours differ; such a string is not kept */
+long draw_string_layout_key(
+	unsigned long *words)
+{
+	long count = 0;
+	short index;
+
+	if (font_drawing_globals.highlight_start_index || font_drawing_globals.highlight_stop_index)
+		return 0;
+	words[count++] = (unsigned long)font_drawing_globals.current_font_index;
+	words[count++] = (unsigned long)(unsigned short)font_drawing_globals.current_style |
+		(unsigned long)(unsigned short)font_drawing_globals.current_justification << 16;
+	words[count++] = font_drawing_globals.current_flags;
+	words[count++] = (unsigned long)(unsigned short)font_drawing_globals.initial_indent |
+		(unsigned long)(unsigned short)font_drawing_globals.paragraph_indent << 16;
+	words[count++] = (unsigned long)(unsigned short)font_drawing_globals.tab_stop_count;
+	for (index = 0; index < font_drawing_globals.tab_stop_count; index += 2)
+		words[count++] = (unsigned long)(unsigned short)font_drawing_globals.tab_stops[index] |
+			(index + 1 < font_drawing_globals.tab_stop_count ?
+				(unsigned long)(unsigned short)font_drawing_globals.tab_stops[index + 1] << 16 : 0);
+	return count;
+}
+
+/* port: (the same) the text's colour as the layout packs it for its
+characters (parse_string_new) */
+pixel32 draw_string_packed_color(
+	void)
+{
+	real_argb_color const *color = &font_drawing_globals.current_color;
+	pixel32 packed_color;
+
+	packed_color = (long)(color->alpha * 255.f);
+	packed_color = (packed_color << 8) | (long)(color->red * 255.f);
+	packed_color = (packed_color << 8) | (long)(color->green * 255.f);
+	packed_color = (packed_color << 8) | (long)(color->blue * 255.f);
+	return packed_color;
+}
+
+/* port: (the same) a string's bounds (draw_unicode_string_compute_bounds,
+the HUD's messages: their layout made a second time) kept by the same key's
+inputs, the bounds in place of the view: what it gives depends on nothing
+else (the font tags', which a new map clears it of) */
+int dc_native_text_quads_on(void);
+void dc_native_text_bounds_checked(int differs);
+
+enum
+{
+	TEXT_BOUNDS_KEPT = 16,
+	TEXT_BOUNDS_KEY_WORDS = 40,
+};
+
+static struct
+{
+	unsigned long key[TEXT_BOUNDS_KEY_WORDS];
+	long words;
+	unsigned long used;
+	rectangle2d text_bounds, cursor_bounds;
+} text_bounds_kept[TEXT_BOUNDS_KEPT];
+static unsigned long text_bounds_clock = 0;
+
+static void text_bounds_kept_reset(
+	void)
+{
+	csmemset(text_bounds_kept, 0, sizeof(text_bounds_kept));
+}
+
+/* the words of the key, or 0 for bounds not kept */
+static long text_bounds_key(
+	unsigned long *key,
+	rectangle2d const *bounds,
+	wchar_t const *string)
+{
+	long count = draw_string_layout_key(key);
+	long index;
+
+	if (!count)
+		return 0;
+	key[count++] = (unsigned long)(unsigned short)bounds->x0 | (unsigned long)(unsigned short)bounds->y0 << 16;
+	key[count++] = (unsigned long)(unsigned short)bounds->x1 | (unsigned long)(unsigned short)bounds->y1 << 16;
+	for (index = 0; string[index]; index += 2)
+	{
+		if (count == TEXT_BOUNDS_KEY_WORDS)
+			return 0;
+		key[count++] = (unsigned long)(word)string[index] |
+			(string[index + 1] ? (unsigned long)(word)string[index + 1] << 16 : 0);
+		if (!string[index + 1])
+			break;
+	}
+	return count;
+}
+
+static long text_bounds_find(
+	unsigned long const *key,
+	long words)
+{
+	long index, word;
+
+	for (index = 0; index < TEXT_BOUNDS_KEPT; index++)
+	{
+		if (text_bounds_kept[index].words != words)
+			continue;
+		for (word = 0; word < words && text_bounds_kept[index].key[word] == key[word]; word++)
+			;
+		if (word == words)
+			return index;
+	}
+	return NONE;
+}
+#endif
 
 /* ---------- private code */
 
@@ -1433,6 +1557,22 @@ void draw_unicode_string_compute_bounds(
 	rectangle2d *cursor_bounds)
 {
 	point2d cursor;
+#if defined(HALO_DC_HUD_TEXT_QUADS) || defined(HALO_DC_HUD_TEXT_QUADS_AB)
+	/* port: (phase N90, above) kept bounds given again */
+	unsigned long key[TEXT_BOUNDS_KEY_WORDS];
+	long key_words = dc_native_text_quads_on() ? text_bounds_key(key, bounds, string) : 0;
+	long kept = key_words ? text_bounds_find(key, key_words) : NONE;
+
+	if (kept != NONE)
+	{
+		text_bounds_kept[kept].used = ++text_bounds_clock;
+#ifndef HALO_DC_HUD_TEXT_QUADS_CHECK
+		*text_bounds = text_bounds_kept[kept].text_bounds;
+		*cursor_bounds = text_bounds_kept[kept].cursor_bounds;
+		return;
+#endif
+	}
+#endif
 
 	text_bounds_globals.bounds.y0 = SHORT_MAX;
 	text_bounds_globals.bounds.x0 = SHORT_MAX;
@@ -1455,6 +1595,33 @@ void draw_unicode_string_compute_bounds(
 	text_bounds->y0 = bounds->y0;
 	text_bounds->x1 = text_bounds_globals.bounds.x1;
 	text_bounds->y1 = cursor_bounds->y1;
+
+#if defined(HALO_DC_HUD_TEXT_QUADS) || defined(HALO_DC_HUD_TEXT_QUADS_AB)
+	/* port: (phase N90) kept, in place of the one used longest ago (or, the
+	check, compared with the kept) */
+#ifdef HALO_DC_HUD_TEXT_QUADS_CHECK
+	if (kept != NONE)
+	{
+		dc_native_text_bounds_checked(
+			csmemcmp(&text_bounds_kept[kept].text_bounds, text_bounds, sizeof(*text_bounds)) ||
+			csmemcmp(&text_bounds_kept[kept].cursor_bounds, cursor_bounds, sizeof(*cursor_bounds)));
+		return;
+	}
+#endif
+	if (key_words)
+	{
+		long index, oldest = 0;
+
+		for (index = 1; index < TEXT_BOUNDS_KEPT; index++)
+			if (text_bounds_kept[index].used < text_bounds_kept[oldest].used)
+				oldest = index;
+		csmemcpy(text_bounds_kept[oldest].key, key, key_words * sizeof(*key));
+		text_bounds_kept[oldest].words = key_words;
+		text_bounds_kept[oldest].used = ++text_bounds_clock;
+		text_bounds_kept[oldest].text_bounds = *text_bounds;
+		text_bounds_kept[oldest].cursor_bounds = *cursor_bounds;
+	}
+#endif
 
 	return;
 }

@@ -122,6 +122,22 @@ symbols in this file:
 #include "rasterizer/rasterizer.h"
 #include "text/draw_string.h"
 
+/* port: (small-wins step 12, build.py --collision-log-off) the usage log is
+debug text that nothing shows in a play: not kept, its periods, its counters
+and its user lookups left out (N30 row 24: 0.2 ms a 4-view frame) */
+/* port: (phase REL, build.py --release-cut) a release build keeps no usage log at all: its two tables (12 KB of .bss) and
+the code that shows them are left out; the user stack the game's units push is kept */
+#if defined(HALO_DC_RELEASE_CUT)
+#define collision_log_off() TRUE
+#elif defined(HALO_DC_SMALL_WINS_3_AB)
+#include "dc_bench.h"
+#define collision_log_off() (DC_AB3(DC_AB3_COLLISION_LOG_OFF) != 0)
+#elif defined(HALO_DC_COLLISION_LOG_OFF)
+#define collision_log_off() TRUE
+#else
+#define collision_log_off() FALSE
+#endif
+
 /* ---------- constants */
 
 enum
@@ -217,8 +233,10 @@ short global_current_collision_user_depth = 0;
 
 short global_current_collision_users[MAXIMUM_COLLISION_USER_STACK_DEPTH];
 
+#ifndef HALO_DC_RELEASE_CUT
 struct collision_period collision_usage_buffer[NUMBER_OF_COLLISION_TIME_PERIODS];
 struct collision_period collision_usage_current;
+#endif
 
 /* ---------- public code */
 
@@ -242,7 +260,9 @@ static int collision_log_compare_overall_usage(
 void collision_log_initialize(
 	void)
 {
+#ifndef HALO_DC_RELEASE_CUT
 	memset(&collision_usage_buffer, 0, sizeof(collision_usage_buffer));
+#endif
 
 	match_assert("c:\\halo\\SOURCE\\physics\\collision_usage.c", 150, global_current_collision_user_depth < MAXIMUM_COLLISION_USER_STACK_DEPTH);
 
@@ -264,11 +284,15 @@ static void collision_log_store_period(
 	short time_period,
 	boolean unused)
 {
+	if (collision_log_off())
+		return;
+#ifndef HALO_DC_RELEASE_CUT
 	match_assert("c:\\halo\\SOURCE\\physics\\collision_usage.c", 167, collision_usage_current_period == NONE);
 	match_assert("c:\\halo\\SOURCE\\physics\\collision_usage.c", 168, (time_period >= 0) && (time_period < NUMBER_OF_COLLISION_TIME_PERIODS));
 
 	memset(&collision_usage_current, 0, sizeof(collision_usage_current));
 	collision_usage_current_period = time_period;
+#endif
 
 	return;
 }
@@ -292,6 +316,10 @@ void collision_log_continue_period(
 void collision_log_end_period(
 	void)
 {
+	if (collision_log_off())
+		return;
+
+#ifndef HALO_DC_RELEASE_CUT
 	match_assert("c:\\halo\\SOURCE\\physics\\collision_usage.c", 198,
 		(collision_usage_current_period >= 0) && (collision_usage_current_period < NUMBER_OF_COLLISION_TIME_PERIODS));
 
@@ -299,6 +327,7 @@ void collision_log_end_period(
 
 	collision_usage_buffer[collision_usage_current_period] = collision_usage_current;
 	collision_usage_current_period = NONE;
+#endif
 
 	return;
 }
@@ -326,6 +355,7 @@ static void collision_log_format_usage(
 	return;
 }
 
+#ifndef HALO_DC_RELEASE_CUT
 void collision_log_render(
 	void)
 {
@@ -529,11 +559,17 @@ void collision_log_render(
 
 	return;
 }
+#else
+void collision_log_render(void) {}
+#endif
 
 static short collision_log_get_current_user(
 	short collision_function)
 {
 	short user;
+
+	if (collision_log_off())
+		return NONE;
 
 	match_assert(
 		"c:\\halo\\SOURCE\\physics\\collision_usage.c",
@@ -587,6 +623,7 @@ void collision_log_start_time(
 	return;
 }
 
+#ifndef HALO_DC_RELEASE_CUT
 void collision_log_end_time(
 	short collision_function,
 	__int64 start_time)
@@ -662,5 +699,10 @@ void collision_log_display(
 
 	return;
 }
+#else
+void collision_log_end_time(short collision_function, __int64 start_time) {}
+void collision_log_usage(short collision_function) {}
+void collision_log_display(char *buffer) {}
+#endif
 
 /* ---------- private code */

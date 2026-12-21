@@ -52,6 +52,15 @@ void effect_stop(
 	boolean and_delete);
 boolean dangerous_effects_near_player(
 	void);
+#if defined(HALO_DC_IMPACT_DECALS_CUT) || defined(HALO_DC_PROBE_SW1)
+/* port: phase BH (effects.c): set around the creation of an impact's effect (projectiles.c, material_effects.c) so that its
+decals are not made unless the hit was on a body, by the global material enum: the characters, grunt 11 .. monitor 26, the
+elite's energy shield 30 and the hunter's shield 32 (water is 28, material_effects.c's underwater type) */
+extern boolean effect_new_no_decals;
+#define IMPACT_DECALS_CUT_BUILT 1
+#define effect_material_is_body(material_type) \
+	(((material_type) >= 11 && (material_type) <= 26) || (material_type) == 30 || (material_type) == 32)
+#endif
 long effect_new_looping(
 	long definition_index,
 	long object_index,

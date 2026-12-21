@@ -138,6 +138,13 @@ symbols in this file:
 #include "custom_edition_cache.h" /* port: port/linux/game/custom_edition_cache.c */
 #include "cache_file_formats.h" /* port: CUSTOM_EDITION_TAG_CACHE_BYTES */
 #include "map_share.h" /* port: port/linux/game/map_share.c */
+#ifdef HALO_DREAMCAST
+#include "dc_animations.h" /* port: dc_animation_forget */
+#ifdef HALO_DC_TAG_TAIL_ARENA
+#include <kos/dbglog.h>
+#include "dc_tag_tail.h" /* port: (phase TB) the map's arena */
+#endif
+#endif
 
 /* ---------- constants */
 
@@ -589,9 +596,21 @@ char const *cache_files_map_directory(
 	return map_directory;
 }
 
+/* port: tag_loaded's memo, forgotten when the tags change */
+static void tag_loaded_forget(
+	void);
+
 void scenario_tags_unload(
 	void)
 {
+#ifdef HALO_DC_TAG_TAIL_WATCH
+	/* port: DIAGNOSTIC (phase TK, build.py --tag-tail-watch): the room's count at the map's end */
+	{
+		extern void halo_dc_tag_tail_watch_check(const char *when);
+
+		halo_dc_tag_tail_watch_check("unload");
+	}
+#endif
 	/* port: the high-res HUD forgets this map's bitmaps (port/linux/game/hud_hires_tags.c) */
 	{
 		extern void hud_hires_tags_unloaded(void);
@@ -607,6 +626,14 @@ void scenario_tags_unload(
 		loose_sounds_tags_unloaded();
 	}
 	texture_cache_close();
+#ifdef HALO_DREAMCAST
+	/* port: and the map's converted bitmaps (above) */
+	{
+		extern void halo_dc_map_textures_close(void);
+
+		halo_dc_map_textures_close();
+	}
+#endif
 	/* port: the menus' tags go, and the map's own table comes back
 	(port/linux/game/menu_tags.c): after the texture cache, which writes to
 	the bitmaps it has loaded as it closes, theirs among them */
@@ -623,8 +650,13 @@ void scenario_tags_unload(
 	else
 		tags_header_deregister_vertex_and_index_buffers(cache_file_globals.tag_header);
 	cache_file_globals.tags_loaded = FALSE;
+	tag_loaded_forget(); /* port: tag_loaded's memo */
 	global_tag_instances = NULL;
 	global_tag_count = 0;
+#ifdef HALO_DC_TAG_TAIL_ARENA
+	/* port: (phase TB) the map's arena closed: every block in it let go (a block still held is a strict failure) */
+	dc_tag_tail_close();
+#endif
 
 	return;
 }
@@ -679,6 +711,29 @@ unsigned long tag_groups_checksum(
 	return cache_file_globals.tag_header->checksum;
 }
 
+/* port: the last lookups by name, remembered until the next map's tags
+load (tag_loaded_forget). Each is a walk of every tag with a string compare,
+and the menus ask some every frame (whether the pause screens are loaded):
+about 3% of bloodgulch's frame. The name is kept as a copy, as a caller's
+buffer may hold another name next time. */
+#define TAG_LOADED_MEMO_COUNT 16
+#define TAG_LOADED_MEMO_NAME 128
+
+static struct
+{
+	long group_tag;
+	long result;
+	char name[TAG_LOADED_MEMO_NAME];
+} tag_loaded_memo[TAG_LOADED_MEMO_COUNT];
+static long tag_loaded_memo_count, tag_loaded_memo_next;
+
+static void tag_loaded_forget(
+	void)
+{
+	tag_loaded_memo_count = 0;
+	tag_loaded_memo_next = 0;
+}
+
 long tag_loaded(
 	long group_tag,
 	char const *name)
@@ -687,6 +742,19 @@ long tag_loaded(
 	0x7FFF, and the walk never ended) */
 	long absolute_index;
 	long result = NONE;
+	long memo_index;
+
+	if (cache_file_globals.tags_loaded && strlen(name) < TAG_LOADED_MEMO_NAME)
+	{
+		for (memo_index = 0; memo_index < tag_loaded_memo_count; memo_index++)
+		{
+			if (tag_loaded_memo[memo_index].group_tag == group_tag &&
+				!strcmp(tag_loaded_memo[memo_index].name, name))
+			{
+				return tag_loaded_memo[memo_index].result;
+			}
+		}
+	}
 
 	if (cache_file_globals.tags_loaded)
 	{
@@ -706,6 +774,17 @@ long tag_loaded(
 				break;
 			}
 		}
+		/* port: remembered (tag_loaded_memo) */
+		if (strlen(name) < TAG_LOADED_MEMO_NAME)
+		{
+			memo_index = tag_loaded_memo_next;
+			tag_loaded_memo_next = (tag_loaded_memo_next + 1) % TAG_LOADED_MEMO_COUNT;
+			if (tag_loaded_memo_count < TAG_LOADED_MEMO_COUNT)
+				tag_loaded_memo_count++;
+			tag_loaded_memo[memo_index].group_tag = group_tag;
+			tag_loaded_memo[memo_index].result = result;
+			strcpy(tag_loaded_memo[memo_index].name, name);
+		}
 	}
 
 	return result;
@@ -714,7 +793,9 @@ long tag_loaded(
 void cache_files_enable_writes(
 	void)
 {
-	XPhysicalProtect((void *)0x803A6000, 0x01600000, PAGE_READWRITE);
+	/* port: the tag cache where this build has it (physical_memory_map.h), not
+	the Xbox's 22 MB at 0x803A6000 */
+	XPhysicalProtect(physical_memory_get_tag_cache_base_address(), TAG_CACHE_SIZE, PAGE_READWRITE);
 
 	return;
 }
@@ -722,7 +803,8 @@ void cache_files_enable_writes(
 void cache_files_disable_writes(
 	void)
 {
-	XPhysicalProtect((void *)0x803A6000, 0x01600000, PAGE_READONLY);
+	/* port: (as in cache_files_enable_writes) */
+	XPhysicalProtect(physical_memory_get_tag_cache_base_address(), TAG_CACHE_SIZE, PAGE_READONLY);
 	XPhysicalProtect(
 		cache_file_globals.tag_header->vertex_buffers,
 		cache_file_globals.tag_header->vertex_buffer_count * 12,
@@ -1174,6 +1256,47 @@ boolean cache_files_give_time_to_precache(
 	return result;
 }
 
+#ifdef HALO_DC_TAG_TAIL_ARENA
+/* port: (phase TB) the arena's room: from the tag data's end to the lowest base of the scenario's structure BSPs (every
+BSP it can load sits over it); none opened when a reference is not in the tag cache's top */
+static void tag_tail_arena_open(
+	byte *tag_cache_base_address)
+{
+	byte *floor = tag_cache_base_address + cache_file_globals.header.tag_data_size;
+	byte *top = tag_cache_base_address + TAG_CACHE_SIZE;
+	byte *ceiling = top;
+	struct cache_file_tag_instance *scenario_instance;
+	struct scenario *scenario;
+	long index;
+
+	scenario_instance = cache_get_tag_instance(cache_file_globals.tag_header->scenario_tag_index);
+	scenario = scenario_instance ? (struct scenario *)scenario_instance->base_address : NULL;
+	if (!scenario || scenario->structure_bsp_references.count <= 0)
+	{
+		printf("halo: tag tail: %s: no structure BSPs: no arena\n", cache_file_globals.header.name);
+		return;
+	}
+	for (index = 0; index < scenario->structure_bsp_references.count; index++)
+	{
+		struct scenario_structure_bsp_reference *reference = TAG_BLOCK_GET_ELEMENT(
+			&scenario->structure_bsp_references,
+			index,
+			struct scenario_structure_bsp_reference);
+		byte *base = (byte *)reference->base_address;
+
+		if (base < floor || base >= top)
+		{
+			printf("halo: tag tail: %s: a structure BSP at %p is outside the tag cache's top (%p to %p): no arena\n",
+				cache_file_globals.header.name, base, floor, top);
+			return;
+		}
+		if (base < ceiling)
+			ceiling = base;
+	}
+	dc_tag_tail_open(floor, ceiling, cache_file_globals.header.name);
+}
+#endif
+
 long scenario_tags_load(
 	char const *scenario_name)
 {
@@ -1184,6 +1307,11 @@ long scenario_tags_load(
 
 	stripped_scenario_name = tag_name_strip_path(scenario_name);
 	result = NONE;
+#ifdef HALO_DREAMCAST
+	/* port: the decoded animations' cursors forgotten: this map's tags
+	are read where the last map's were (dc_animations.h) */
+	dc_animation_forget();
+#endif
 	texture_cache_open();
 	sound_cache_open();
 	/* port: a Halo Custom Edition map (custom_maps\<name>) is read in place
@@ -1201,6 +1329,7 @@ long scenario_tags_load(
 			global_tag_instances = cache_file_globals.tag_header->tag_instances;
 			global_tag_count = cache_file_globals.tag_header->tag_count;
 			cache_file_globals.tags_loaded = TRUE;
+			tag_loaded_forget(); /* port: tag_loaded's memo */
 			/* (the menus' tags, as for this build's maps below) */
 			{
 				extern void menu_tags_loaded(char const *map_name);
@@ -1223,7 +1352,10 @@ long scenario_tags_load(
 		tag_cache_base_address = physical_memory_get_tag_cache_base_address();
 		if (cache_file_header_verify(&cache_file_globals.header, scenario_name, TRUE))
 		{
-			csmemset(tag_cache_base_address, 0xCD, 0x01600000);
+			/* port: the tag cache's own size: the Xbox's 0x01600000 runs past the
+			Dreamcast's tag cache, over the KOS heap that follows it (its threads
+			and interrupt handlers) and the end of RAM */
+			csmemset(tag_cache_base_address, 0xCD, TAG_CACHE_SIZE);
 			cache_file_read(
 				NONE,
 				cache_file_globals.header.tag_data_offset,
@@ -1290,6 +1422,26 @@ long scenario_tags_load(
 			global_tag_count = cache_file_globals.tag_header->tag_count;
 			tags_header_register_vertex_and_index_buffers(cache_file_globals.tag_header);
 			cache_file_globals.tags_loaded = TRUE;
+			tag_loaded_forget(); /* port: tag_loaded's memo */
+#ifdef HALO_DC_TAG_TAIL_ARENA
+			/* port: (phase TB, build.py --tag-tail-arena) the room between the tag data and the lowest structure BSP the
+			scenario can load, an arena for the map's own blocks (dreamcast/src/dc_tag_tail.c), opened before the map's
+			container so that its materials land in it */
+			tag_tail_arena_open((byte *)tag_cache_base_address);
+#endif
+#ifdef HALO_DREAMCAST
+			/* port: the map's bitmaps as PVR textures, from its container
+			beside it (maps/<map>.dcm, dreamcast/tools/convert_map): the
+			texture cache reads none of their Xbox texels
+			(dreamcast/src/dc_xbox_pvr.c) */
+			{
+				extern int halo_dc_map_textures_open(const char *path, unsigned long tag_checksum);
+				char path[256];
+
+				snprintf(path, sizeof(path), "/cd/maps/%s.dcm", stripped_scenario_name);
+				halo_dc_map_textures_open(path, cache_file_globals.tag_header->checksum);
+			}
+#endif
 			/* port: a PAL map played as the NTSC maps are (port/linux/game/pal_tags.c) */
 			{
 				extern void pal_tags_loaded(char const *build);
@@ -1365,12 +1517,38 @@ boolean scenario_structure_bsp_load(
 	}
 
 	tag_cache_base_address = physical_memory_get_tag_cache_base_address();
+#ifdef HALO_DC_TAG_TAIL_WATCH
+	/* port: DIAGNOSTIC (phase TK, build.py --tag-tail-watch): what changed past the tag data since the tags' load */
 	if (!custom_edition_cache_tags_loaded())
 	{
+		extern void halo_dc_tag_tail_watch_before_bsp(const void *floor, const void *ceiling);
+
+		halo_dc_tag_tail_watch_before_bsp(tag_cache_base_address + cache_file_globals.header.tag_data_size,
+			tag_cache_base_address + TAG_CACHE_SIZE);
+	}
+#endif
+	if (!custom_edition_cache_tags_loaded())
+	{
+		byte *fill = tag_cache_base_address + cache_file_globals.header.tag_data_size;
+
+#ifdef HALO_DC_TAG_TAIL_ARENA
+		/* port: (phase TB) the arena's blocks live under its ceiling: the fill starts there, and the BSP must load over it */
+		if (dc_tag_tail_ceiling())
+		{
+			fill = (byte *)dc_tag_tail_ceiling();
+			if ((byte *)reference->base_address < fill)
+			{
+				dbglog(DBG_ERROR, "halo: TAG TAIL: a structure BSP at %p loads under the arena's ceiling %p\n",
+					reference->base_address, fill);
+				return FALSE;
+			}
+		}
+#endif
 		csmemset(
-			tag_cache_base_address + cache_file_globals.header.tag_data_size,
+			fill,
 			0xCD,
-			0x01600000 - cache_file_globals.header.tag_data_size);
+			/* port: the tag cache's own size (as in scenario_tags_load) */
+			TAG_CACHE_SIZE - (fill - tag_cache_base_address));
 	}
 	{
 		boolean read_complete;
@@ -1457,6 +1635,16 @@ boolean scenario_structure_bsp_load(
 		0xEB,
 		tag_instance->group_tag==STRUCTURE_BSP_TAG);
 	tag_instance->base_address = cache_file_globals.structure_bsp_header->base_address;
+#ifdef HALO_DC_TAG_TAIL_WATCH
+	/* port: DIAGNOSTIC (phase TK, build.py --tag-tail-watch): the room between the tag data and this BSP, watched */
+	if (!custom_edition_cache_tags_loaded())
+	{
+		extern void halo_dc_tag_tail_watch_open(const void *floor, const void *ceiling);
+
+		halo_dc_tag_tail_watch_open(tag_cache_base_address + cache_file_globals.header.tag_data_size,
+			reference->base_address);
+	}
+#endif
 
 	return TRUE;
 }
@@ -1482,9 +1670,33 @@ void scenario_structure_bsp_unload(
 		tag_instance->group_tag==STRUCTURE_BSP_TAG);
 	tag_instance->base_address = NULL;
 	cache_file_globals.structure_bsp_header = NULL;
+#ifdef HALO_DC_CAMPAIGN_BSP_FORGET
+	/* port: (phase CM4-F, the campaign program) the renderer's caches keyed by this BSP's blocks and surfaces, let go
+	with it, not only with the map: the next BSP, or the next piece of this one, is linked at the same address */
+	{
+		extern void dc_native_bsp_forget(void);
+
+		dc_native_bsp_forget();
+	}
+#endif
 
 	return;
 }
+
+#ifdef HALO_DC_PROBE_TP_NAMES
+/* PROBE (phase N128): a tag's name from its data's address (the transparent parts' census in models.c) */
+char const *halo_dc_probe_tag_name_of(void const *data)
+{
+	long k;
+
+	for (k = 0; global_tag_instances && k < global_tag_count; k++)
+	{
+		if (global_tag_instances[k].base_address == data)
+			return tag_get_name(global_tag_instances[k].tag_index);
+	}
+	return "?";
+}
+#endif
 
 void *tag_get(
 	long group_tag,
@@ -1492,8 +1704,30 @@ void *tag_get(
 {
 	char expected_group[16];
 	char returned_group[16];
+	struct cache_file_tag_instance *tag_instance;
 
-	struct cache_file_tag_instance *tag_instance = cache_get_tag_instance(tag_index);
+#ifdef HALO_DREAMCAST
+	/* port: a tag that is one, of its group, with data, returned here, as
+	the checks below would return it; anything else takes them. tag_get is
+	under 2.5% of the console's firing frame (2026-10-20), mostly the tick's,
+	and called cache_get_tag_instance out of line every time */
+	{
+		short absolute_index = (short)tag_index;
+
+		if (cache_file_globals.tags_loaded && global_tag_instances &&
+			absolute_index >= 0 && absolute_index < global_tag_count)
+		{
+			tag_instance = &global_tag_instances[absolute_index];
+			if ((!(tag_index & 0xFFFF0000) || tag_instance->tag_index == tag_index) && tag_instance->base_address &&
+				(tag_instance->group_tag == group_tag || tag_instance->parent_group_tags[0] == group_tag ||
+				tag_instance->parent_group_tags[1] == group_tag))
+			{
+				return tag_instance->base_address;
+			}
+		}
+	}
+#endif
+	tag_instance = cache_get_tag_instance(tag_index);
 	match_vassert(
 		"c:\\halo\\SOURCE\\cache\\cache_files.c",
 		298,
@@ -1548,6 +1782,60 @@ boolean tag_index_is_group(
 		(tag_instance->group_tag == group_tag || tag_instance->parent_group_tags[0] == group_tag ||
 			tag_instance->parent_group_tags[1] == group_tag);
 }
+
+/* port: the name of the tag whose data is at the address, or NULL: for the
+TA census (dreamcast/src/dc_pvr.c), which names the shaders that fill a
+frame. A scan of the tag instances: only when the census prints */
+char const *halo_dc_tag_name_at(void const *address)
+{
+	long index;
+
+	if (!global_tag_instances)
+		return NULL;
+	for (index = 0; index < global_tag_count; index++)
+	{
+		if (global_tag_instances[index].base_address == address)
+			return global_tag_instances[index].name;
+	}
+	return NULL;
+}
+
+/* port: the name of the tag whose data holds the address (the nearest base
+at or below it), or NULL: a sound permutation's tag, for the sound tally
+(dsound_sdl.c). A scan: only for logs */
+char const *halo_dc_tag_name_containing(void const *address)
+{
+	long index, best = -1;
+
+	if (!global_tag_instances)
+		return NULL;
+	for (index = 0; index < global_tag_count; index++)
+	{
+		char const *base = (char const *)global_tag_instances[index].base_address;
+
+		if (base && base <= (char const *)address &&
+			(best < 0 || base > (char const *)global_tag_instances[best].base_address))
+		{
+			best = index;
+		}
+	}
+	return best < 0 ? NULL : global_tag_instances[best].name;
+}
+
+#ifdef HALO_DC_PROBE_TG_GROUPS
+/* PROBE (phase TG's sizing): a loaded tag's name by its data's address, or NULL */
+char const *dc_probe_tag_name_of(void const *address)
+{
+	long index;
+
+	for (index = 0; global_tag_instances && index < global_tag_count; index++)
+	{
+		if (global_tag_instances[index].base_address == address)
+			return global_tag_instances[index].name;
+	}
+	return NULL;
+}
+#endif
 
 char *tag_get_name(
 	long tag_index)

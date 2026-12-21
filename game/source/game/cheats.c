@@ -89,17 +89,22 @@ enum
 
 /* ---------- globals */
 
+/* port: a release build (HALO_DC_RELEASE_CUT, build.py --release-cut) has no cheats file or console to fill them: 3,200 bytes */
+#ifndef HALO_DC_RELEASE_CUT
 static char cheat_strings[MAXIMUM_CHEATS][MAXIMUM_CHEAT_LENGTH] = {0};
 /* January emits this otherwise unreferenced byte after cheat_strings.
  * Its original name and purpose are unknown; the name is descriptive only. */
 static boolean cheats_unused_flag = FALSE;
+#endif
 
 /* ---------- code */
 
 void cheats_initialize(
 	void)
 {
+#ifndef HALO_DC_RELEASE_CUT
 	csmemset(cheat_strings, 0, sizeof(cheat_strings));
+#endif
 
 	return;
 }
@@ -199,6 +204,7 @@ void cheats_update(
 	void)
 {
 	cheats_network_client_enforce();
+#ifndef HALO_DC_RELEASE_CUT
 	if (cheat.controller_enabled)
 	{
 		short local_player_index;
@@ -231,9 +237,12 @@ void cheats_update(
 		}
 	}
 
+#endif
+
 	return;
 }
 
+#ifndef HALO_DC_RELEASE_CUT
 void cheats_load(
 	void)
 {
@@ -481,3 +490,15 @@ void cheat_all_vehicles(
 
 	return;
 }
+#else
+/* port: a release build's cheats: the HaloScript commands and the file's load do nothing (game.c enforces the network client's
+rules itself, every tick: cheats_network_client_enforce above stays) */
+void cheats_load(void) {}
+void cheat_active_camouflage_local_player(short local_player_index) {}
+void cheats_initialize_for_new_map(void) {}
+void cheat_teleport_to_camera(void) {}
+void cheat_active_camouflage(void) {}
+void cheat_all_weapons(void) {}
+void cheat_all_powerups(void) {}
+void cheat_all_vehicles(void) {}
+#endif

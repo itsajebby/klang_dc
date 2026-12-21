@@ -116,6 +116,7 @@ symbols in this file:
 #include "models/model_definitions.h"
 #include "models/models.h"
 #include "networking/network_connection.h"
+#include "objects/object_lights.h"
 #include "objects/objects.h"
 #include "rasterizer/rasterizer_model_types.h"
 #include "render/render.h"
@@ -129,6 +130,62 @@ symbols in this file:
 #include "shaders/shaders.h"
 /* port: port/linux/game/shield_color.c */
 real_rgb_color const *shield_color_colors(long unit_index, real_rgb_color const *colors);
+/* port: the frame budget's scale of models' sizes (models.c, dc_pvr.c) */
+extern float halo_dc_lod_scale;
+/* port: (cuts-3-4-views-1106.md, cut 5) the view count's cut: DC_SPLIT_FP */
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h"
+#else
+#define DC_SPLIT_FP 0
+#define DC_FP_HIDE 0
+#define DC_FP_PART_HIDE(bit) 0
+#define DC_FP_LIVE_1VIEW 0
+#endif
+#ifdef HALO_DC_PROBE_PN
+/* PROBE (phase PN, build.py --probe-define HALO_DC_PROBE_PN; never a play build): the first person's pose a view timed
+by stage (us), told every 300 frames */
+unsigned long dc_pvr_frames(void);
+static struct
+{
+	unsigned long long us[12], t;
+	unsigned long n[12], frame;
+} pn_probe;
+static char const *const pn_probe_names[12] = { "head (facing, the weapon's checks)", "state animation decode",
+	"state's PAL next frame", "firing overlay", "moving overlay, jitter", "position and turning overlays",
+	"interpolation from the original", "node matrices from orientations", "render interpolation", "whole", "nodes", "" };
+#define PN_T0() (pn_probe.t = dc_bench_now())
+#define PN_LAP(k) do { unsigned long long pn_now = dc_bench_now(); pn_probe.us[k] += pn_now - pn_probe.t; pn_probe.n[k]++; \
+	pn_probe.t = pn_now; } while (0)
+static void pn_probe_report(void)
+{
+	unsigned long frame = dc_pvr_frames();
+	int k;
+
+	if (frame / 300 != pn_probe.frame / 300 && pn_probe.frame)
+	{
+		for (k = 0; k < 11; k++)
+			if (pn_probe.n[k])
+				printf("pnprobe: frame=%lu %-38s %8.1f us/frame %6.2f/frame %7.1f us each\n", frame, pn_probe_names[k],
+					pn_probe.us[k] / 300.0, pn_probe.n[k] / 300.0, (double)pn_probe.us[k] / pn_probe.n[k]);
+		memset(pn_probe.us, 0, sizeof(pn_probe.us));
+		memset(pn_probe.n, 0, sizeof(pn_probe.n));
+	}
+	pn_probe.frame = frame;
+}
+#else
+#define PN_T0() ((void)0)
+#define PN_LAP(k) ((void)0)
+#endif
+#ifdef HALO_DC_FP_SCREENS_TEST
+/* port: dreamcast/src/dc_game_test.c (phase FPS's pictures: the counter's and heading's values a view, set at draw
+time); returns the values to draw with */
+real const *halo_dc_fp_screens_test(real const *values, short local_player_index);
+#endif
+#ifdef HALO_DC_FP_HIDE_CHECK
+#include <stddef.h>
+#include <stdio.h>
+void halo_dc_fp_hide_check(long now); /* port: dreamcast/src/dc_fp_hide_check.c (phase FPH's probe) */
+#endif
 
 /* ---------- constants */
 
@@ -471,12 +528,91 @@ long first_person_weapon_get_local_index(
 	return (local_player_index==MAXIMUM_NUMBER_OF_LOCAL_PLAYERS) ? NONE : local_player_index;
 }
 
+#ifdef HALO_DC_FP_DARK_BUILT
+/* port: phase FP1 (an internal note, dc_xbox_native.c's model_dark_mask): the
+meshlets the converter proves draw nothing in a state animation (--trim-fp-dark) are left out only while the pose
+is that animation alone. The pose is the animation's frame with the ammunition, moving, jitter and overlay
+animations laid over it, which the proof covers, and, between two ticks, a blend of the last two ticks' poses
+(render_interpolation.c) and, for a few ticks after a state change, a blend of the old pose into the new
+(interpolation_frame_count). So the animation is named only when this tick and the one before were the same
+state animation of the same graph and neither was blending in. A local player's tick is taken on its first draw */
+static struct
+{
+	long tick;
+	long graph, animation;				/* this tick's (the last draw's), NONE: blending or no state animation */
+	long previous_graph, previous_animation;
+}
+first_person_dark[MAXIMUM_LOCAL_PLAYERS];
+
+static void first_person_dark_begin(
+	short local_player_index,
+	struct first_person_weapon const *first_person_weapon,
+	long graph_index)
+{
+	long tick= game_time_get();
+	long graph= NONE, animation= NONE;
+
+	if (local_player_index<0 || local_player_index>=MAXIMUM_LOCAL_PLAYERS)
+		return;
+	if (first_person_weapon->state_animation.index!=NONE && first_person_weapon->interpolation_frame_count<=0)
+	{
+		graph= graph_index&0xFFFF;
+		animation= first_person_weapon->state_animation.index;
+	}
+	if (first_person_dark[local_player_index].tick!=tick)
+	{
+		first_person_dark[local_player_index].previous_graph= first_person_dark[local_player_index].graph;
+		first_person_dark[local_player_index].previous_animation= first_person_dark[local_player_index].animation;
+		first_person_dark[local_player_index].tick= tick;
+	}
+	first_person_dark[local_player_index].graph= graph;
+	first_person_dark[local_player_index].animation= animation;
+	if (graph!=NONE &&
+		graph==first_person_dark[local_player_index].previous_graph &&
+		animation==first_person_dark[local_player_index].previous_animation)
+	{
+		dc_fp_dark_graph= graph;
+		dc_fp_dark_animation= animation;
+	}
+}
+
+static void first_person_dark_end(
+	void)
+{
+	dc_fp_dark_graph= NONE;
+	dc_fp_dark_animation= NONE;
+}
+#define FIRST_PERSON_DARK_BEGIN(local_player_index, first_person_weapon, graph_index) \
+	first_person_dark_begin(local_player_index, first_person_weapon, graph_index)
+#define FIRST_PERSON_DARK_END() first_person_dark_end()
+#else
+#define FIRST_PERSON_DARK_BEGIN(local_player_index, first_person_weapon, graph_index) ((void)0)
+#define FIRST_PERSON_DARK_END() ((void)0)
+#endif
+
 void first_person_weapon_draw(
 	void)
 {
 	/* port: not drawn with display.viewmodel_visible off (view_fov.c) */
 	if (!viewmodel_is_visible())
 		return;
+	/* port: (phase FPH, build.py --fp-hide-views N, off by default: the user's sizing question) the arms and weapon
+	not drawn at N views or more. Only this draw: first_person_weapons_update's tick work and
+	first_person_weapon_render_update's pose (the node matrices the effects' markers, the flashlight and the light
+	adjust read) run as before, so the game's state is the same */
+	if (DC_FP_HIDE)
+		return;
+#ifdef HALO_DC_PROBE_N140
+	/* PROBE (phase N140's kinds, dc_bench.h; never a play build) */
+	if (DC_N140(DC_N140_FP_OUT) && local_player_count() >= DC_N140_MIN_VIEWS)
+		return;
+#ifdef HALO_DC_PROBE_N168
+	/* PROBE (phase N168's FH, dc_bench.h): drawn in every other frame a view (a measuring device) */
+	if (DC_N140(DC_N168_FP_ALTERNATE) && local_player_count() >= DC_N140_MIN_VIEWS &&
+		((halo_dc_frames_presented + (unsigned long)render.local_player_index) & 1) != 0)
+		return;
+#endif
+#endif
 	if (render.local_player_index!=NONE)
 	{
 		struct first_person_weapon *first_person_weapon= first_person_weapon_get(render.local_player_index);
@@ -507,6 +643,35 @@ void first_person_weapon_draw(
 					struct animation_graph *animation_graph= animation_graph_definition_get(
 						weapon_definition->weapon.interface_definition.first_person_animations.index);
 					struct render_lighting *lighting= object_get_cached_render_lighting(unit_index, FLT_MAX);
+					/* port: (phase ML, --model-lights-out) the first person's weapon keeps its point lights at 4 views */
+					static struct render_lighting ml_first_person_lighting;
+					if (lights_model_lights_out())
+					{
+						ml_first_person_lighting = *lighting;
+						lights_prepare_for_object_dynamic_lit(unit_index, &ml_first_person_lighting);
+						lighting = &ml_first_person_lighting;
+					}
+					/* port: the first person's geometry chosen by the view's height,
+					where the Xbox passed 0 pixels to its one geometry: a 240-high
+					split view draws its quarter-view geometry, a full-screen one
+					today's (the converter's tier B, tiers.py's FP_QUARTER). Not
+					scaled by the frame budget's halo_dc_lod_scale, as other models'
+					sizes are (models.c): the first person is the same size whatever
+					the frame holds */
+					real level_of_detail_pixels= (real)(render.camera.viewport_bounds.y1-
+						render.camera.viewport_bounds.y0)/halo_dc_lod_scale;
+
+					/* port: (cut 5, cut tier 4) at 3 and 4 views the pixels are scaled to choose the model's third,
+					coarser mesh (the converter's --trim-fp-eighth, tiers.py's EIGHTH_PIXELS: below 150); the view is
+					240 high at 2 views too, which keeps its quarter-view mesh. A model without the third mesh has
+					its cutoffs [Xbox's, 360 x 4]: 96 chooses its quarter-view mesh as 240 does */
+					if (DC_SPLIT_FP)
+						level_of_detail_pixels*= 0.4f;
+					/* port: (phase FPR2, build.py --fp-live-1view) at 1 view the redesign's live-lit geometry: the
+					converter's twin (--trim-fp-redesign-live-1view twin) puts it in the model's levels 3 and 4, past a
+					cutoff no view reaches (tiers.py's LIVE_PIXELS); a model without it keeps its 1-view level */
+					if (DC_FP_LIVE_1VIEW)
+						level_of_detail_pixels*= 1000.0f;
 
 					model_effect.modifier_shader= NULL;
 					if (TEST_FLAG(unit->unit.flags, _unit_active_camouflaged_bit) ||
@@ -523,22 +688,55 @@ void first_person_weapon_draw(
 						model_effect.type= _render_model_effect_type_none;
 					}
 
+#ifdef HALO_DC_PROBE_N168_STRIP
+					/* PROBE (phase N168's strip, dc_game_test.c): with dc_n168_fp_hold the pose of the frame before (a
+					half-rate first person's look), kept a view */
+					extern int dc_n168_fp_hold;
+					static struct real_matrix4x3 n168_pose[MAXIMUM_LOCAL_PLAYERS][MAXIMUM_NODES_PER_ANIMATION];
+					struct real_matrix4x3 *n168_used = first_person_weapon->node_matrices;
+
+					if (render.local_player_index >= 0 && render.local_player_index < MAXIMUM_LOCAL_PLAYERS)
+					{
+						if (dc_n168_fp_hold == 1)
+							n168_used = n168_pose[render.local_player_index];
+						else if (dc_n168_fp_hold == 0) /* (2: stepping, the pose kept as it was) */
+							memcpy(n168_pose[render.local_player_index], first_person_weapon->node_matrices,
+								sizeof(n168_pose[0]));
+					}
+#define N168_FP_POSE n168_used
+#else
+#define N168_FP_POSE first_person_weapon->node_matrices
+#endif
+					/* port: phase FP1: the animation the first person plays, named for the draws below */
+					FIRST_PERSON_DARK_BEGIN(
+						render.local_player_index,
+						first_person_weapon,
+						weapon_definition->weapon.interface_definition.first_person_animations.index);
+
 					if (first_person_weapon->weapon_node_remapping_table_valid &&
-						weapon_definition->weapon.interface_definition.first_person_model.index!=NONE)
+						weapon_definition->weapon.interface_definition.first_person_model.index!=NONE &&
+						!DC_FP_PART_HIDE(DC_AB3_FP_HIDE_WEAPON)) /* port: (FPX's probe window) */
 					{
 						model_remap_node_matrices_to_match_animation_graph(
 							weapon_definition->weapon.interface_definition.first_person_model.index,
 							model_node_matrices,
 							weapon_definition->weapon.interface_definition.first_person_animations.index,
-							first_person_weapon->node_matrices,
+							N168_FP_POSE,
 							first_person_weapon->weapon_node_remapping_table);
+#ifdef HALO_DC_PROBE_N144
+						dc_kind_enter(DC_KIND_FP_WEAPON); /* PROBE (phase N144's stages, dc_bench.h) */
+#endif
 						render_model(
 							weapon_definition->weapon.interface_definition.first_person_model.index,
-							0.0f,
+							level_of_detail_pixels,
 							model_node_matrices,
 							NULL,
 							weapon->object.outgoing_change_colors,
+#ifdef HALO_DC_FP_SCREENS_TEST
+							halo_dc_fp_screens_test(weapon->object.outgoing_function_values, render.local_player_index),
+#else
 							weapon->object.outgoing_function_values,
+#endif
 							lighting,
 							&render.camera.position,
 							0.0f,
@@ -546,6 +744,9 @@ void first_person_weapon_draw(
 							first_person_weapon->weapon_index,
 							0,
 							FLAG(_render_model_first_person_bit));
+#ifdef HALO_DC_PROBE_N144
+						dc_kind_enter(DC_KIND_FIRST_PERSON);
+#endif
 					}
 
 					/* port: the shield's flare on the arms as on the body, the
@@ -572,17 +773,24 @@ void first_person_weapon_draw(
 					}
 
 					if (first_person_weapon->hands_node_remapping_table_valid &&
-						first_person_interface->hands.index!=NONE)
+						first_person_interface->hands.index!=NONE &&
+#ifdef HALO_DC_PROBE_N168
+						!(DC_N140(DC_N168_FP_ARMS_OUT) && local_player_count() >= DC_N140_MIN_VIEWS) && /* PROBE (N168's FA) */
+#endif
+						!DC_FP_PART_HIDE(DC_AB3_FP_HIDE_ARMS)) /* port: (FPX's probe window) */
 					{
 						model_remap_node_matrices_to_match_animation_graph(
 							first_person_interface->hands.index,
 							model_node_matrices,
 							weapon_definition->weapon.interface_definition.first_person_animations.index,
-							first_person_weapon->node_matrices,
+							N168_FP_POSE,
 							first_person_weapon->hands_node_remapping_table);
+#ifdef HALO_DC_PROBE_N144
+						dc_kind_enter(DC_KIND_FP_ARMS); /* PROBE (phase N144's stages) */
+#endif
 						render_model(
 							first_person_interface->hands.index,
-							0.0f,
+							level_of_detail_pixels,
 							model_node_matrices,
 							NULL,
 							unit->object.outgoing_change_colors,
@@ -594,7 +802,12 @@ void first_person_weapon_draw(
 							first_person_weapon->weapon_index,
 							0,
 							FLAG(_render_model_first_person_bit));
+#ifdef HALO_DC_PROBE_N144
+						dc_kind_enter(DC_KIND_FIRST_PERSON);
+#endif
 					}
+
+					FIRST_PERSON_DARK_END();
 				}
 			}
 		}
@@ -658,14 +871,44 @@ void first_person_weapon_render_update(
 				player_control_get_zoom_level(render.local_player_index)==NONE;
 
 			first_person_weapon_set_visibility(render.local_player_index, visible);
-			if (first_person_weapon->visible)
+			if (first_person_weapon->visible &&
+				!DC_FP_PART_HIDE(DC_AB3_FP_POSE_FROZEN)) /* port: (FPX's probe window: not exact) */
 			{
+#ifdef HALO_DC_PROBE_N144
+				int n144_kind = dc_kind_enter(DC_KIND_FP_POSE); /* PROBE (phase N144's stages) */
+#endif
+#ifdef HALO_DC_PROBE_PN
+				unsigned long long pn_whole = dc_bench_now();
+
+				pn_probe_report();
+				PN_T0();
+#endif
 				first_person_weapon_build_node_matrices(render.local_player_index);
+#ifdef HALO_DC_PROBE_PN
+				pn_probe.us[9] += dc_bench_now() - pn_whole;
+				pn_probe.n[9]++;
+#endif
+#ifdef HALO_DC_PROBE_N144
+				dc_kind_leave(n144_kind);
+#endif
 			}
 		}
 	}
 
 	return;
+}
+
+/* port: the weapon this view's first person shows, NONE where none is shown (object_lights.c's held weapons' flares,
+--held-weapon-flares-fp) */
+long first_person_weapon_render_weapon_index(
+	void)
+{
+	struct first_person_weapon *first_person_weapon;
+
+	if (render.local_player_index == NONE)
+		return NONE;
+	first_person_weapon = first_person_weapon_get(render.local_player_index);
+	return first_person_weapon->visible ? first_person_weapon->weapon_index : NONE;
 }
 
 short first_person_weapon_get_marker_by_name_render(
@@ -852,6 +1095,44 @@ void first_person_weapons_update(
 			first_person_weapon_update(local_player_index);
 		}
 	}
+#ifdef HALO_DC_FP_HIDE_CHECK
+	/* port: (phase FPH's probe) the game's state digested every 300 ticks, and each local player's first-person state
+	(the animation's state, its frame, the sway, the posed node orientations: the tick's own pose) printed when it
+	changes and hashed every 300 ticks */
+	{
+		static short last_states[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS] = { -1, -1, -1, -1 };
+		boolean changed= FALSE;
+		unsigned long hash= 2166136261UL;
+		short index;
+
+		for (index=0; index<MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; index++)
+		{
+			struct first_person_weapon *first_person_weapon= first_person_weapon_get(index);
+			unsigned char const *bytes;
+			unsigned long count;
+
+			if (first_person_weapon->state!=last_states[index])
+			{
+				last_states[index]= first_person_weapon->state;
+				changed= TRUE;
+			}
+			/* (the tick's state: from state to rendered, which holds the animation, sway and push-back; and the
+			posed node orientations) */
+			bytes= (unsigned char const *)&first_person_weapon->state;
+			for (count=0; count<offsetof(struct first_person_weapon, rendered)-offsetof(struct first_person_weapon, state); count++)
+				hash= (hash^bytes[count])*16777619UL;
+			bytes= (unsigned char const *)first_person_weapon->node_orientations;
+			for (count=0; count<sizeof(first_person_weapon->node_orientations); count++)
+				hash= (hash^bytes[count])*16777619UL;
+		}
+		if (changed)
+			printf("halo: fph-fp: tick=%ld states=%d,%d,%d,%d\n", game_time_get(), (int)last_states[0], (int)last_states[1],
+				(int)last_states[2], (int)last_states[3]);
+		if (game_time_get()%300==0)
+			printf("halo: fph-fp-state: tick=%ld hash=%08lx\n", game_time_get(), hash);
+	}
+	halo_dc_fp_hide_check(game_time_get()); /* port: (phase FPH's probe, every 300 ticks) */
+#endif
 
 	return;
 }
@@ -897,6 +1178,41 @@ static void first_person_weapon_forget_weapon(
 
 	return;
 }
+
+#if defined(HALO_DC_MIP_DROP) || defined(HALO_DC_MIP_DROP_AB) || defined(HALO_DC_FP_MIP_BIAS)
+#include "cache/cache_files.h" /* port: (the tag iterator) */
+
+void halo_dc_converted_bitmap_keep_top(long tag_index); /* port: dreamcast/src/dc_xbox_pvr.c */
+
+/* port: (phase N82, build.py --mip-drop-3-4) the bitmaps each weapon's first person predicts (its own predicted
+resources, which first_person_weapon_predict precaches: its first-person model's) keep their largest mip level at
+3 and 4 views, where every other mipmapped texture loses it: the first person is drawn near 1:1. Its draws mark
+what this list misses as they bind it (rasterizer.c's model begin) */
+void halo_dc_first_person_bitmaps_keep(
+	void)
+{
+	struct tag_iterator iterator;
+	long tag_index;
+
+	tag_iterator_new(&iterator, WEAPON_DEFINITION_TAG);
+	for (tag_index = tag_iterator_next(&iterator); tag_index != NONE; tag_index = tag_iterator_next(&iterator))
+	{
+		struct weapon_definition *definition = weapon_definition_get(tag_index);
+		long index;
+
+		if (!definition)
+			continue;
+		for (index = 0; index < definition->weapon.predicted_resources.count; index++)
+		{
+			struct predicted_resource *resource = TAG_BLOCK_GET_ELEMENT(
+				&definition->weapon.predicted_resources, index, struct predicted_resource);
+
+			if (resource->type == _predicted_resource_bitmap && resource->tag_index != NONE)
+				halo_dc_converted_bitmap_keep_top(resource->tag_index);
+		}
+	}
+}
+#endif
 
 static void first_person_weapon_predict(
 	short local_player_index)
@@ -1191,6 +1507,7 @@ static void first_person_weapon_build_node_matrices(
 				short firing_animation_index;
 				short overlay_animation_index;
 
+				PN_LAP(0);
 				if (first_person_weapon->state_animation.index!=NONE)
 				{
 					struct animation *state_animation= TAG_BLOCK_GET_ELEMENT(
@@ -1203,6 +1520,7 @@ static void first_person_weapon_build_node_matrices(
 						state_animation,
 						first_person_weapon->state_animation.frame_index,
 						first_person_weapon->node_orientations);
+					PN_LAP(1);
 					/* port: a PAL map's animation, slowed to the NTSC maps' pace,
 					between the frame it is on and the next: held on the frame, it
 					stood still for that tick, and a reload moved in fits and starts
@@ -1248,6 +1566,7 @@ static void first_person_weapon_build_node_matrices(
 					model_get_node_orientations(model, first_person_weapon->node_orientations);
 				}
 
+				PN_LAP(2);
 				firing_animation_index= VALID_INDEX(
 					_first_person_weapon_animation_ammunition,
 					first_person_weapon_animations->animations.count) ?
@@ -1308,6 +1627,7 @@ static void first_person_weapon_build_node_matrices(
 					}
 				}
 
+				PN_LAP(3);
 				if (first_person_weapon->moving_animation.index!=NONE)
 				{
 					struct animation *moving_animation= TAG_BLOCK_GET_ELEMENT(
@@ -1343,6 +1663,7 @@ static void first_person_weapon_build_node_matrices(
 					}
 				}
 
+				PN_LAP(4);
 				overlay_animation_index= VALID_INDEX(
 					_first_person_weapon_animation_overlays,
 					first_person_weapon_animations->animations.count) ?
@@ -1440,6 +1761,7 @@ static void first_person_weapon_build_node_matrices(
 					}
 				}
 
+				PN_LAP(5);
 				if (first_person_weapon->interpolation_frame_count>0)
 				{
 					interpolate_node_orientations(
@@ -1452,6 +1774,51 @@ static void first_person_weapon_build_node_matrices(
 			}
 		}
 
+		PN_LAP(6);
+#ifdef DC_POSE_NATIVE_BUILT
+		/* port: (phase PN, build.py --pose-native) the graph's walk kept, one loop; the check makes both and compares */
+		{
+			boolean pose_lean = FALSE;
+#ifdef HALO_DC_POSE_NATIVE_CHECK
+			static real_matrix4x3 pose_lean_matrices[MAXIMUM_NODES_PER_MODEL];
+			static unsigned long pose_checked, pose_differ;
+
+			if (animation_graph_node_matrices_lean(
+				weapon_definition->weapon.interface_definition.first_person_animations.index, pose_lean_matrices,
+				first_person_weapon->node_orientations, &render.camera.position, &render.camera.forward,
+				&render.camera.up))
+			{
+				short check_count = (short)MIN(animation_graph->nodes.count, MAXIMUM_NODES_PER_ANIMATION);
+
+				animation_graph_node_matrices_from_orientations(
+					weapon_definition->weapon.interface_definition.first_person_animations.index,
+					first_person_weapon->node_matrices, first_person_weapon->node_orientations, &render.camera.position,
+					&render.camera.forward, &render.camera.up);
+				pose_checked++;
+				if (csmemcmp(pose_lean_matrices, first_person_weapon->node_matrices,
+					check_count * sizeof(real_matrix4x3)) && pose_differ++ < 8)
+					printf("halo: pose native check: view %d: node matrices DIFFER\n", (int)local_player_index);
+				if (!(pose_checked & 1023))
+					printf("halo: pose native check: %lu poses compared, %lu differ\n", pose_checked, pose_differ);
+				pose_lean = TRUE;
+			}
+#else
+			if (DC_POSE_NATIVE)
+				pose_lean = animation_graph_node_matrices_lean(
+					weapon_definition->weapon.interface_definition.first_person_animations.index,
+					first_person_weapon->node_matrices, first_person_weapon->node_orientations, &render.camera.position,
+					&render.camera.forward, &render.camera.up);
+#endif
+			if (!pose_lean)
+				animation_graph_node_matrices_from_orientations(
+					weapon_definition->weapon.interface_definition.first_person_animations.index,
+					first_person_weapon->node_matrices,
+					first_person_weapon->node_orientations,
+					&render.camera.position,
+					&render.camera.forward,
+					&render.camera.up);
+		}
+#else
 		animation_graph_node_matrices_from_orientations(
 			weapon_definition->weapon.interface_definition.first_person_animations.index,
 			first_person_weapon->node_matrices,
@@ -1459,13 +1826,20 @@ static void first_person_weapon_build_node_matrices(
 			&render.camera.position,
 			&render.camera.forward,
 			&render.camera.up);
+#endif
 		/* the pose between the last two ticks (render_interpolation.c) */
 		/* port: no more nodes than the weapon's matrices hold (a map's count) */
+		PN_LAP(7);
 		render_interpolation_first_person(
 			local_player_index,
 			first_person_weapon->node_matrices,
 			(short)MIN(animation_graph->nodes.count, MAXIMUM_NODES_PER_ANIMATION),
 			&render.camera);
+		PN_LAP(8);
+#ifdef HALO_DC_PROBE_PN
+		pn_probe.us[10] += (unsigned long long)animation_graph->nodes.count;
+		pn_probe.n[10]++;
+#endif
 	}
 
 	return;

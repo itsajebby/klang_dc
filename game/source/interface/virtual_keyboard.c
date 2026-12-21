@@ -269,6 +269,12 @@ typedef char verify_virtual_keyboard_globals_size[
 typedef char verify_virtual_keyboard_key_size[
 	sizeof(struct virtual_keyboard_key) == 0x50 ? 1 : -1];
 
+#if defined(HALO_DC_NETWORK_MP)
+/* port: a caption of the port's own in place of the keyboard's string
+list's, while set (the network disc's join by IP: ui_widget.c) */
+wchar_t const *virtual_keyboard_port_caption = NULL;
+#endif
+
 /* ---------- prototypes */
 
 static boolean virtual_keyboard_cancel(
@@ -683,6 +689,11 @@ static void virtual_keyboard_render_internal(
 		wchar_t *caption = unicode_string_list_get_string(
 			virtual_keyboard_globals.keyboard->special_key_labels_string_list_tag.index,
 			virtual_keyboard_globals.caption_index);
+#if defined(HALO_DC_NETWORK_MP)
+		/* port: a caption of the port's own (ui_widget.c's join by IP) */
+		if (virtual_keyboard_port_caption)
+			caption = (wchar_t *)virtual_keyboard_port_caption;
+#endif
 
 		bounds.y0 = 78;
 		bounds.x0 = 114;

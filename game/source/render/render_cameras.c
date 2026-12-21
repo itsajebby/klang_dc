@@ -548,6 +548,44 @@ short render_frustum_cube_visible(
 		return 0;
 	}
 
+#ifdef HALO_DREAMCAST
+	/* port: the cube against the four side planes by the two corners that
+	decide it, not all eight: a plane has every corner outside if its
+	nearest corner along the normal is, and none if its farthest isn't. The
+	corners' dot products round monotonically (each product, then each sum),
+	so the nearest corner's is the least of the eight as they were computed,
+	and the answer is the same. The structure's subclusters are tested here
+	every frame: 32 dot products each, now at most 8 */
+	if (!test_frustum_against_cube)
+	{
+		boolean any_outside = FALSE;
+		short plane_index;
+
+		for (plane_index = 0; plane_index < 4; plane_index++)
+		{
+			real_plane3d const *plane = &frustum->world_planes[plane_index];
+			real_point3d nearest, farthest;
+
+			nearest.x = plane->n.i >= 0.0f ? bounds->x0 : bounds->x1;
+			farthest.x = plane->n.i >= 0.0f ? bounds->x1 : bounds->x0;
+			nearest.y = plane->n.j >= 0.0f ? bounds->y0 : bounds->y1;
+			farthest.y = plane->n.j >= 0.0f ? bounds->y1 : bounds->y0;
+			nearest.z = plane->n.k >= 0.0f ? bounds->z0 : bounds->z1;
+			farthest.z = plane->n.k >= 0.0f ? bounds->z1 : bounds->z0;
+			if (dot_product3d((real_vector3d *)&nearest, &plane->n) - plane->d > 0.0f)
+			{
+				return 0;
+			}
+			if (dot_product3d((real_vector3d *)&farthest, &plane->n) - plane->d > 0.0f)
+			{
+				any_outside = TRUE;
+			}
+		}
+
+		return any_outside ? 1 : 2;
+	}
+#endif
+
 	{
 		real_point3d cube_vertices[8];
 		word intersection_flags = RENDER_FRUSTUM_POINT_FLAGS_PLANE_MASK;
@@ -770,6 +808,25 @@ void render_camera_build_frustum_bounds(
 	return;
 }
 
+#if defined(HALO_DC_FOV_TAN_MEMO) || defined(HALO_DC_PROBE_SW1)
+#include "dc_bench.h"
+/* port: SW1 (N113's FOV tanf; build.py --fov-tan-memo, off): 1 / tangent(half the vertical field of view) kept for the last
+field of view asked: render_camera_build_clipped_frustum_bounds asks it 80 times a frame (once a cluster) and the views'
+fields of view are one value. The same input gives the same answer: exact */
+static real fov_inverse_tangent(real vertical_field_of_view)
+{
+	static real last_field_of_view, last_inverse_tangent;
+	static boolean last_valid;
+
+	if (last_valid && vertical_field_of_view == last_field_of_view)
+		return last_inverse_tangent;
+	last_inverse_tangent = 1.0f / tangent(vertical_field_of_view * 0.5f);
+	last_field_of_view = vertical_field_of_view;
+	last_valid = TRUE;
+	return last_inverse_tangent;
+}
+#endif
+
 boolean render_camera_build_clipped_frustum_bounds(
 	struct render_camera const *camera,
 	real_rectangle2d const *clip,
@@ -797,8 +854,13 @@ boolean render_camera_build_clipped_frustum_bounds(
 		long viewport_height = camera->viewport_bounds.y1 - camera->viewport_bounds.y0;
 		long viewport_width = camera->viewport_bounds.x1 - camera->viewport_bounds.x0;
 		real aspect_ratio = (real)viewport_height / (real)viewport_width;
+#if defined(HALO_DC_FOV_TAN_MEMO) || defined(HALO_DC_PROBE_SW1)
+		real inverse_tangent = DC_SW1(DC_SW1_FOV_TAN) ? fov_inverse_tangent(camera->vertical_field_of_view) :
+			1.0f / tangent(camera->vertical_field_of_view * 0.5f);
+#else
 		real inverse_tangent = 1.0f /
 			tangent(camera->vertical_field_of_view * 0.5f);
+#endif
 		real horizontal_scale = inverse_tangent * aspect_ratio;
 
 		frustum_bounds->x0 = clip->x0 * horizontal_scale;
@@ -882,6 +944,28 @@ boolean render_camera_view_to_screen(
 	return result;
 }
 
+#ifdef HALO_DC_FRUSTUM_KERNEL_CHECK
+/* port: (phase CF's check) the test against a rendered cluster's frustum made against its kernel twin too, counted */
+struct render_frustum const *dc_frustum_kernel_twin(struct render_frustum const *frustum);
+void dc_frustum_kernel_sphere_verdicts(short exact, short twin);
+static short render_frustum_sphere_visible_body(struct render_frustum const *frustum, real_point3d const *point,
+	real radius);
+
+short render_frustum_sphere_visible(
+	struct render_frustum const *frustum,
+	real_point3d const *point,
+	real radius)
+{
+	struct render_frustum const *twin = dc_frustum_kernel_twin(frustum);
+	short verdict = render_frustum_sphere_visible_body(frustum, point, radius);
+
+	if (twin)
+		dc_frustum_kernel_sphere_verdicts(verdict, render_frustum_sphere_visible_body(twin, point, radius));
+	return verdict;
+}
+#define render_frustum_sphere_visible render_frustum_sphere_visible_body
+static
+#endif
 short render_frustum_sphere_visible(
 	struct render_frustum const *frustum,
 	real_point3d const *point,
@@ -937,6 +1021,9 @@ short render_frustum_sphere_visible(
 
 	return 1;
 }
+#ifdef HALO_DC_FRUSTUM_KERNEL_CHECK
+#undef render_frustum_sphere_visible
+#endif
 
 void render_camera_debug_frustum(
 	struct render_camera const *camera,
@@ -1429,6 +1516,11 @@ void render_camera_build_frustum(
 		frustum->projection_valid = FALSE;
 	}
 
+#ifndef HALO_DREAMCAST
+	/* port: the frustum's integrity checks (a plane's distance to each corner
+	and the midpoint, an error-log line when one is off) left out: they are
+	a log line's, and a frustum is built for every rendered cluster of every
+	view (0.23 ms of preparation's 12 with four views, Flycast 2026-10-22) */
 	render_camera_warn_once(
 		_render_camera_warning_left_bottom_left,
 		(real)fabs(plane3d_distance_to_point(
@@ -1539,9 +1631,636 @@ void render_camera_build_frustum(
 		plane3d_distance_to_point(
 			&frustum->world_planes[_render_frustum_plane_far],
 			&frustum->world_midpoint));
+#endif
 
 	return;
 }
+
+#if defined(HALO_DC_FRUSTUM_CAMERA_ONCE) || defined(HALO_DC_SMALL_WINS_20_AB)
+/* port: render_camera_build_frustum in two parts (build.py
+--frustum-camera-once; small-wins step 20, 19a, from N85's count): a view
+builds a frustum for each rendered cluster (about 15 a view at Blood Gulch),
+and about 40% of each build is the camera's alone: the axes, the matrix
+inverse, the tangent, the near and far planes, the projection's plane. This
+part is made once a view; the cluster's bounds make the rest. Each line is
+render_camera_build_frustum's, on the same inputs in the same order, so
+the frustum is the same (--frustum-camera-once-check compares them) */
+void render_camera_build_frustum_camera_part(
+	const struct render_camera *camera,
+	struct render_frustum_camera_part *part)
+{
+	real_vector3d x_axis;
+	real_vector3d y_axis;
+	real_vector3d z_axis;
+	real_plane3d view_plane;
+	real inverse_plane_z;
+	real clip_offset;
+	real projection_scale;
+
+	part->field_of_view_tangent = tangent(camera->vertical_field_of_view * 0.5f);
+
+	match_assert(
+		"c:\\halo\\SOURCE\\render\\render_cameras.c",
+		430,
+		camera->vertical_field_of_view<_pi - _real_epsilon);
+	if (camera->vertical_field_of_view <= _real_epsilon)
+	{
+		union
+		{
+			real value;
+			unsigned long bits;
+		} field_of_view;
+
+		field_of_view.value = camera->vertical_field_of_view;
+		match_vassert(
+			"c:\\halo\\SOURCE\\render\\render_cameras.c",
+			432,
+			FALSE,
+			csprintf(
+				temporary,
+				"### FATAL ERROR: field of view set to %f (0x%x)",
+				(double)field_of_view.value,
+				field_of_view.bits));
+	}
+	match_assert(
+		"c:\\halo\\SOURCE\\render\\render_cameras.c",
+		433,
+		camera->z_near>=0.0f);
+	match_assert(
+		"c:\\halo\\SOURCE\\render\\render_cameras.c",
+		434,
+		camera->z_far>camera->z_near);
+	match_assert(
+		"c:\\halo\\SOURCE\\render\\render_cameras.c",
+		435,
+		camera->viewport_bounds.x0<camera->viewport_bounds.x1);
+	match_assert(
+		"c:\\halo\\SOURCE\\render\\render_cameras.c",
+		436,
+		camera->viewport_bounds.y0<camera->viewport_bounds.y1);
+
+	cross_product3d(&camera->forward, &camera->up, &x_axis);
+	cross_product3d(&x_axis, &camera->forward, &y_axis);
+	negate_vector3d(&camera->forward, &z_axis);
+	normalize3d(&x_axis);
+	normalize3d(&y_axis);
+	normalize3d(&z_axis);
+	part->view_to_world.forward = x_axis;
+	part->view_to_world.left = y_axis;
+	part->view_to_world.up = z_axis;
+	part->view_to_world.position = camera->position;
+	part->view_to_world.scale = 1.0f;
+	matrix4x3_inverse(&part->view_to_world, &part->world_to_view);
+	match_assert(
+		"c:\\halo\\SOURCE\\render\\render_cameras.c",
+		458,
+		valid_real_matrix4x3(&part->world_to_view));
+	match_assert(
+		"c:\\halo\\SOURCE\\render\\render_cameras.c",
+		459,
+		valid_real_matrix4x3(&part->view_to_world));
+
+	view_plane.n.i = 0.0f;
+	view_plane.n.j = 0.0f;
+	view_plane.n.k = 1.0f;
+	view_plane.d = -camera->z_near;
+	matrix4x3_transform_plane(
+		&part->view_to_world,
+		&view_plane,
+		&part->near_plane);
+
+	view_plane.n.i = 0.0f;
+	view_plane.n.j = 0.0f;
+	view_plane.n.k = -1.0f;
+	view_plane.d = camera->z_far;
+	matrix4x3_transform_plane(
+		&part->view_to_world,
+		&view_plane,
+		&part->far_plane);
+
+	/* (the projection's plane, build_projection's: the camera's alone) */
+	if (camera->z_near == 0.0f)
+	{
+		matrix4x3_transform_plane(
+			&part->world_to_view,
+			&camera->mirror_plane,
+			&view_plane);
+	}
+	else
+	{
+		view_plane.n.i = 0.0f;
+		view_plane.n.j = 0.0f;
+		view_plane.n.k = 1.0f;
+		view_plane.d = -camera->z_near;
+	}
+
+	inverse_plane_z = 1.0f / view_plane.n.k;
+	clip_offset = -(view_plane.d * inverse_plane_z);
+	projection_scale = (real)(camera->z_far /
+		((camera->z_far - clip_offset) *
+		(fabs(inverse_plane_z * view_plane.n.i) +
+		fabs(inverse_plane_z * view_plane.n.j) + 1.0)));
+	view_plane.n.i *= inverse_plane_z * projection_scale;
+	view_plane.n.j *= inverse_plane_z * projection_scale;
+	view_plane.n.k = projection_scale;
+	view_plane.d = -(projection_scale * clip_offset);
+	if (view_plane.d > 0.0f && camera->z_near == 0.0f)
+	{
+		plane3d_negate(&view_plane, &view_plane);
+	}
+	part->projection_plane = view_plane;
+
+	return;
+}
+
+/* (render_camera_build_frustum with build_projection, the camera's part
+taken from PART: the camera must be the one PART was made from) */
+void render_camera_build_frustum_from_part(
+	const struct render_camera *camera,
+	const struct render_frustum_camera_part *part,
+	const real_rectangle2d *frustum_bounds,
+	struct render_frustum *frustum)
+{
+	long viewport_width_integer =
+		camera->viewport_bounds.x1 - camera->viewport_bounds.x0;
+	long viewport_height_integer =
+		camera->viewport_bounds.y1 - camera->viewport_bounds.y0;
+	real viewport_width = (real)viewport_width_integer;
+	real viewport_height = (real)viewport_height_integer;
+	real half_bounds_width;
+	real half_bounds_height;
+	real bounds_center_x;
+	real bounds_center_y;
+	real field_of_view_tangent;
+	real projection_x_scale;
+	real projection_y_scale;
+	real_vector3d viewspace_normal;
+	real_plane3d view_plane;
+	real left_plane_z;
+	real bottom_plane_z;
+	real inverse_projection_x_scale;
+	real inverse_projection_y_scale;
+	real half_z;
+	real far_left;
+	real far_right;
+	real far_bottom;
+	real far_top;
+	real_point3d view_point;
+	long vertex_index;
+
+	if (frustum_bounds)
+	{
+		frustum->frustum_bounds = *frustum_bounds;
+	}
+	else
+	{
+		frustum->frustum_bounds.y0 = -1.0f;
+		frustum->frustum_bounds.x0 = -1.0f;
+		frustum->frustum_bounds.y1 = 1.0f;
+		frustum->frustum_bounds.x1 = 1.0f;
+	}
+
+	half_bounds_width =
+		(frustum->frustum_bounds.x1 - frustum->frustum_bounds.x0) * 0.5f;
+	half_bounds_height =
+		(frustum->frustum_bounds.y1 - frustum->frustum_bounds.y0) * 0.5f;
+	bounds_center_x =
+		(frustum->frustum_bounds.x0 + frustum->frustum_bounds.x1) /
+		half_bounds_width * -0.5f;
+	bounds_center_y =
+		(frustum->frustum_bounds.y0 + frustum->frustum_bounds.y1) /
+		half_bounds_height * -0.5f;
+	field_of_view_tangent = part->field_of_view_tangent;
+	projection_x_scale = 1.0f /
+		(half_bounds_width / viewport_height * viewport_width *
+		field_of_view_tangent);
+	projection_y_scale = 1.0f /
+		(field_of_view_tangent * half_bounds_height);
+
+	frustum->view_to_world = part->view_to_world;
+	frustum->world_to_view = part->world_to_view;
+
+	viewspace_normal.i = -projection_x_scale;
+	viewspace_normal.j = 0.0f;
+	left_plane_z = bounds_center_x + 1.0f;
+	viewspace_normal.k = left_plane_z;
+	normalize3d(&viewspace_normal);
+	plane3d_from_point_and_normal(&view_plane, global_origin3d, &viewspace_normal);
+	matrix4x3_transform_plane(
+		&frustum->view_to_world,
+		&view_plane,
+		&frustum->world_planes[_render_frustum_plane_left]);
+
+	viewspace_normal.i = projection_x_scale;
+	viewspace_normal.j = 0.0f;
+	viewspace_normal.k = 1.0f - bounds_center_x;
+	normalize3d(&viewspace_normal);
+	plane3d_from_point_and_normal(&view_plane, global_origin3d, &viewspace_normal);
+	matrix4x3_transform_plane(
+		&frustum->view_to_world,
+		&view_plane,
+		&frustum->world_planes[_render_frustum_plane_right]);
+
+	viewspace_normal.i = 0.0f;
+	viewspace_normal.j = -projection_y_scale;
+	bottom_plane_z = bounds_center_y + 1.0f;
+	viewspace_normal.k = bottom_plane_z;
+	normalize3d(&viewspace_normal);
+	plane3d_from_point_and_normal(&view_plane, global_origin3d, &viewspace_normal);
+	matrix4x3_transform_plane(
+		&frustum->view_to_world,
+		&view_plane,
+		&frustum->world_planes[_render_frustum_plane_bottom]);
+
+	viewspace_normal.i = 0.0f;
+	viewspace_normal.j = projection_y_scale;
+	viewspace_normal.k = 1.0f - bounds_center_y;
+	normalize3d(&viewspace_normal);
+	plane3d_from_point_and_normal(&view_plane, global_origin3d, &viewspace_normal);
+	matrix4x3_transform_plane(
+		&frustum->view_to_world,
+		&view_plane,
+		&frustum->world_planes[_render_frustum_plane_top]);
+
+	frustum->world_planes[_render_frustum_plane_near] = part->near_plane;
+	frustum->world_planes[_render_frustum_plane_far] = part->far_plane;
+
+	frustum->z_near = camera->z_near;
+	frustum->z_far = camera->z_far;
+	inverse_projection_x_scale = 1.0f / projection_x_scale;
+	inverse_projection_y_scale = 1.0f / projection_y_scale;
+	half_z = (camera->z_far + camera->z_near) * 0.5f;
+	far_left = left_plane_z * -(inverse_projection_x_scale * camera->z_far);
+	far_right =
+		(bounds_center_x - 1.0f) * -(inverse_projection_x_scale * camera->z_far);
+	far_bottom =
+		bottom_plane_z * -(inverse_projection_y_scale * camera->z_far);
+	far_top =
+		(bounds_center_y - 1.0f) * -(inverse_projection_y_scale * camera->z_far);
+
+	view_point.x = far_left;
+	view_point.y = far_bottom;
+	view_point.z = -camera->z_far;
+	matrix4x3_transform_point(
+		&frustum->view_to_world,
+		&view_point,
+		&frustum->world_vertices[0]);
+	view_point.x = far_right;
+	view_point.y = far_bottom;
+	view_point.z = -camera->z_far;
+	matrix4x3_transform_point(
+		&frustum->view_to_world,
+		&view_point,
+		&frustum->world_vertices[1]);
+	view_point.x = far_left;
+	view_point.y = far_top;
+	view_point.z = -camera->z_far;
+	matrix4x3_transform_point(
+		&frustum->view_to_world,
+		&view_point,
+		&frustum->world_vertices[2]);
+	view_point.x = far_right;
+	view_point.y = far_top;
+	view_point.z = -camera->z_far;
+	matrix4x3_transform_point(
+		&frustum->view_to_world,
+		&view_point,
+		&frustum->world_vertices[3]);
+
+	frustum->world_vertices[4] = camera->position;
+	view_point.x = -(inverse_projection_x_scale * half_z * bounds_center_x);
+	view_point.y = -(inverse_projection_y_scale * half_z * bounds_center_y);
+	view_point.z = -half_z;
+	matrix4x3_transform_point(
+		&frustum->view_to_world,
+		&view_point,
+		&frustum->world_midpoint);
+
+	frustum->world_bounds.x1 = frustum->world_vertices[0].x;
+	frustum->world_bounds.x0 = frustum->world_vertices[0].x;
+	frustum->world_bounds.y1 = frustum->world_vertices[0].y;
+	frustum->world_bounds.y0 = frustum->world_vertices[0].y;
+	frustum->world_bounds.z1 = frustum->world_vertices[0].z;
+	frustum->world_bounds.z0 = frustum->world_vertices[0].z;
+	for (vertex_index = 1;
+		vertex_index < NUMBEROF(frustum->world_vertices);
+		vertex_index++)
+	{
+		const real_point3d *vertex = &frustum->world_vertices[vertex_index];
+
+		frustum->world_bounds.x0 = MIN(frustum->world_bounds.x0, vertex->x);
+		frustum->world_bounds.y0 = MIN(frustum->world_bounds.y0, vertex->y);
+		frustum->world_bounds.z0 = MIN(frustum->world_bounds.z0, vertex->z);
+		frustum->world_bounds.x1 = MAX(frustum->world_bounds.x1, vertex->x);
+		frustum->world_bounds.y1 = MAX(frustum->world_bounds.y1, vertex->y);
+		frustum->world_bounds.z1 = MAX(frustum->world_bounds.z1, vertex->z);
+	}
+
+	view_plane = part->projection_plane;
+	csmemset(
+		frustum->projection_matrix,
+		0,
+		sizeof(frustum->projection_matrix));
+	frustum->projection_matrix[0][0] = projection_x_scale;
+	frustum->projection_matrix[0][2] = -view_plane.n.i;
+	frustum->projection_matrix[1][1] = projection_y_scale;
+	frustum->projection_matrix[1][2] = -view_plane.n.j;
+	frustum->projection_matrix[2][0] = -bounds_center_x;
+	frustum->projection_matrix[2][1] = -bounds_center_y;
+	frustum->projection_matrix[2][2] = -view_plane.n.k;
+	frustum->projection_matrix[2][3] = -1.0f;
+	frustum->projection_matrix[3][2] = view_plane.d;
+	frustum->projection_valid = TRUE;
+	frustum->projection_world_to_screen.i =
+		projection_x_scale * viewport_width * 0.5f;
+	frustum->projection_world_to_screen.j =
+		projection_y_scale * viewport_height * 0.5f;
+
+	return;
+}
+
+#if defined(HALO_DC_FRUSTUM_KERNEL) || defined(HALO_DC_FRUSTUM_KERNEL_AB) || defined(HALO_DC_FRUSTUM_KERNEL_CHECK)
+/* port: (phase CF, an internal note; build.py --frustum-kernel) a rendered cluster's frustum by
+the SH-4's vector unit, made conservative (the maintainer, 2026-12-16). The rectangle's scales, centres, the near and far planes,
+the projection and its scales are today's (exact); the four side planes' normals are normalized by fsrra and turned into
+the world by ftrv, whose fourth row gives each plane's offset (the view's position against the rotation's columns), and the
+far corners and midpoint by the same ftrv. fsrra and ftrv round otherwise than the C, so each side plane is pushed
+outward by FRUSTUM_KERNEL_PLANE_PUSH and the bounds' box grown by FRUSTUM_KERNEL_BOUNDS_GROW: a sphere or box test can
+only turn toward "drawn" (--frustum-kernel-check proves the planes' side over a box twice the far distance round the eye,
+and counts the sphere tests' verdicts both ways). A cluster's frustum's corners are read only for its bounds; the view's
+whole frustum (render.frustum) is not made here */
+#include "dc_native.h"
+#include "dc_sh4zam.h"
+
+/* (world units: the kernel's planes differ from today's by at most 0.0003 over twice the far distance round the eye (the
+check at the frozen fights: worst margin -0.0497 against a push of 0.05); the push is about 6 times that. The corners'
+rounding is about 1e-3 at 2,000 units: the box grown by 0.01) */
+#define FRUSTUM_KERNEL_PLANE_PUSH 0.002f
+#define FRUSTUM_KERNEL_BOUNDS_GROW 0.01f
+
+static __inline void frustum_kernel_ftrv(float v[4])
+{
+	register float a __asm__("fr8") = v[0];
+	register float b __asm__("fr9") = v[1];
+	register float c __asm__("fr10") = v[2];
+	register float d __asm__("fr11") = v[3];
+
+	__asm__ __volatile__("ftrv xmtrx, fv8" : "+f" (a), "+f" (b), "+f" (c), "+f" (d));
+	v[0] = a;
+	v[1] = b;
+	v[2] = c;
+	v[3] = d;
+}
+
+/* a side plane: the view normal (i, j, k) normalized and turned, its offset pushed outward */
+static __inline void frustum_kernel_plane(real i, real j, real k, real_plane3d *plane)
+{
+	float inverse = halo_dc_fsrra(i * i + j * j + k * k);
+	float v[4];
+
+	v[0] = i * inverse;
+	v[1] = j * inverse;
+	v[2] = k * inverse;
+	v[3] = 0.0f;
+	frustum_kernel_ftrv(v);
+	plane->n.i = v[0];
+	plane->n.j = v[1];
+	plane->n.k = v[2];
+	plane->d = v[3] + FRUSTUM_KERNEL_PLANE_PUSH;
+}
+
+static __inline void frustum_kernel_point(real x, real y, real z, real_point3d *point)
+{
+	float v[4];
+
+	v[0] = x;
+	v[1] = y;
+	v[2] = z;
+	v[3] = 1.0f;
+	frustum_kernel_ftrv(v);
+	point->x = v[0];
+	point->y = v[1];
+	point->z = v[2];
+}
+
+void render_camera_build_frustum_from_part_kernel(
+	const struct render_camera *camera,
+	const struct render_frustum_camera_part *part,
+	const real_rectangle2d *frustum_bounds,
+	struct render_frustum *frustum)
+{
+	const real_matrix4x3 *r = &part->view_to_world;
+	real viewport_width = (real)(camera->viewport_bounds.x1 - camera->viewport_bounds.x0);
+	real viewport_height = (real)(camera->viewport_bounds.y1 - camera->viewport_bounds.y0);
+	real half_bounds_width, half_bounds_height, bounds_center_x, bounds_center_y;
+	real projection_x_scale, projection_y_scale, left_plane_z, bottom_plane_z;
+	real inverse_projection_x_scale, inverse_projection_y_scale, half_z;
+	real_plane3d view_plane;
+	dc_native_matrix m;
+	long vertex_index;
+
+	/* (a scaled view: today's) */
+	if (r->scale != 1.0f)
+	{
+		render_camera_build_frustum_from_part(camera, part, frustum_bounds, frustum);
+		return;
+	}
+	if (frustum_bounds)
+	{
+		frustum->frustum_bounds = *frustum_bounds;
+	}
+	else
+	{
+		frustum->frustum_bounds.y0 = -1.0f;
+		frustum->frustum_bounds.x0 = -1.0f;
+		frustum->frustum_bounds.y1 = 1.0f;
+		frustum->frustum_bounds.x1 = 1.0f;
+	}
+	/* (today's scalars, exact) */
+	half_bounds_width = (frustum->frustum_bounds.x1 - frustum->frustum_bounds.x0) * 0.5f;
+	half_bounds_height = (frustum->frustum_bounds.y1 - frustum->frustum_bounds.y0) * 0.5f;
+	bounds_center_x = (frustum->frustum_bounds.x0 + frustum->frustum_bounds.x1) / half_bounds_width * -0.5f;
+	bounds_center_y = (frustum->frustum_bounds.y0 + frustum->frustum_bounds.y1) / half_bounds_height * -0.5f;
+	projection_x_scale = 1.0f / (half_bounds_width / viewport_height * viewport_width * part->field_of_view_tangent);
+	projection_y_scale = 1.0f / (part->field_of_view_tangent * half_bounds_height);
+	frustum->view_to_world = part->view_to_world;
+	frustum->world_to_view = part->world_to_view;
+
+	/* (the rotation's columns, the position for a point, and the fourth row the position against the columns: a normal's
+	plane offset) */
+	m.m[0][0] = r->forward.i;
+	m.m[0][1] = r->forward.j;
+	m.m[0][2] = r->forward.k;
+	m.m[0][3] = r->position.x * r->forward.i + r->position.y * r->forward.j + r->position.z * r->forward.k;
+	m.m[1][0] = r->left.i;
+	m.m[1][1] = r->left.j;
+	m.m[1][2] = r->left.k;
+	m.m[1][3] = r->position.x * r->left.i + r->position.y * r->left.j + r->position.z * r->left.k;
+	m.m[2][0] = r->up.i;
+	m.m[2][1] = r->up.j;
+	m.m[2][2] = r->up.k;
+	m.m[2][3] = r->position.x * r->up.i + r->position.y * r->up.j + r->position.z * r->up.k;
+	m.m[3][0] = r->position.x;
+	m.m[3][1] = r->position.y;
+	m.m[3][2] = r->position.z;
+	m.m[3][3] = 0.0f;
+	dc_native_matrix_load(&m);
+
+	left_plane_z = bounds_center_x + 1.0f;
+	bottom_plane_z = bounds_center_y + 1.0f;
+	frustum_kernel_plane(-projection_x_scale, 0.0f, left_plane_z, &frustum->world_planes[_render_frustum_plane_left]);
+	frustum_kernel_plane(projection_x_scale, 0.0f, 1.0f - bounds_center_x,
+		&frustum->world_planes[_render_frustum_plane_right]);
+	frustum_kernel_plane(0.0f, -projection_y_scale, bottom_plane_z, &frustum->world_planes[_render_frustum_plane_bottom]);
+	frustum_kernel_plane(0.0f, projection_y_scale, 1.0f - bounds_center_y, &frustum->world_planes[_render_frustum_plane_top]);
+	frustum->world_planes[_render_frustum_plane_near] = part->near_plane;
+	frustum->world_planes[_render_frustum_plane_far] = part->far_plane;
+
+	frustum->z_near = camera->z_near;
+	frustum->z_far = camera->z_far;
+	inverse_projection_x_scale = 1.0f / projection_x_scale;
+	inverse_projection_y_scale = 1.0f / projection_y_scale;
+	half_z = (camera->z_far + camera->z_near) * 0.5f;
+	{
+		real far_left = left_plane_z * -(inverse_projection_x_scale * camera->z_far);
+		real far_right = (bounds_center_x - 1.0f) * -(inverse_projection_x_scale * camera->z_far);
+		real far_bottom = bottom_plane_z * -(inverse_projection_y_scale * camera->z_far);
+		real far_top = (bounds_center_y - 1.0f) * -(inverse_projection_y_scale * camera->z_far);
+
+		frustum_kernel_point(far_left, far_bottom, -camera->z_far, &frustum->world_vertices[0]);
+		frustum_kernel_point(far_right, far_bottom, -camera->z_far, &frustum->world_vertices[1]);
+		frustum_kernel_point(far_left, far_top, -camera->z_far, &frustum->world_vertices[2]);
+		frustum_kernel_point(far_right, far_top, -camera->z_far, &frustum->world_vertices[3]);
+		frustum->world_vertices[4] = camera->position;
+		frustum_kernel_point(-(inverse_projection_x_scale * half_z * bounds_center_x),
+			-(inverse_projection_y_scale * half_z * bounds_center_y), -half_z, &frustum->world_midpoint);
+	}
+	frustum->world_bounds.x1 = frustum->world_bounds.x0 = frustum->world_vertices[0].x;
+	frustum->world_bounds.y1 = frustum->world_bounds.y0 = frustum->world_vertices[0].y;
+	frustum->world_bounds.z1 = frustum->world_bounds.z0 = frustum->world_vertices[0].z;
+	for (vertex_index = 1; vertex_index < NUMBEROF(frustum->world_vertices); vertex_index++)
+	{
+		const real_point3d *vertex = &frustum->world_vertices[vertex_index];
+
+		frustum->world_bounds.x0 = MIN(frustum->world_bounds.x0, vertex->x);
+		frustum->world_bounds.y0 = MIN(frustum->world_bounds.y0, vertex->y);
+		frustum->world_bounds.z0 = MIN(frustum->world_bounds.z0, vertex->z);
+		frustum->world_bounds.x1 = MAX(frustum->world_bounds.x1, vertex->x);
+		frustum->world_bounds.y1 = MAX(frustum->world_bounds.y1, vertex->y);
+		frustum->world_bounds.z1 = MAX(frustum->world_bounds.z1, vertex->z);
+	}
+	frustum->world_bounds.x0 -= FRUSTUM_KERNEL_BOUNDS_GROW;
+	frustum->world_bounds.y0 -= FRUSTUM_KERNEL_BOUNDS_GROW;
+	frustum->world_bounds.z0 -= FRUSTUM_KERNEL_BOUNDS_GROW;
+	frustum->world_bounds.x1 += FRUSTUM_KERNEL_BOUNDS_GROW;
+	frustum->world_bounds.y1 += FRUSTUM_KERNEL_BOUNDS_GROW;
+	frustum->world_bounds.z1 += FRUSTUM_KERNEL_BOUNDS_GROW;
+
+	/* (the projection, today's) */
+	view_plane = part->projection_plane;
+	csmemset(frustum->projection_matrix, 0, sizeof(frustum->projection_matrix));
+	frustum->projection_matrix[0][0] = projection_x_scale;
+	frustum->projection_matrix[0][2] = -view_plane.n.i;
+	frustum->projection_matrix[1][1] = projection_y_scale;
+	frustum->projection_matrix[1][2] = -view_plane.n.j;
+	frustum->projection_matrix[2][0] = -bounds_center_x;
+	frustum->projection_matrix[2][1] = -bounds_center_y;
+	frustum->projection_matrix[2][2] = -view_plane.n.k;
+	frustum->projection_matrix[2][3] = -1.0f;
+	frustum->projection_matrix[3][2] = view_plane.d;
+	frustum->projection_valid = TRUE;
+	frustum->projection_world_to_screen.i = projection_x_scale * viewport_width * 0.5f;
+	frustum->projection_world_to_screen.j = projection_y_scale * viewport_height * 0.5f;
+}
+
+#ifdef HALO_DC_FRUSTUM_KERNEL_CHECK
+#include "render/render.h"
+/* (the check: the game draws by today's frustums; each rendered cluster's kernel frustum, its twin, is made beside it. The
+planes' side is proven over the box of twice the far distance round the eye: at each corner the twin's distance is not
+more than today's (a test can only turn toward drawn); the twin's bounds hold today's. And each sphere test against a
+rendered cluster's frustum is made against its twin too, the verdicts counted both ways) */
+#include <stdio.h>
+static struct render_frustum frustum_kernel_twins[MAXIMUM_RENDERED_CLUSTERS];
+unsigned long dc_frustum_kernel_counts[8]; /* frustums, planes over, bounds short, sphere tests, to drawn, to culled,
+	2 <-> 1 changes, worst margin x 1e6 */
+static double frustum_kernel_worst = -1e30;
+
+struct render_frustum const *dc_frustum_kernel_twin(struct render_frustum const *frustum)
+{
+	unsigned long offset = (unsigned long)((char const *)frustum - (char const *)&render.rendered_clusters[0].frustum);
+	unsigned long index = offset / sizeof(render.rendered_clusters[0]);
+
+	if ((char const *)frustum < (char const *)&render.rendered_clusters[0].frustum || index >= MAXIMUM_RENDERED_CLUSTERS ||
+		frustum != &render.rendered_clusters[index].frustum)
+	{
+		return NULL;
+	}
+	return &frustum_kernel_twins[index];
+}
+
+void dc_frustum_kernel_sphere_verdicts(short exact, short twin)
+{
+	dc_frustum_kernel_counts[3]++;
+	if (!exact && twin)
+		dc_frustum_kernel_counts[4]++;
+	if (exact && !twin)
+		dc_frustum_kernel_counts[5]++;
+	if (exact && twin && exact != twin)
+		dc_frustum_kernel_counts[6]++;
+}
+
+void render_camera_frustum_kernel_check(
+	const struct render_camera *camera,
+	const struct render_frustum_camera_part *part,
+	const real_rectangle2d *frustum_bounds,
+	struct render_frustum const *exact)
+{
+	struct render_frustum *twin = (struct render_frustum *)dc_frustum_kernel_twin(exact);
+	double reach = 2.0 * camera->z_far + 64.0;
+	short plane, corner;
+
+	if (!twin)
+		return;
+	render_camera_build_frustum_from_part_kernel(camera, part, frustum_bounds, twin);
+	dc_frustum_kernel_counts[0]++;
+	for (plane = 0; plane < 4; plane++)
+	{
+		real_plane3d const *e = &exact->world_planes[plane];
+		real_plane3d const *k = &twin->world_planes[plane];
+		double worst = -1e30;
+
+		for (corner = 0; corner < 8; corner++)
+		{
+			double x = camera->position.x + ((corner & 1) ? reach : -reach);
+			double y = camera->position.y + ((corner & 2) ? reach : -reach);
+			double z = camera->position.z + ((corner & 4) ? reach : -reach);
+			double over = ((double)k->n.i * x + (double)k->n.j * y + (double)k->n.k * z - (double)k->d) -
+				((double)e->n.i * x + (double)e->n.j * y + (double)e->n.k * z - (double)e->d);
+
+			if (over > worst)
+				worst = over;
+		}
+		if (worst > 0.0)
+			dc_frustum_kernel_counts[1]++;
+		if (worst > frustum_kernel_worst)
+			frustum_kernel_worst = worst;
+	}
+	if (twin->world_bounds.x0 > exact->world_bounds.x0 || twin->world_bounds.y0 > exact->world_bounds.y0 ||
+		twin->world_bounds.z0 > exact->world_bounds.z0 || twin->world_bounds.x1 < exact->world_bounds.x1 ||
+		twin->world_bounds.y1 < exact->world_bounds.y1 || twin->world_bounds.z1 < exact->world_bounds.z1)
+	{
+		dc_frustum_kernel_counts[2]++;
+	}
+	if (!(dc_frustum_kernel_counts[0] % 4000))
+		printf("halo: frustum kernel check: %lu frustums, %lu planes over today's, %lu bounds short (worst plane margin %.6f "
+			"at reach %.0f); sphere tests %lu: %lu to drawn, %lu to culled, %lu inside/partly changed\n",
+			dc_frustum_kernel_counts[0], dc_frustum_kernel_counts[1], dc_frustum_kernel_counts[2], frustum_kernel_worst,
+			reach, dc_frustum_kernel_counts[3], dc_frustum_kernel_counts[4], dc_frustum_kernel_counts[5],
+			dc_frustum_kernel_counts[6]);
+}
+#endif
+#endif
+#endif
 
 /* ---------- private code */
 

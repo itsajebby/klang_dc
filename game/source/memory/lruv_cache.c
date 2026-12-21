@@ -97,6 +97,18 @@ symbols in this file:
 #include "cseries/cseries.h"
 #include "memory/data.h"
 #include "memory/lruv_cache.h"
+/* port: (phase VC's lever D, build.py --lruv-verify-lean and --lruv-verify-lean-ab; an internal note)
+lruv_cache_verify's walk over every block, an assert-only check the Xbox's release build compiled out, which the port's
+lean asserts keep: each lruv_block_new and lruv_block_delete ran it (9.4% of a frame with two Warthogs driving, the sound
+cache's loads and the decals). Its signature and data array checks stay */
+#if defined(HALO_DC_LRUV_VERIFY_LEAN_AB)
+#include "dc_bench.h"
+#define LRUV_VERIFY_WALK (DC_AB5(DC_AB5_LRUV_VERIFY_LEAN) == 0)
+#elif defined(HALO_DC_LRUV_VERIFY_LEAN)
+#define LRUV_VERIFY_WALK 0
+#else
+#define LRUV_VERIFY_WALK 1
+#endif
 
 /* ---------- constants */
 
@@ -123,6 +135,232 @@ struct lruv_cache_hole
 	long first_page_index;
 	long page_count;
 };
+
+#ifdef HALO_DC_LRUV_GAPS
+/* port: (phase DH's LRV, build.py --lruv-gaps; an internal note) the decal vertex cache's free spans kept
+sorted by page, so lruv_block_new finds the hole without walking every block. Every block's last_used_tick is at least 1 (the
+cache starts at tick 1), a free span's is 0: the walk's best hole, when a free span holds the block, is the smallest such span,
+the first in page order on a tie (the walk's strict test), whose preceding block is the hole's block_index: the same placement.
+No fitting span (or the block table full, or a block wider than the hole ring): the walk, as before. The index lives in game
+state memory (it reverts with the cache); it is the one cache's (game_state_lruv_cache_new's caller enables it) */
+struct lruv_gap
+{
+	long first_page_index;
+	long page_count;
+	long previous_block_index;
+};
+
+struct lruv_gap_index
+{
+	long count;
+	long capacity;
+	struct lruv_gap gaps[1];
+};
+
+static struct lruv_cache *lruv_gap_cache = NULL;
+static struct lruv_gap_index *lruv_gaps = NULL;
+#ifdef HALO_DC_LRUV_GAPS_CHECK
+static unsigned long lruv_gap_check[4]; /* allocations, from a free span, differing, index differing */
+#endif
+
+long lruv_gap_index_allocation_size(
+	long maximum_gap_count)
+{
+	return sizeof(struct lruv_gap_index) + (maximum_gap_count - 1) * sizeof(struct lruv_gap);
+}
+
+static void lruv_gaps_add(
+	long first_page_index,
+	long page_count,
+	long previous_block_index)
+{
+	struct lruv_gap *gap;
+
+	if (lruv_gaps->count == lruv_gaps->capacity)
+	{
+		lruv_gaps = NULL; /* (more spans than the index holds: the walk, for this cache's life) */
+		return;
+	}
+	gap = &lruv_gaps->gaps[lruv_gaps->count++];
+	gap->first_page_index = first_page_index;
+	gap->page_count = page_count;
+	gap->previous_block_index = previous_block_index;
+}
+
+/* the index made from the blocks' list (in page order, so the spans come in page order) */
+static void lruv_gaps_rebuild(
+	struct lruv_cache *cache)
+{
+	long page_index = 0, previous_block_index = NONE, block_index = cache->first_block_index;
+
+	lruv_gaps->count = 0;
+	while (block_index != NONE && lruv_gaps)
+	{
+		struct lruv_cache_block *block = datum_get(cache->blocks, block_index);
+
+		if (block->first_page_index > page_index)
+			lruv_gaps_add(page_index, block->first_page_index - page_index, previous_block_index);
+		page_index = block->first_page_index + block->page_count;
+		previous_block_index = block_index;
+		block_index = block->next_block_index;
+	}
+	if (lruv_gaps && page_index < cache->page_count)
+		lruv_gaps_add(page_index, cache->page_count - page_index, previous_block_index);
+}
+
+void lruv_gap_index_enable(
+	struct lruv_cache *cache,
+	void *memory,
+	long maximum_gap_count)
+{
+	lruv_gaps = (struct lruv_gap_index *)memory;
+	lruv_gap_cache = cache;
+	lruv_gaps->capacity = maximum_gap_count;
+	lruv_gaps_rebuild(cache);
+}
+
+/* a block about to be unlinked: its pages and the free spans either side of it become one span */
+static void lruv_gaps_block_deleted(
+	struct lruv_cache *cache,
+	struct lruv_cache_block *block)
+{
+	long start = block->first_page_index, end = start + block->page_count, first = start, last = end;
+	long before = NONE, after = NONE, k;
+
+	for (k = 0; k < lruv_gaps->count; k++)
+	{
+		struct lruv_gap *gap = &lruv_gaps->gaps[k];
+
+		if (gap->first_page_index + gap->page_count == start)
+			before = k;
+		else if (gap->first_page_index == end)
+		{
+			after = k;
+			break;
+		}
+		else if (gap->first_page_index > end)
+			break;
+	}
+	if (before != NONE)
+		first = lruv_gaps->gaps[before].first_page_index;
+	if (after != NONE)
+		last = lruv_gaps->gaps[after].first_page_index + lruv_gaps->gaps[after].page_count;
+	if (before != NONE || after != NONE)
+	{
+		struct lruv_gap *gap = &lruv_gaps->gaps[before != NONE ? before : after];
+
+		gap->first_page_index = first;
+		gap->page_count = last - first;
+		gap->previous_block_index = block->previous_block_index;
+		if (before != NONE && after != NONE)
+		{
+			for (k = after + 1; k < lruv_gaps->count; k++)
+				lruv_gaps->gaps[k - 1] = lruv_gaps->gaps[k];
+			lruv_gaps->count--;
+		}
+	}
+	else
+	{
+		/* (new span, in page order) */
+		for (k = 0; k < lruv_gaps->count && lruv_gaps->gaps[k].first_page_index < start; k++)
+			;
+		if (lruv_gaps->count == lruv_gaps->capacity)
+		{
+			lruv_gaps = NULL;
+			return;
+		}
+		{
+			long j;
+
+			for (j = lruv_gaps->count; j > k; j--)
+				lruv_gaps->gaps[j] = lruv_gaps->gaps[j - 1];
+			lruv_gaps->count++;
+		}
+		lruv_gaps->gaps[k].first_page_index = first;
+		lruv_gaps->gaps[k].page_count = last - first;
+		lruv_gaps->gaps[k].previous_block_index = block->previous_block_index;
+	}
+}
+
+/* a block placed at [first, first + count): its span split */
+static void lruv_gaps_block_placed(
+	struct lruv_cache *cache,
+	long first_page_index,
+	long page_count,
+	long block_index)
+{
+	long k, j;
+
+	for (k = 0; k < lruv_gaps->count; k++)
+	{
+		struct lruv_gap *gap = &lruv_gaps->gaps[k];
+
+		if (first_page_index >= gap->first_page_index &&
+			first_page_index + page_count <= gap->first_page_index + gap->page_count)
+		{
+			long right_first = first_page_index + page_count, right_count = gap->first_page_index + gap->page_count - right_first;
+			long left_count = first_page_index - gap->first_page_index;
+
+			if (left_count > 0)
+			{
+				gap->page_count = left_count;
+				if (right_count > 0)
+				{
+					if (lruv_gaps->count == lruv_gaps->capacity)
+					{
+						lruv_gaps = NULL;
+						return;
+					}
+					for (j = lruv_gaps->count; j > k + 1; j--)
+						lruv_gaps->gaps[j] = lruv_gaps->gaps[j - 1];
+					lruv_gaps->count++;
+					lruv_gaps->gaps[k + 1].first_page_index = right_first;
+					lruv_gaps->gaps[k + 1].page_count = right_count;
+					lruv_gaps->gaps[k + 1].previous_block_index = block_index;
+				}
+			}
+			else if (right_count > 0)
+			{
+				gap->first_page_index = right_first;
+				gap->page_count = right_count;
+				gap->previous_block_index = block_index;
+			}
+			else
+			{
+				for (j = k + 1; j < lruv_gaps->count; j++)
+					lruv_gaps->gaps[j - 1] = lruv_gaps->gaps[j];
+				lruv_gaps->count--;
+			}
+			return;
+		}
+	}
+	lruv_gaps_rebuild(cache); /* (not found: the index made again) */
+}
+
+/* the smallest free span of desired pages or more, the first in page order of those: the walk's hole */
+static boolean lruv_gaps_pick(
+	long desired_page_count,
+	struct lruv_cache_hole *hole)
+{
+	struct lruv_gap const *best = NULL;
+	long k;
+
+	for (k = 0; k < lruv_gaps->count; k++)
+	{
+		struct lruv_gap const *gap = &lruv_gaps->gaps[k];
+
+		if (gap->page_count >= desired_page_count && (!best || gap->page_count < best->page_count))
+			best = gap;
+	}
+	if (!best)
+		return FALSE;
+	hole->block_index = best->previous_block_index;
+	hole->last_used_tick = 0;
+	hole->first_page_index = best->first_page_index;
+	hole->page_count = best->page_count;
+	return TRUE;
+}
+#endif
 
 /* ---------- prototypes */
 
@@ -201,6 +439,13 @@ void lruv_initialize(
 	cache->first_block_index = NONE;
 	cache->last_block_index = NONE;
 	cache->tick = 1;
+#ifdef HALO_DC_LRUV_GAPS
+	if (cache == lruv_gap_cache)
+	{
+		lruv_gaps = NULL;
+		lruv_gap_cache = NULL;
+	}
+#endif
 
 	lruv_cache_verify(cache, TRUE);
 
@@ -211,6 +456,13 @@ void lruv_delete(
 	struct lruv_cache *cache)
 {
 	lruv_cache_verify(cache, TRUE);
+#ifdef HALO_DC_LRUV_GAPS
+	if (cache == lruv_gap_cache)
+	{
+		lruv_gaps = NULL;
+		lruv_gap_cache = NULL;
+	}
+#endif
 	data_dispose(cache->blocks);
 	csmemset(cache, 0, sizeof(*cache));
 	match_free("c:\\halo\\SOURCE\\memory\\lruv_cache.c", 163, cache);
@@ -240,6 +492,10 @@ void lruv_block_delete(
 
 	if (cache->delete_block_proc)
 		cache->delete_block_proc(block_index);
+#ifdef HALO_DC_LRUV_GAPS
+	if (lruv_gaps && cache == lruv_gap_cache)
+		lruv_gaps_block_deleted(cache, block);
+#endif
 
 	if (block->previous_block_index != NONE)
 	{
@@ -364,6 +620,10 @@ void lruv_resize(
 	}
 
 	cache->page_count = new_page_count;
+#ifdef HALO_DC_LRUV_GAPS
+	if (lruv_gaps && cache == lruv_gap_cache)
+		lruv_gaps_rebuild(cache);
+#endif
 
 	return;
 }
@@ -537,6 +797,10 @@ long lruv_block_new(
 	unsigned long oldest_unlocked_tick;
 	boolean found_hole;
 	long new_block_index;
+#ifdef HALO_DC_LRUV_GAPS
+	boolean from_gaps = FALSE;
+	struct lruv_cache_hole gap_hole;
+#endif
 #define index datum_index
 
 	desired_page_count = lruv_cache_bytes_to_pages(cache, size);
@@ -548,12 +812,30 @@ long lruv_block_new(
 		225,
 		desired_page_count>0);
 
+#ifdef HALO_DC_LRUV_GAPS
+	/* (see the gap index above: a free span that holds the block is the walk's best hole when the block table has room) */
+	if (lruv_gaps && cache == lruv_gap_cache && desired_page_count < MAXIMUM_LRUV_CACHE_HOLES - 1 &&
+		cache->blocks->actual_count < cache->blocks->maximum_count)
+		from_gaps = lruv_gaps_pick(desired_page_count, &gap_hole);
+#ifndef HALO_DC_LRUV_GAPS_CHECK
+	if (from_gaps)
+	{
+		best_hole = gap_hole;
+		found_hole = TRUE;
+	}
+#endif
+#endif
+
 	hole_read_index = 0;
 	hole_write_index = 0;
 	pending_block_index = NONE;
 	page_index = 0;
 	block_index = cache->first_block_index;
 
+#if defined(HALO_DC_LRUV_GAPS) && !defined(HALO_DC_LRUV_GAPS_CHECK)
+	if (from_gaps)
+		page_index = cache->page_count; /* (the walk left out) */
+#endif
 	while (page_index < cache->page_count)
 	{
 		locked = FALSE;
@@ -643,8 +925,51 @@ long lruv_block_new(
 		}
 	}
 
+#ifdef HALO_DC_LRUV_GAPS_CHECK
+	if (lruv_gaps && cache == lruv_gap_cache)
+	{
+		lruv_gap_check[0]++;
+		if (from_gaps)
+		{
+			lruv_gap_check[1]++;
+			if (!found_hole || best_hole.first_page_index != gap_hole.first_page_index ||
+				best_hole.block_index != gap_hole.block_index || best_hole.page_count != gap_hole.page_count)
+				lruv_gap_check[2]++;
+		}
+		{
+			/* (the index against one made from the list) */
+			static struct lruv_gap_index *scratch;
+			struct lruv_gap_index *live = lruv_gaps;
+			long k, differing = 0;
+
+			if (!scratch)
+				scratch = (struct lruv_gap_index *)match_malloc("lruv gap check", 0,
+					lruv_gap_index_allocation_size(live->capacity));
+			scratch->capacity = live->capacity;
+			lruv_gaps = scratch;
+			lruv_gaps_rebuild(cache);
+			if (lruv_gaps != scratch || scratch->count != live->count)
+				differing = 1;
+			else
+				for (k = 0; k < live->count; k++)
+					if (live->gaps[k].first_page_index != scratch->gaps[k].first_page_index ||
+						live->gaps[k].page_count != scratch->gaps[k].page_count ||
+						live->gaps[k].previous_block_index != scratch->gaps[k].previous_block_index)
+						differing = 1;
+			lruv_gaps = live;
+			lruv_gap_check[3] += differing;
+		}
+		if (lruv_gap_check[0] % 256 == 0)
+			printf("halo: lruv gaps check: %lu allocations, %lu from a free span, %lu differing; index differing %lu\n",
+				lruv_gap_check[0], lruv_gap_check[1], lruv_gap_check[2], lruv_gap_check[3]);
+	}
+#endif
 	if (found_hole)
 	{
+#if defined(HALO_DC_LRUV_GAPS) && !defined(HALO_DC_LRUV_GAPS_CHECK)
+		if (!from_gaps)
+#endif
+		{
 		data_iterator_new(&iterator, cache->blocks);
 		while ((block = data_iterator_next(&iterator)) != NULL)
 		{
@@ -676,6 +1001,7 @@ long lruv_block_new(
 				393,
 				!cache->locked_block_proc || !cache->locked_block_proc(oldest_unlocked_block_index));
 			lruv_block_delete(cache, oldest_unlocked_block_index);
+		}
 		}
 
 		new_block_index = datum_new(cache->blocks);
@@ -735,6 +1061,10 @@ long lruv_block_new(
 			new_block->first_page_index = best_hole.first_page_index;
 			new_block->page_count = desired_page_count;
 			new_block->last_used_tick = cache->tick;
+#ifdef HALO_DC_LRUV_GAPS
+			if (lruv_gaps && cache == lruv_gap_cache)
+				lruv_gaps_block_placed(cache, best_hole.first_page_index, desired_page_count, new_block_index);
+#endif
 			lruv_cache_verify(cache, TRUE);
 		}
 	}
@@ -773,7 +1103,7 @@ static void lruv_cache_verify(
 	match_assert("c:\\halo\\SOURCE\\memory\\lruv_cache.c", 755, cache->signature==LRUV_CACHE_SIGNATURE);
 	data_verify(cache->blocks);
 
-	if (verify_blocks)
+	if (verify_blocks && LRUV_VERIFY_WALK) /* port: (phase VC's lever D, above) */
 	{
 		block_index = cache->first_block_index;
 		while (block_index != NONE)

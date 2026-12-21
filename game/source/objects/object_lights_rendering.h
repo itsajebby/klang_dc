@@ -32,6 +32,23 @@ boolean lights_distant_lighting_at_point(
 void lights_prepare_for_object_static(
 	long object_index,
 	struct render_lighting *lighting);
+#if defined(HALO_DC_STATIC_LIGHT_KEEP) || defined(HALO_DC_PROBE_SW1)
+/* port: SW2 (--static-light-keep): the texture loads a lights_prepare_for_object_static call made, in order, as pairs (lightmap,
+diffuse), so that a kept answer makes the same calls (the point memo does the same for one point). fail: a load that
+failed or more than the log holds: the answer is not kept */
+struct bitmap_data;
+enum { LIGHT_LOAD_LOG_BITMAPS = 12 };
+struct light_load_log
+{
+	long count;
+	boolean failed;
+	struct bitmap_data *bitmaps[LIGHT_LOAD_LOG_BITMAPS];
+};
+extern struct light_load_log *light_load_log_target; /* (NULL: not logging) */
+/* the loads again, in order: FALSE where one fails (the caller walks) */
+boolean light_load_log_replay(
+	struct light_load_log const *log);
+#endif
 
 /* ---------- globals */
 

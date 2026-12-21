@@ -1,0 +1,67 @@
+{
+  "comment": "phase BAE (an internal note): each ship as the other ship's players see it; the user's pick E, 2026-11-15",
+  "versions": [
+    {
+      "name": "the blue ship (x >= 10)",
+      "plane": [
+        1.0,
+        0.0,
+        0.0,
+        -10.0
+      ]
+    },
+    {
+      "name": "the red ship (x < 10)",
+      "plane": [
+        -1.0,
+        0.0,
+        0.0,
+        10.0
+      ]
+    }
+  ],
+  "keep": [
+    "small strips"
+  ],
+  "view_pixel": 0.002188,
+  "pixels": 1.0,
+  "bake_pixels": 20,
+  "chart_degrees": 45,
+  "eye_height": [
+    0.3,
+    2.2
+  ],
+  "floors": [
+    [
+      -1000.0,
+      -29.0,
+      -3.0
+    ],
+    [
+      1000.0,
+      29.0,
+      18.0
+    ]
+  ],
+  "groups": [
+    {
+      "name": "the hull",
+      "pattern": "poaa"
+    },
+    {
+      "name": "the bright panels",
+      "pattern": "panel strip",
+      "shaders": [
+        "panel strip",
+        "detail strips",
+        "metal flat generic",
+        "deckdecals"
+      ],
+      "pin": [
+        0.3,
+        0.5
+      ]
+    }
+  ],
+  "split": "after"
+}

@@ -76,6 +76,7 @@ symbols in this file:
 #include "scenario/scenario.h"
 #include "sound/game_sound.h"
 #include "units/units.h"
+#include "dc_resting.h" /* port: (phase N39) */
 
 /* ---------- constants */
 
@@ -571,6 +572,31 @@ static void item_align_to_normal_and_point(
 	return;
 }
 
+#ifdef DC_RESTING_SKIP_BUILT
+/* port: (phase N39) an item at rest whose update reads nothing outside its
+block: it is not on another object (that object's matrix), and the surface
+it lies on, if any, cannot break (breakable_surface_extant). The bsp it
+lies in is compared by the caller (dc_resting.c) */
+boolean item_resting_inputs_stable(
+	long item_index)
+{
+	struct item_datum const *item = item_get(item_index);
+
+	if (TEST_FLAG(item->item.flags, _item_on_object_bit))
+		return FALSE;
+	if (TEST_FLAG(item->item.flags, _item_on_structure_bit) &&
+		item_rested_surface_index(item) != NONE &&
+		item->item.bsp_index == global_structure_bsp_index_get())
+	{
+		struct collision_surface const *surface = item_rested_surface(item);
+
+		if (!surface || TEST_FLAG(surface->flags, _collision_surface_breakable_bit))
+			return FALSE;
+	}
+	return TRUE;
+}
+#endif
+
 boolean item_update(
 	long item_index)
 {
@@ -798,6 +824,11 @@ boolean item_update(
 		{
 			struct object_marker marker;
 
+#ifdef DC_RESTING_SKIP_BUILT
+			/* port: (phase N39, find 4) the marker found here is not read in this
+			branch (the angular velocity's below looks for its own) */
+			if (!DC_RESTING_SKIP)
+#endif
 			object_get_marker_by_name(
 				item_index,
 				"ground point",
@@ -836,12 +867,12 @@ boolean item_update(
 			}
 			else if (TEST_FLAG(item->item.flags, _item_on_object_bit))
 			{
-				if (object_try_and_get(item->item.item_on_rest_object_index))
+				if (object_try_and_peek(item->item.item_on_rest_object_index)) /* port: (phase W) reads */
 				{
 					real_matrix4x3 const *node_matrix;
 					real_point3d origin;
 
-					node_matrix = object_get_node_matrix(
+					node_matrix = object_peek_node_matrix(
 						item->item.item_on_rest_object_index,
 						0);
 					matrix4x3_transform_point(

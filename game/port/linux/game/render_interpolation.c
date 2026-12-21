@@ -40,6 +40,7 @@ with their unit, and with what it rides.
 #include "camera/observer.h"
 #include "cutscene/cinematics.h"
 #include "game/players.h"
+#include "game/game.h" /* port: (game_time_get, build.py --tick-15hz-proxy) */
 #include "render/render_cameras.h"
 #include "units/units.h"
 
@@ -105,6 +106,9 @@ struct interpolated_object
 	short node_count;
 	short node_capacity;
 	boolean has_previous;
+	/* port: (phase N15) whether the latest snapshot differs from the one
+	before: an object at rest is drawn from its latest, with no blend */
+	boolean moved;
 	byte latest; /* which snapshot is the latest */
 	long blended_frame;
 	/* where it is drawn from where it is: a correction fading, and those
@@ -144,13 +148,55 @@ struct interpolated_first_person
 
 static struct interpolated_object *interpolated_objects;
 static struct interpolated_camera interpolated_cameras[MAXIMUM_LOCAL_PLAYERS];
-static struct interpolated_first_person interpolated_first_person[MAXIMUM_LOCAL_PLAYERS];
+/* port: the Dreamcast's network disc keeps one, as it plays at 1 view (LAN
+M1: 20 KB); another view's first person is drawn as the tick has it */
+#if defined(HALO_DC_NETWORK_MP)
+#define INTERPOLATED_FIRST_PERSONS 1
+#else
+#define INTERPOLATED_FIRST_PERSONS MAXIMUM_LOCAL_PLAYERS
+#endif
+static struct interpolated_first_person interpolated_first_person[INTERPOLATED_FIRST_PERSONS];
+#if defined(HALO_DC_ONE_PROGRAM)
+/* port: (the one program, build.py --one-program, phase OP1) the first view's static, as the network disc's; the
+other views' (split screen, a network game at 2-4 views) from the heap for the map's local players at its first
+frame, freed with the map (5 KB a view) */
+static struct interpolated_first_person *interpolated_first_person_more;
+static short interpolated_first_person_more_count;
+#endif
 static long interpolation_tick;
 static long interpolation_frame;
 static boolean interpolation_rendering;
 static real interpolation_fraction = 1.0f;
 
+#if defined(HALO_DREAMCAST) && defined(HALO_DC_INTERPOLATION)
+/* port: what interpolation costs the Dreamcast (phase N15), logged every
+COUNT_FRAMES frames: the ticks' snapshots and the frames' blends, their
+microseconds and their nodes, and the memory the snapshots hold */
+#include "dc_bench.h"
+void platform_log(const char *format, ...);
+extern volatile unsigned long halo_dc_frames_presented; /* dc_bench.c */
+#define COUNT_FRAMES 300
+static struct
+{
+	unsigned long long tick_us, blend_us, first_person_us, camera_us;
+	unsigned long since, ticks, frames, objects_snapshot, nodes_snapshot, objects_blended, nodes_blended,
+		objects_snapped, first_person_nodes;
+	unsigned long bytes;
+} interpolation_count;
+#define COUNT_BEGIN unsigned long long count_started = dc_bench_now()
+#define COUNT_END(field) (interpolation_count.field += dc_bench_now() - count_started)
+#define COUNT_ADD(field, amount) (interpolation_count.field += (amount))
+#else
+#define COUNT_BEGIN unsigned long long count_started __attribute__((unused)) = 0
+#define COUNT_END(field) ((void)0)
+#define COUNT_ADD(field, amount) ((void)0)
+#endif
+
 /* ---------- blending */
+
+/* port: (in single precision: sqrt and fabs are double's, in software on
+the Dreamcast's SH-4, built -m4-single; they made a node's blend about 9,000
+cycles, phase N15) */
 
 static real lerp(real a, real b, real t)
 {
@@ -166,7 +212,7 @@ static void point_lerp(real_point3d const *a, real_point3d const *b, real t, rea
 
 static real vector_length(real_vector3d const *v)
 {
-	return (real)sqrt(v->i * v->i + v->j * v->j + v->k * v->k);
+	return sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
 }
 
 static void vector_nlerp(real_vector3d const *a, real_vector3d const *b, real t, real_vector3d *result)
@@ -195,9 +241,9 @@ static boolean basis_is_rotation(real_matrix4x3 const *matrix)
 	real_vector3d cross;
 	real determinant;
 
-	if (fabs(vector_length(&matrix->forward) - 1.0f) > 1e-2f ||
-		fabs(vector_length(&matrix->left) - 1.0f) > 1e-2f ||
-		fabs(vector_length(&matrix->up) - 1.0f) > 1e-2f)
+	if (fabsf(vector_length(&matrix->forward) - 1.0f) > 1e-2f ||
+		fabsf(vector_length(&matrix->left) - 1.0f) > 1e-2f ||
+		fabsf(vector_length(&matrix->up) - 1.0f) > 1e-2f)
 	{
 		return FALSE;
 	}
@@ -219,7 +265,7 @@ static void quaternion_from_basis(real_matrix4x3 const *matrix, struct interpola
 
 	if (trace > 0.0f)
 	{
-		s = 0.5f / (real)sqrt(trace + 1.0f);
+		s = 0.5f / sqrtf(trace + 1.0f);
 		q->w = 0.25f / s;
 		q->i = (m21 - m12) * s;
 		q->j = (m02 - m20) * s;
@@ -227,7 +273,7 @@ static void quaternion_from_basis(real_matrix4x3 const *matrix, struct interpola
 	}
 	else if (m00 > m11 && m00 > m22)
 	{
-		s = 2.0f * (real)sqrt(1.0f + m00 - m11 - m22);
+		s = 2.0f * sqrtf(1.0f + m00 - m11 - m22);
 		q->w = (m21 - m12) / s;
 		q->i = 0.25f * s;
 		q->j = (m01 + m10) / s;
@@ -235,7 +281,7 @@ static void quaternion_from_basis(real_matrix4x3 const *matrix, struct interpola
 	}
 	else if (m11 > m22)
 	{
-		s = 2.0f * (real)sqrt(1.0f + m11 - m00 - m22);
+		s = 2.0f * sqrtf(1.0f + m11 - m00 - m22);
 		q->w = (m02 - m20) / s;
 		q->i = (m01 + m10) / s;
 		q->j = 0.25f * s;
@@ -243,7 +289,7 @@ static void quaternion_from_basis(real_matrix4x3 const *matrix, struct interpola
 	}
 	else
 	{
-		s = 2.0f * (real)sqrt(1.0f + m22 - m00 - m11);
+		s = 2.0f * sqrtf(1.0f + m22 - m00 - m11);
 		q->w = (m10 - m01) / s;
 		q->i = (m02 + m20) / s;
 		q->j = (m12 + m21) / s;
@@ -303,7 +349,7 @@ static void matrix_blend_rotations(
 		q.j = lerp(qa.j, qb.j, t);
 		q.k = lerp(qa.k, qb.k, t);
 		q.w = lerp(qa.w, qb.w, t);
-		length = (real)sqrt(q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w);
+		length = sqrtf(q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w);
 		if (length > 1e-6f)
 		{
 			q.i /= length;
@@ -330,7 +376,7 @@ static void matrix_blend_rotations(
 one not a number is none) */
 static boolean correction_significant(real_vector3d const *correction)
 {
-	return fabs(correction->i) + fabs(correction->j) + fabs(correction->k) >= CORRECTION_NEGLIGIBLE;
+	return fabsf(correction->i) + fabsf(correction->j) + fabsf(correction->k) >= CORRECTION_NEGLIGIBLE;
 }
 
 /* a correction a tick on: what was drawn fades, what came since is drawn
@@ -375,6 +421,21 @@ static void correction_add(real_vector3d *correction, real_vector3d *pending, re
 	}
 }
 
+/* port: (phase N15) whether two snapshots' nodes differ, a word at a time
+(memcmp's bytes took 1.1 Flycast us a node at 4 views) */
+static boolean nodes_differ(real_matrix4x3 const *a, real_matrix4x3 const *b, short node_count)
+{
+	unsigned long const *x = (unsigned long const *)a, *y = (unsigned long const *)b;
+	unsigned long words = node_count * sizeof(real_matrix4x3) / sizeof(unsigned long);
+
+	while (words--)
+	{
+		if (*x++ != *y++)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 static real distance_squared(real_point3d const *a, real_point3d const *b)
 {
 	real x = a->x - b->x, y = a->y - b->y, z = a->z - b->z;
@@ -388,10 +449,21 @@ void render_interpolation_tick(void)
 {
 	struct object_iterator iterator;
 	struct object_datum *object;
-	long previous_tick = interpolation_tick++;
+	long previous_tick;
+	COUNT_BEGIN;
 
+#ifdef HALO_DC_TICK_15HZ_PROXY
+	/* port: build.py --tick-15hz-proxy (phase N15, a feel test): the game
+	ticks at 30 Hz, but snapshots are taken as a 15 Hz game's would be,
+	after every second tick (the odd one: its input was taken at the even
+	one before, player_queues_new.c), and frames are drawn between them */
+	if (!(game_time_get() & 1))
+		return;
+#endif
+	previous_tick = interpolation_tick++;
 	if (!halo_interpolation_enabled())
 		return;
+	COUNT_ADD(ticks, 1);
 	/* the cameras' corrections a tick on, as the objects' (below) */
 	{
 		short local_player_index;
@@ -411,6 +483,7 @@ void render_interpolation_tick(void)
 		interpolated_objects = calloc(MAXIMUM_INTERPOLATED_OBJECTS, sizeof(*interpolated_objects));
 		if (!interpolated_objects)
 			return;
+		COUNT_ADD(bytes, MAXIMUM_INTERPOLATED_OBJECTS * sizeof(*interpolated_objects));
 		for (index = 0; index < MAXIMUM_INTERPOLATED_OBJECTS; index++)
 			interpolated_objects[index].object_index = NONE;
 	}
@@ -449,6 +522,7 @@ void render_interpolation_tick(void)
 				continue;
 			}
 			record->rotations = rotations;
+			COUNT_ADD(bytes, (node_count - record->node_capacity) * (3 * sizeof(real_matrix4x3) + 2 * sizeof(struct interpolation_rotation)));
 			record->node_capacity = node_count;
 			record->object_index = NONE; /* the old snapshots moved */
 		}
@@ -465,17 +539,25 @@ void render_interpolation_tick(void)
 			record->correction = *global_zero_vector3d;
 			record->correction_pending = *global_zero_vector3d;
 		}
-		memcpy(
-			record->nodes + record->latest * record->node_capacity,
-			object_get_node_matrices(iterator.index),
-			node_count * sizeof(real_matrix4x3));
+		{
+			/* (as of this tick: no frame is drawn during one) */
+			real_matrix4x3 const *nodes = (real_matrix4x3 const *)object_header_block_get(
+				iterator.index, &object->object.node_matrices);
+
+			record->moved = !continuing ||
+				nodes_differ(record->nodes + (record->latest ^ 1) * record->node_capacity, nodes, node_count);
+			memcpy(record->nodes + record->latest * record->node_capacity, nodes, node_count * sizeof(real_matrix4x3));
+		}
 		record->rotations_valid[record->latest] = FALSE;
 		record->object_index = iterator.index;
 		record->node_count = node_count;
 		record->tick = interpolation_tick;
 		record->has_previous = continuing;
 		record->blended_frame = NONE;
+		COUNT_ADD(objects_snapshot, 1);
+		COUNT_ADD(nodes_snapshot, node_count);
 	}
+	COUNT_END(tick_us);
 }
 
 /* a new map (game.c): its objects take the indices of the last one's, and
@@ -490,20 +572,75 @@ void render_interpolation_reset(void)
 			interpolated_objects[index].object_index = NONE;
 	}
 	memset(interpolated_cameras, 0, sizeof(interpolated_cameras));
-	for (index = 0; index < MAXIMUM_LOCAL_PLAYERS; index++)
+	for (index = 0; index < INTERPOLATED_FIRST_PERSONS; index++) /* port: (MAXIMUM_LOCAL_PLAYERS) */
 	{
 		interpolated_first_person[index].node_count = 0;
 		interpolated_first_person[index].has_previous = FALSE;
 	}
+#if defined(HALO_DC_ONE_PROGRAM)
+	if (interpolated_first_person_more)
+		free(interpolated_first_person_more);
+	interpolated_first_person_more = NULL;
+	interpolated_first_person_more_count = 0;
+#endif
 }
 
 /* ---------- frames */
 
 void render_interpolation_frame_begin(void)
 {
+#if defined(HALO_DREAMCAST) && defined(HALO_DC_INTERPOLATION)
+	interpolation_count.frames = halo_dc_frames_presented - interpolation_count.since;
+	if (interpolation_count.frames >= COUNT_FRAMES)
+	{
+		unsigned long frames = interpolation_count.frames, ticks = interpolation_count.ticks ? interpolation_count.ticks : 1;
+
+		platform_log("interpolation: %lu frames %lu ticks; a tick %lu objects %lu nodes snapshot %lu us; a frame "
+			"%lu objects %lu nodes blended (%lu snapped) %lu us, first person %lu nodes %lu us, cameras %lu us; "
+			"%lu KB held",
+			frames, interpolation_count.ticks, interpolation_count.objects_snapshot / ticks,
+			interpolation_count.nodes_snapshot / ticks, (unsigned long)(interpolation_count.tick_us / ticks),
+			interpolation_count.objects_blended / frames, interpolation_count.nodes_blended / frames,
+			interpolation_count.objects_snapped / frames, (unsigned long)(interpolation_count.blend_us / frames),
+			interpolation_count.first_person_nodes / frames, (unsigned long)(interpolation_count.first_person_us / frames),
+			(unsigned long)(interpolation_count.camera_us / frames), interpolation_count.bytes / 1024);
+		{
+			unsigned long bytes = interpolation_count.bytes;
+
+			memset(&interpolation_count, 0, sizeof(interpolation_count));
+			interpolation_count.bytes = bytes;
+			interpolation_count.since = halo_dc_frames_presented;
+		}
+	}
+#endif
 	interpolation_rendering = halo_interpolation_enabled();
 	interpolation_frame++;
 	interpolation_fraction = game_time_get_tick_fraction();
+#ifdef HALO_DC_PROBE_HV_SPIN
+	/* port: (PROBE, phase HV3: bench.py's -hvoff-slow) a build 6 ms a frame slower, drawing the same: its picture against the
+	sets-off build's is the speed's own noise (the animated sheets', cones' and effects' state is by the frames drawn) */
+	{
+		extern unsigned long long dc_bench_now(void); /* (dc_bench.c: microseconds since start-up) */
+		unsigned long long began = dc_bench_now();
+
+		while (dc_bench_now() - began < 6000ULL)
+			;
+	}
+#endif
+#ifdef HALO_DC_PROBE_HV_STILL
+	/* port: (PROBE, phase HV3: bench.py's -hv* pictures) a stopped game's frame the same whatever the build's speed: the
+	animated shaders' time (render_interpolation_game_time_sec) and the interpolated objects take the tick's end, not
+	the real time into it */
+	interpolation_fraction = 1.0f;
+#endif
+#ifdef HALO_DC_TICK_15HZ_PROXY
+	/* port: (--tick-15hz-proxy) how far into the 15 Hz tick: a tick since the
+	last snapshot if the clock is odd (the even tick has run), and the
+	fraction of the 30 Hz tick under way, over two ticks (a clock that
+	stands, 1, stays 1) */
+	if (interpolation_fraction < 1.0f)
+		interpolation_fraction = ((real)(game_time_get() & 1) + interpolation_fraction) * 0.5f;
+#endif
 }
 
 void render_interpolation_frame_end(void)
@@ -529,8 +666,23 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 	record = &interpolated_objects[absolute_index];
 	if (record->object_index != object_index || record->tick != interpolation_tick || !record->has_previous)
 		return NULL;
+	/* port: (phase N15) at rest since the last tick, and not being corrected:
+	its latest snapshot, as it is (copied, as a blend is: what is drawn may
+	be written to) */
+	if (!record->moved && !correction_significant(&record->correction) &&
+		!correction_significant(&record->correction_pending))
+	{
+		if (record->blended_frame != interpolation_frame)
+		{
+			memcpy(record->nodes + 2 * record->node_capacity, record->nodes + record->latest * record->node_capacity,
+				record->node_count * sizeof(real_matrix4x3));
+			record->blended_frame = interpolation_frame;
+		}
+		return record->nodes + 2 * record->node_capacity;
+	}
 	if (record->blended_frame != interpolation_frame)
 	{
+		COUNT_BEGIN;
 		real_matrix4x3 const *previous = record->nodes + (record->latest ^ 1) * record->node_capacity;
 		real_matrix4x3 const *latest = record->nodes + record->latest * record->node_capacity;
 		real_matrix4x3 *blended = record->nodes + 2 * record->node_capacity;
@@ -594,6 +746,10 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 			}
 		}
 		record->blended_frame = interpolation_frame;
+		COUNT_ADD(objects_blended, 1);
+		COUNT_ADD(nodes_blended, record->node_count);
+		COUNT_ADD(objects_snapped, snap);
+		COUNT_END(blend_us);
 	}
 	return record->nodes + 2 * record->node_capacity;
 }
@@ -721,10 +877,15 @@ struct observer_result const *render_interpolation_camera(
 	short local_player_index,
 	struct observer_result const *observer)
 {
+	struct observer_result const *result;
+	COUNT_BEGIN;
+
 	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS)
 		return observer;
-	return render_interpolation_direct_camera(local_player_index,
+	result = render_interpolation_direct_camera(local_player_index,
 		render_interpolation_blended_camera(local_player_index, observer));
+	COUNT_END(camera_us);
+	return result;
 }
 
 /* between two of the observer's results: the position, the axes (up kept
@@ -830,6 +991,19 @@ static struct observer_result const *render_interpolation_blended_camera(
 		camera->has_previous = camera->valid;
 		camera->previous = camera->latest;
 		camera->latest = *observer;
+#ifdef HALO_DC_TICK_15HZ_PROXY
+		/* port: (--tick-15hz-proxy) the observer a tick past the snapshot's
+		(the even tick after it has run too): where it was at the snapshot,
+		as nearly as a steady move from the last one (two ticks before the
+		snapshot) tells */
+		if (camera->has_previous && camera->tick == interpolation_tick - 1 && (game_time_get() & 1) &&
+			!observer_cut(&camera->previous, &camera->latest))
+		{
+			struct observer_result now = camera->latest;
+
+			observer_blend(&camera->previous, &now, 2.0f / 3.0f, &camera->latest);
+		}
+#endif
 		/* Several ticks since the last snapshot (a long frame): the objects
 		are drawn between the last two ticks, so the camera's previous is
 		where it was a tick ago, as nearly as a steady move from the last
@@ -870,7 +1044,26 @@ static struct observer_result const *render_interpolation_blended_camera(
 /* The first-person weapon and hands are posed in world space from the drawn
 camera each frame, from animation state that changes once a tick: blend the
 pose relative to the camera. */
+static void render_interpolation_first_person_blend(
+	short local_player_index,
+	real_matrix4x3 *node_matrices,
+	short node_count,
+	struct render_camera const *camera);
+
 void render_interpolation_first_person(
+	short local_player_index,
+	real_matrix4x3 *node_matrices,
+	short node_count,
+	struct render_camera const *camera)
+{
+	COUNT_BEGIN;
+
+	render_interpolation_first_person_blend(local_player_index, node_matrices, node_count, camera);
+	COUNT_ADD(first_person_nodes, interpolation_rendering ? node_count : 0);
+	COUNT_END(first_person_us);
+}
+
+static void render_interpolation_first_person_blend(
 	short local_player_index,
 	real_matrix4x3 *node_matrices,
 	short node_count,
@@ -883,13 +1076,35 @@ void render_interpolation_first_person(
 	struct interpolation_rotation latest_rotations[MAXIMUM_INTERPOLATED_NODES];
 	short node_index;
 
+#if defined(HALO_DC_ONE_PROGRAM)
+	if (interpolation_rendering && local_player_index >= INTERPOLATED_FIRST_PERSONS &&
+		local_player_index < MAXIMUM_LOCAL_PLAYERS && !interpolated_first_person_more)
+	{
+		short count = local_player_count() - INTERPOLATED_FIRST_PERSONS;
+
+		if (count > 0)
+		{
+			interpolated_first_person_more = calloc((size_t)count, sizeof(*interpolated_first_person_more));
+			interpolated_first_person_more_count = interpolated_first_person_more ? count : 0;
+		}
+	}
+	if (!interpolation_rendering || local_player_index < 0 ||
+		local_player_index >= INTERPOLATED_FIRST_PERSONS + interpolated_first_person_more_count ||
+		node_count <= 0 || node_count > MAXIMUM_INTERPOLATED_NODES)
+	{
+		return;
+	}
+	first_person = local_player_index < INTERPOLATED_FIRST_PERSONS ? &interpolated_first_person[local_player_index] :
+		&interpolated_first_person_more[local_player_index - INTERPOLATED_FIRST_PERSONS];
+#else
 	if (!interpolation_rendering ||
-		local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS ||
+		local_player_index < 0 || local_player_index >= INTERPOLATED_FIRST_PERSONS || /* port: (MAXIMUM_LOCAL_PLAYERS) */
 		node_count <= 0 || node_count > MAXIMUM_INTERPOLATED_NODES)
 	{
 		return;
 	}
 	first_person = &interpolated_first_person[local_player_index];
+#endif
 	matrix4x3_from_point_and_vectors(&camera_matrix, &camera->position, &camera->forward, &camera->up);
 	matrix4x3_inverse(&camera_matrix, &inverse_camera);
 	if (first_person->tick != interpolation_tick)
@@ -948,6 +1163,12 @@ real render_interpolation_game_time_sec(long ticks)
 
 	if (!interpolation_rendering)
 		return (real)ticks * (1.0f / TICKS_PER_SECOND);
+#ifdef HALO_DC_TICK_15HZ_PROXY
+	/* port: (--tick-15hz-proxy) the snapshot's time (an even clock) less a
+	15 Hz tick, and the fraction of one */
+	time = ((real)(ticks - (ticks & 1)) - 2.0f + 2.0f * interpolation_fraction) * (1.0f / TICKS_PER_SECOND);
+#else
 	time = ((real)ticks - 1.0f + interpolation_fraction) * (1.0f / TICKS_PER_SECOND);
+#endif
 	return time > 0.0f ? time : 0.0f;
 }

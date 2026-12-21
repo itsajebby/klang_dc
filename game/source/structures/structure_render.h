@@ -58,6 +58,12 @@ void structure_render_shadow(
 	real_rectangle3d const *bounding_box,
 	short bounding_surface_count,
 	real_plane3d const *bounding_surfaces);
+#ifdef HALO_DREAMCAST
+/* port: the views' run record freed with the map (structure_render.c,
+--structure-sweeps; dc_native_materials_close) */
+void structure_render_sweeps_forget(
+	void);
+#endif
 
 /* ---------- globals */
 

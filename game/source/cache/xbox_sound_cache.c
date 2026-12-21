@@ -108,6 +108,9 @@ symbols in this file:
 #include "tag_files/tag_files.h"
 
 #include <xtl.h>
+#ifdef HALO_DREAMCAST
+#include <stdio.h>
+#endif
 
 /* ---------- constants */
 
@@ -198,6 +201,11 @@ static void sound_cache_delete_block_proc(
 	long block_index);
 static struct xbox_cache_sound_datum *sound_cache_sound_get_cache_sound(
 	struct sound_permutation *sound);
+#ifdef HALO_DREAMCAST
+static void sound_cache_report_load(
+	struct sound_permutation const *sound,
+	boolean blown);
+#endif
 
 /* ---------- globals */
 
@@ -554,6 +562,149 @@ static const char *cache_block_get_sound_permutation_name(
 	return xbox_sound_cache_globals.debug_block_name;
 }
 
+#ifdef HALO_DREAMCAST
+/* port: what a load found, said when the cache is blown and when the most
+pages held at once (the blocks playing or still loading, and those asked for
+in this tick, which the lruv cache does not evict) grows by 4 pages: the
+sound cache's size is set from it (an internal note) */
+static void sound_cache_report_load(
+	struct sound_permutation const *sound,
+	boolean blown)
+{
+	static long loads, blows, loaded_bytes, high_water;
+	byte page_usage[SOUND_CACHE_PAGE_COUNT];
+	long page_index, pinned = 0, used = 0, playing = 0;
+	struct data_iterator iterator;
+	struct xbox_cache_sound_datum *cache_sound;
+
+	loads++;
+	loaded_bytes += sound->samples.size;
+	lruv_cache_get_page_usage(xbox_sound_cache_globals.cache, page_usage);
+	for (page_index = 0; page_index < SOUND_CACHE_PAGE_COUNT; page_index++)
+	{
+		if (page_usage[page_index] & 1)
+			used++;
+		if (page_usage[page_index] & (8 | 2))
+			pinned++;
+	}
+	data_iterator_new(&iterator, xbox_sound_cache_globals.cache_sounds);
+	while ((cache_sound = data_iterator_next(&iterator)) != NULL)
+	{
+		if (cache_sound->software_reference_count || cache_sound->hardware_reference_count)
+			playing++;
+	}
+	if (blown)
+		blows++;
+	if (blown || pinned >= high_water + 4)
+	{
+		if (pinned > high_water)
+			high_water = pinned;
+		printf("halo: sound cache %s: %ld bytes asked for (%ld loads, %ld KB loaded, %ld blown): %ld of %d pages used, %ld held (most %ld, %ld KB), %ld sounds playing\n",
+			blown ? "BLOWN" : "held more",
+			(long)sound->samples.size, loads, loaded_bytes / 1024, blows, used, (int)SOUND_CACHE_PAGE_COUNT,
+			pinned, high_water, high_water * 4, playing);
+	}
+
+	return;
+}
+#endif
+
+#ifdef HALO_DC_PROBE_SR
+/* port: PROBE (phase SR, --probe-define HALO_DC_PROBE_SR; never in a shipping build): every load into the sound cache,
+by permutation (its count, bytes, the first and last frame), and the cache's pages in use at each load; told once at the
+bench's end (dc_bench.c calls halo_dc_sr_report). an internal note, SR */
+#define SR_ROWS 2048
+#define SR_FROM 300 /* (frames: the fight's warm-up over) */
+extern volatile unsigned long halo_dc_frames_presented; /* (dc_bench.c) */
+static struct sr_row
+{
+	struct sound_permutation const *sound;
+	long tag, size;
+	unsigned long loads, loads_window, first, last;
+} sr_rows[SR_ROWS];
+static long sr_row_count, sr_full;
+static unsigned long sr_loads, sr_bytes, sr_loads_window, sr_bytes_window, sr_blown, sr_frame_first;
+
+static void sr_load(struct sound_permutation const *sound, boolean blown)
+{
+	unsigned long frame = halo_dc_frames_presented;
+	long index;
+
+	if (blown)
+	{
+		sr_blown++;
+		return;
+	}
+	sr_loads++;
+	sr_bytes += (unsigned long)sound->samples.size;
+	if (frame >= SR_FROM)
+	{
+		if (!sr_frame_first)
+			sr_frame_first = frame;
+		sr_loads_window++;
+		sr_bytes_window += (unsigned long)sound->samples.size;
+	}
+	for (index = 0; index < sr_row_count && sr_rows[index].sound != sound; index++)
+		;
+	if (index == sr_row_count)
+	{
+		if (sr_row_count == SR_ROWS)
+		{
+			sr_full++;
+			return;
+		}
+		sr_rows[index].sound = sound;
+		sr_rows[index].tag = sound->cache_tag_index;
+		sr_rows[index].size = sound->samples.size;
+		sr_rows[index].first = frame;
+		sr_row_count++;
+	}
+	sr_rows[index].loads++;
+	if (frame >= SR_FROM)
+		sr_rows[index].loads_window++;
+	sr_rows[index].last = frame;
+}
+
+void halo_dc_sr_report(void)
+{
+	static boolean told;
+	unsigned long frame = halo_dc_frames_presented, unique = 0, unique_bytes = 0, window_unique = 0,
+		window_unique_bytes = 0, once = 0, once_bytes = 0;
+	long index;
+
+	if (told)
+		return;
+	told = TRUE;
+	for (index = 0; index < sr_row_count; index++)
+	{
+		unique++;
+		unique_bytes += (unsigned long)sr_rows[index].size;
+		if (sr_rows[index].loads_window)
+		{
+			window_unique++;
+			window_unique_bytes += (unsigned long)sr_rows[index].size;
+		}
+		if (sr_rows[index].loads == 1)
+		{
+			once++;
+			once_bytes += (unsigned long)sr_rows[index].size;
+		}
+	}
+	printf("sr: frame=%lu loads=%lu kb=%lu blown=%lu unique=%lu unique_kb=%lu once=%lu once_kb=%lu window_from=%lu "
+		"window_loads=%lu window_kb=%lu window_unique=%lu window_unique_kb=%lu rows_full=%ld cache_kb=%d\n", frame,
+		sr_loads, sr_bytes / 1024, sr_blown, unique, unique_bytes / 1024, once, once_bytes / 1024, sr_frame_first,
+		sr_loads_window, sr_bytes_window / 1024, window_unique, window_unique_bytes / 1024, sr_full,
+		(int)(SOUND_CACHE_PAGE_COUNT * 4));
+	/* (each permutation loaded: tag, its pointer, bytes, loads (all, in the window), first and last frame, name) */
+	for (index = 0; index < sr_row_count; index++)
+		printf("srp: tag=%lx p=%lx bytes=%ld loads=%lu window=%lu first=%lu last=%lu name=%.32s tag_name=%s\n",
+			(unsigned long)sr_rows[index].tag, (unsigned long)sr_rows[index].sound, sr_rows[index].size,
+			sr_rows[index].loads, sr_rows[index].loads_window, sr_rows[index].first, sr_rows[index].last,
+			sr_rows[index].sound->name, tag_get_name(sr_rows[index].tag));
+	printf("sr: told\n");
+}
+#endif
+
 static void sound_cache_start_loading_sound(
 	struct sound_permutation *sound)
 {
@@ -606,6 +757,12 @@ static void sound_cache_start_loading_sound(
 		sound->cache_block_index = cache_block_index;
 		sound->cache_base_address = (unsigned long)cache_address;
 		cache_sound->sound = sound;
+#ifdef HALO_DREAMCAST
+		sound_cache_report_load(sound, FALSE);
+#endif
+#ifdef HALO_DC_PROBE_SR
+		sr_load(sound, FALSE);
+#endif
 		/* port: or, the sound of a tag file played over the map's, from
 		memory, at once (port/linux/game/loose_sounds.c) */
 		{
@@ -627,7 +784,16 @@ static void sound_cache_start_loading_sound(
 			}
 		}
 	}
-	else if (
+#ifdef HALO_DREAMCAST
+	else
+	{
+		sound_cache_report_load(sound, TRUE);
+#ifdef HALO_DC_PROBE_SR
+		sr_load(sound, TRUE);
+#endif
+	}
+#endif
+	if (cache_block_index == NONE &&
 		system_milliseconds() -
 			xbox_sound_cache_globals.last_allocation_failure_time > 10000)
 	{
@@ -662,6 +828,27 @@ static void sound_cache_start_loading_sound(
 	return;
 }
 
+#ifdef HALO_DREAMCAST
+/* port: phase SD: the sound loads whose read failed, since boot (the bench line's sound_loads_failed; with
+--no-sound-load-check, the requests that found one) */
+unsigned long halo_dc_sound_loads_failed;
+#endif
+
+#ifdef HALO_DC_PROBE_N150
+/* port: PROBE (phase N150): _sound_cache_sound_request's time and calls, inclusive (dc_bench.c's hitch, slot 22) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+boolean _sound_cache_sound_request_untimed(struct sound_permutation *sound, boolean block, boolean load, boolean reference);
+boolean _sound_cache_sound_request(struct sound_permutation *sound, boolean block, boolean load, boolean reference)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(22);
+	boolean probe_r = _sound_cache_sound_request_untimed(sound, block, load, reference);
+
+	halo_dc_probe_part_end(22, probe_t);
+	return probe_r;
+}
+#define _sound_cache_sound_request _sound_cache_sound_request_untimed
+#endif
 boolean _sound_cache_sound_request(
 	struct sound_permutation *sound,
 	boolean block,
@@ -700,6 +887,31 @@ boolean _sound_cache_sound_request(
 			struct xbox_cache_sound_datum *cache_sound = datum_get(
 				xbox_sound_cache_globals.cache_sounds,
 				sound->cache_block_index);
+#ifdef HALO_DREAMCAST
+			/* port: phase SD (an internal note; build.py --no-sound-load-check bisects): a
+			load whose read failed (cache_file_read's flag _cache_file_read_failed, not FALSE) is not loaded: its
+			block is let go and the sound not played now, so the next request loads it again. Taken as loaded, its
+			pages held whatever was in them (another sound's), played and decoded as this one: static */
+			if (cache_sound->loaded == _cache_file_read_failed)
+			{
+				extern unsigned long halo_dc_sound_loads_failed;
+
+				halo_dc_sound_loads_failed++;
+#ifndef HALO_DC_PERF_HEADLESS
+				if (halo_dc_sound_loads_failed <= 8 || (halo_dc_sound_loads_failed & 63) == 0)
+					printf("halo: sound cache: a load of %.32s failed (%lu failed): let go, loaded again when next asked for\n",
+						sound->name, halo_dc_sound_loads_failed);
+#endif
+#ifndef HALO_DC_SOUND_LOAD_UNCHECKED
+				cache_sound->software_reference_count = 0;
+				cache_sound->hardware_reference_count = 0;
+				lruv_block_delete(
+					xbox_sound_cache_globals.cache,
+					sound->cache_block_index);
+				break;
+#endif
+			}
+#endif
 			if (cache_sound->loaded)
 			{
 				if (!cache_sound->initialized)
@@ -738,6 +950,9 @@ boolean _sound_cache_sound_request(
 
 	return result;
 }
+#ifdef HALO_DC_PROBE_N150
+#undef _sound_cache_sound_request
+#endif
 
 static void render_inverse_transform_screen_point(
 	real_point2d const *screen_position,

@@ -1407,6 +1407,18 @@ static void object_damage_body(
 	return;
 }
 
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+/* port: PROBE (phase N166, dc_bench.h's kinds): object_cause_damage's time charged to its purpose, inclusive */
+#include "dc_bench.h"
+void object_cause_damage_n166(struct damage_data *damage, long object_index, short node_index, short region_index, short material_index, real_vector3d const *object_normal);
+void object_cause_damage(struct damage_data *damage, long object_index, short node_index, short region_index, short material_index, real_vector3d const *object_normal)
+{
+	int n166_kind = dc_kind_enter(DC_KIND_P_DAMAGE);
+	object_cause_damage_n166(damage, object_index, node_index, region_index, material_index, object_normal);
+	dc_kind_leave(n166_kind);
+}
+#define object_cause_damage object_cause_damage_n166
+#endif
 void object_cause_damage(
 	struct damage_data *damage,
 	long object_index,
@@ -1925,7 +1937,22 @@ void object_cause_damage(
 
 	return;
 }
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+#undef object_cause_damage
+#endif
 
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+/* port: PROBE (phase N166, dc_bench.h's kinds): area_of_effect_cause_damage's time charged to its purpose, inclusive */
+#include "dc_bench.h"
+void area_of_effect_cause_damage_n166(struct damage_data *damage, long unused_object_index);
+void area_of_effect_cause_damage(struct damage_data *damage, long unused_object_index)
+{
+	int n166_kind = dc_kind_enter(DC_KIND_P_DAMAGE);
+	area_of_effect_cause_damage_n166(damage, unused_object_index);
+	dc_kind_leave(n166_kind);
+}
+#define area_of_effect_cause_damage area_of_effect_cause_damage_n166
+#endif
 void area_of_effect_cause_damage(
 	struct damage_data *damage,
 	long unused_object_index)
@@ -1961,6 +1988,9 @@ void area_of_effect_cause_damage(
 	breakable_surface_damage_area_of_effect(damage);
 	return;
 }
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+#undef area_of_effect_cause_damage
+#endif
 
 void object_damage_update(
 	long object_index)

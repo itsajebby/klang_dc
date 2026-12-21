@@ -1161,12 +1161,31 @@ static void input_flush_rumble(
 	return;
 }
 
+/* port: the platform's log (port/linux/src/xbox_kernel.c), for the failed wait below */
+void platform_log(const char *format, ...);
+
 static DWORD WINAPI input_keyboard_thread(
 	void *context)
 {
 	for (;;)
 	{
-		WaitForSingleObject(input_globals.update_event_handle, INFINITE);
+		/* port: phase CLB (2026-11-26): a wait that fails returns at once, and this thread, at the game thread's
+		priority, then spins and takes half of the processor: the console's "climb", every line of a frame twice as
+		long. It happened when the update event's handle no longer read as a handle (memory written over: see
+		an internal note). A failed wait is said once and slept a tick instead, so the rumble is
+		still flushed at the tick's rate */
+		if (WaitForSingleObject(input_globals.update_event_handle, INFINITE) != WAIT_OBJECT_0)
+		{
+			static boolean said = FALSE;
+
+			if (!said)
+			{
+				said = TRUE;
+				platform_log("input: the update event's wait failed (handle %p, error %lu): the input thread sleeps "
+					"a tick a loop", input_globals.update_event_handle, (unsigned long)GetLastError());
+			}
+			Sleep(33);
+		}
 		acquire_input_mutex();
 		input_flush_rumble();
 		release_input_mutex();

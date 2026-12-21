@@ -30,6 +30,11 @@ struct render_mirror
 extern boolean structures_use_pvs_for_vs;
 extern boolean debug_portals;
 
+#ifdef HALO_DREAMCAST
+/* port: phase N24 (dc_visibility.c's portals left to the C) */
+short structure_visibility_portal_bounds(short portal_index, boolean direction, real *bounds);
+#endif
+
 /* ---------- prototypes/STRUCTURE_VISIBILITY.C */
 
 void debug_pvs(
@@ -44,6 +49,14 @@ short structure_visibility_find_objects(
 	void (*get_bounding_sphere)(long object_index, real_point3d *center, real *radius),
 	boolean (*unmarked)(long object_index),
 	boolean (*mark)(long object_index));
+#if defined(HALO_DC_OBJECTS_WALKED_ONCE) || defined(HALO_DC_SMALL_WINS_20_AB)
+/* port: the next structure_visibility_find_objects walks this partition's
+lists (its functions are the partition's): they may be kept for the
+frame's other views (build.py --objects-walked-once) */
+struct cluster_partition;
+void structure_visibility_find_objects_kept(
+	const struct cluster_partition *partition);
+#endif
 boolean structure_visibility_find_mirror(
 	struct render_camera const *camera,
 	struct render_frustum const *frustum,
@@ -60,5 +73,10 @@ short structure_visibility_build_surfaces(
 	short const *cluster_indices);
 void structure_visibility_compute(
 	void);
+#ifdef HALO_DC_FAR_VERSIONS
+/* port: (phase BAE) a shadow's surfaces with the view's far versions in place of what they replace */
+long structure_far_versions_shadow(long *surface_indices, long surface_count, long maximum_count,
+	real_rectangle3d const *bounding_box);
+#endif
 
 #endif /* __STRUCTURE_VISIBILITY_H */

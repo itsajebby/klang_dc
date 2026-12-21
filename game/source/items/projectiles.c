@@ -115,6 +115,9 @@ symbols in this file:
 /* ---------- headers */
 
 #include "cseries.h"
+#ifdef HALO_DC_PROBE_DBP
+#include <stdio.h>
+#endif
 #include "projectiles.h"
 
 #include "projectiles_callbacks.h"
@@ -662,6 +665,21 @@ void projectile_accelerate(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): projectile_update's time, inclusive (dc_bench.c's hitch, slot 2) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static boolean projectile_update_untimed(long projectile_index);
+boolean projectile_update(long projectile_index)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(2);
+	boolean probe_r = projectile_update_untimed(projectile_index);
+
+	halo_dc_probe_part_end(2, probe_t);
+	return probe_r;
+}
+#define projectile_update projectile_update_untimed
+#endif
 boolean projectile_update(
 	long projectile_index)
 {
@@ -1104,6 +1122,9 @@ boolean projectile_update(
 
 	return TRUE;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef projectile_update
+#endif
 
 /* ---------- private code */
 
@@ -1271,6 +1292,79 @@ static void projectile_effect_new(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_DBP
+/* PROBE (phase DBP): every projectile line that hits no object tested again against each biped's own collision
+model (its node BSPs at its matrices now), with no sphere or cache before it: a line that crosses a body the game
+scored a miss is told */
+#include "physics/collision_bsp.h"
+#include "physics/collision_models.h"
+#if defined(HALO_DC_BOUNDS_FIRST) || defined(HALO_DC_BOUNDS_FIRST_AB)
+boolean object_bounds_cache_missed_by_vector(long object_index, real_point3d const *point, real_vector3d const *vector);
+#endif
+static boolean projectile_collision_test_line_inner(long projectile_index, real_point3d const *new_position,
+	struct collision_result *collision);
+static boolean projectile_collision_test_line(
+	long projectile_index,
+	real_point3d const *new_position,
+	struct collision_result *collision)
+{
+	static unsigned long lines, near_lines, crossed;
+	struct projectile_datum *projectile = projectile_get(projectile_index);
+	real_point3d p0 = projectile->object.position;
+	boolean hit = projectile_collision_test_line_inner(projectile_index, new_position, collision);
+	real end_t = hit ? collision->t : 1.0f;
+	real_vector3d vector;
+	struct object_iterator iterator;
+	struct object_datum *object;
+
+	if (hit && collision->type == _collision_result_object)
+		return hit;
+	lines++;
+	vector_from_points3d(&p0, new_position, &vector);
+	object_iterator_new(&iterator, _object_mask_biped, 0);
+	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		long object_index = iterator.index;
+		struct collision_model_instance instance;
+		struct collision_model_test_vector_result result;
+		boolean sphere = fast_vector_intersects_sphere(&p0, &vector, &object->object.bounding_sphere_center,
+			object->object.bounding_sphere_radius);
+		boolean cache_missed = FALSE;
+
+		if (object_index == projectile->projectile.ignore_object_index)
+			continue;
+#if defined(HALO_DC_BOUNDS_FIRST) || defined(HALO_DC_BOUNDS_FIRST_AB)
+		cache_missed = object_bounds_cache_missed_by_vector(object_index, &p0, &vector);
+#endif
+		if (sphere)
+			near_lines++;
+		if (collision_model_instance_new(&instance, object_index) &&
+			collision_model_test_vector(&instance, FLAG(_collision_test_front_facing_surfaces_bit) |
+				FLAG(_collision_test_ignore_invisible_surfaces_bit), &p0, &vector, &result) &&
+			result.bsp_result.t < end_t)
+		{
+			crossed++;
+			if (crossed <= 200)
+				printf("halo: dbp: line crosses a body: tick %ld biped %08lx t %.3f (scored %s at %.3f) sphere %d "
+					"cache missed %d invisible %d dead %d node %d from %.2f %.2f %.2f to %.2f %.2f %.2f "
+					"centre %.2f %.2f %.2f r %.2f position %.2f %.2f %.2f\n", (long)game_time_get(),
+					(unsigned long)object_index, result.bsp_result.t,
+					hit ? (collision->type == _collision_result_structure ? "structure" : "other") : "nothing",
+					end_t, (int)sphere, (int)cache_missed,
+					(int)TEST_FLAG(object->object.flags, _object_invisible_bit),
+					(int)TEST_FLAG(object->object.damage_flags, _object_dead_bit), (int)result.node_index,
+					p0.x, p0.y, p0.z, new_position->x, new_position->y, new_position->z,
+					object->object.bounding_sphere_center.x, object->object.bounding_sphere_center.y,
+					object->object.bounding_sphere_center.z, object->object.bounding_sphere_radius,
+					object->object.position.x, object->object.position.y, object->object.position.z);
+		}
+	}
+	if (!(lines % 50))
+		printf("halo: dbp: lines %lu, through a biped's sphere %lu, crossing a body %lu\n", lines, near_lines, crossed);
+	return hit;
+}
+#define projectile_collision_test_line projectile_collision_test_line_inner
+#endif
 static boolean projectile_collision_test_line(
 	long projectile_index,
 	real_point3d const *new_position,
@@ -1334,6 +1428,24 @@ static boolean projectile_collision_test_line(
 	}
 }
 
+#ifdef HALO_DC_PROBE_DBP
+#undef projectile_collision_test_line
+#endif
+
+#ifdef HALO_DC_PROBE_N150
+/* port: PROBE (phase N150): projectile_detonate's time and calls, inclusive (dc_bench.c's hitch, slot 21) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void projectile_detonate_untimed(long projectile_index, boolean first_collision, real time_left);
+static void projectile_detonate(long projectile_index, boolean first_collision, real time_left)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(21);
+
+	projectile_detonate_untimed(projectile_index, first_collision, time_left);
+	halo_dc_probe_part_end(21, probe_t);
+}
+#define projectile_detonate projectile_detonate_untimed
+#endif
 static void projectile_detonate(
 	long projectile_index,
 	boolean first_collision,
@@ -1473,6 +1585,9 @@ static void projectile_detonate(
 				struct projectile_material_response_definition) :
 			&default_projectile_material_response;
 
+#ifdef IMPACT_DECALS_CUT_BUILT
+		effect_new_no_decals = !effect_material_is_body(projectile->projectile.hit_material_type);
+#endif
 		effect_new_unattached_from_markers(
 			material_response->detonation_effect.index,
 			projectile->object.owner_object_index,
@@ -1486,6 +1601,9 @@ static void projectile_detonate(
 			NULL,
 			NULL,
 			TRUE);
+#ifdef IMPACT_DECALS_CUT_BUILT
+		effect_new_no_decals = FALSE;
+#endif
 	}
 
 	ai_handle_spatial_effect(
@@ -1497,7 +1615,24 @@ static void projectile_detonate(
 
 	return;
 }
+#ifdef HALO_DC_PROBE_N150
+#undef projectile_detonate
+#endif
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): projectile_collision's time, inclusive (dc_bench.c's hitch, slot 3) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void projectile_collision_untimed(long projectile_index, struct collision_result *collision, real_point3d *new_position, real_vector3d *new_velocity, real time_left);
+static void projectile_collision(long projectile_index, struct collision_result *collision, real_point3d *new_position, real_vector3d *new_velocity, real time_left)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(3);
+
+	projectile_collision_untimed(projectile_index, collision, new_position, new_velocity, time_left);
+	halo_dc_probe_part_end(3, probe_t);
+}
+#define projectile_collision projectile_collision_untimed
+#endif
 static void projectile_collision(
 	long projectile_index,
 	struct collision_result *collision,
@@ -1613,6 +1748,17 @@ static void projectile_collision(
 		effect_definition_index = material_response->default_effect.index;
 	}
 
+#ifdef HALO_DC_PROBE_DBP
+	{
+		static int said;
+
+		if (collision->type == _collision_result_object && said++ < 300)
+			printf("halo: dbp: hit object %08lx type %d material %d (collision's %d) response %d effect %s\n",
+				(unsigned long)collision->object_index, (int)object_get(collision->object_index)->object.type,
+				(int)material_type, (int)collision->material_type, (int)response,
+				effect_definition_index != NONE ? tag_get_name(effect_definition_index) : "none");
+	}
+#endif
 	if (collision->type == _collision_result_structure &&
 		TEST_FLAG(collision->flags, _collision_surface_breakable_bit))
 	{
@@ -1756,6 +1902,10 @@ static void projectile_collision(
 		for (marker_index = 0; marker_index < NUMBER_OF_EFFECT_MARKERS; marker_index++)
 			marker_points[marker_index] = collision->point;
 
+#ifdef IMPACT_DECALS_CUT_BUILT
+		/* port: (phase BH, effects.c) a hit on a body keeps its effects' decals (the blood); on any other material they are not made */
+		effect_new_no_decals = !effect_material_is_body(material_type);
+#endif
 		if (impact_velocity > 1.0f / 120.0f)
 		{
 			projectile_effect_new(
@@ -1781,6 +1931,9 @@ static void projectile_collision(
 				effect_scale,
 				material_effect_scale);
 		}
+#ifdef IMPACT_DECALS_CUT_BUILT
+		effect_new_no_decals = FALSE;
+#endif
 	}
 
 	switch (response)
@@ -1856,6 +2009,9 @@ static void projectile_collision(
 
 	return;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef projectile_collision
+#endif
 
 real projectile_get_ballistic_acceleration(
 	struct projectile_definition const *definition)

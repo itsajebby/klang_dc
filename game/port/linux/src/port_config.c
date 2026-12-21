@@ -342,6 +342,48 @@ static const struct config_setting config_settings[] =
 		"Comma-separated IPv4 addresses system link sends its announcements to\n"
 		"instead of the local network's broadcast address (for VPNs); empty for\n"
 		"the local network." },
+	/* port: phase R2 (2026-11-15): the Dreamcast's online server (dreamcast/src/dc_kos_sockets.c) */
+	{ "network.live_server", _config_string, "\"\"", "HALO_NET_LIVE_SERVER", _environment_value, _platform_all,
+		"Dreamcast Live's lobby and relay server, \"A.B.C.D\" or \"A.B.C.D:PORT\" (numeric;\n"
+		"port 5155 when none is given): the Dreamcast disc's network.txt sets it." },
+	/* port: task SPP (2026-12-01): PPP over the Dreamcast's serial port (dreamcast/src/dc_serial_ppp.c,
+	an internal note; a --serial-ppp build) */
+	{ "network.serial_ppp", _config_integer, "0", "HALO_NET_SERIAL_PPP", _environment_value, _platform_all,
+		"The Dreamcast's way into the network: PPP over the serial port at this bit rate (115200 to 1562500;\n"
+		"the SCIF takes the nearest it has), the adapters not probed; 0 the broadband adapter or W5500." },
+	{ "network.serial_ppp_probe", _config_integer, "1", "HALO_NET_SERIAL_PPP_PROBE", _environment_value, _platform_all,
+		"1: with no broadband adapter and no W5500 answering, the Dreamcast asks the serial port for PPP at the\n"
+		"likely rates (1,562,500, 115,200, 230,400, 781,250), under 2 s; 0 never (a rate in network.serial_ppp\n"
+		"is used without it)." },
+	{ "network.serial_ppp_flow", _config_integer, "0", "HALO_NET_SERIAL_PPP_FLOW", _environment_value, _platform_all,
+		"1: the serial port's PPP uses RTS/CTS flow control (a cable that wires them); 0 none." },
+	{ "network.serial_ppp_tries", _config_integer, "3", "HALO_NET_SERIAL_PPP_TRIES", _environment_value, _platform_all,
+		"The serial port's PPP asks the far side this many times, 3 s apart, before it says no answer." },
+	{ "debug.serial_ppp_log", _config_integer, "0", "HALO_SERIAL_PPP_LOG", _environment_value, _platform_all,
+		"1: the game's serial log goes on between the serial port's PPP frames (Flycast's test, read by\n"
+		"dreamcast/tools/serial_ppp_peer.py); 0 the log stays off the port while PPP has it." },
+	/* port: phase LUI (2026-11-30): the screens' pictures */
+	{ "debug.live_test_games", _config_integer, "0", "HALO_LIVE_TEST_GAMES", _environment_value, _platform_all,
+		"A test build's Dreamcast Live list shows this many stand-in games (up to 7) after the\n"
+		"real ones, for the screens' pictures; they cannot be joined. 0 none." },
+	{ "debug.live_test_lobby", _config_integer, "0", "HALO_LIVE_TEST_LOBBY", _environment_value, _platform_all,
+		"A test build's Dreamcast Live lobby draws this many stand-in players (up to 7) after the\n"
+		"real ones, as a joiner's view, for the screens' pictures. 0 none." },
+	{ "debug.live_test_lobby_countdown", _config_integer, "0", "HALO_LIVE_TEST_LOBBY_COUNTDOWN", _environment_value,
+		_platform_all,
+		"With debug.live_test_lobby: a stand-in 30 s countdown this many seconds after the lobby\n"
+		"opened. 0 none." },
+	{ "debug.live_test_lobby_as_host", _config_integer, "0", "HALO_LIVE_TEST_LOBBY_AS_HOST", _environment_value,
+		_platform_all,
+		"With debug.live_test_lobby: the lobby drawn as the host's (its stand-ins joiners; the\n"
+		"host's selection and kick), not as a joiner's of NightOwl's game. 0 a joiner's." },
+	{ "debug.network_test_kick", _config_real, "0", "HALO_NETWORK_TEST_KICK", _environment_value, _platform_all,
+		"Dreamcast Live, a network test's host: the first other console's player is kicked\n"
+		"(as the lobby's kick box does) this many seconds after it joined, once. 0 never." },
+	{ "debug.live_lobby_local_shade", _config_integer, "0", "HALO_LIVE_LOBBY_LOCAL_SHADE", _environment_value,
+		_platform_all,
+		"Dreamcast Live's lobby: the other consoles' players' text at this percent of the list's\n"
+		"text colour, for the screens' pictures (1-100). 0 the build's own." },
 	{ "network.online", _config_boolean, "true", "HALO_NET_ONLINE", _environment_value, _platform_all,
 		"Internet play: hosting makes an invite link (logged, and put on the\n"
 		"clipboard) that lets whoever has it join over the internet; opening a\n"
@@ -487,6 +529,54 @@ static const struct config_setting config_settings[] =
 	{ "debug.network_test_score", _config_integer, "0", "HALO_NETWORK_TEST_SCORE", _environment_value, _platform_all,
 		"The score an automated test host's game type plays to (a short game, to\n"
 		"test the next); 0 the game type's own." },
+	/* port: LAN M2 (2026-11-13): a host waiting for a second machine's player,
+	and the network disc's TCP test (dreamcast/src/dc_kos_sockets.c) */
+	{ "debug.network_test_players", _config_integer, "0", "HALO_NETWORK_TEST_PLAYERS", _environment_value,
+		_platform_all,
+		"An automated test host's game starts only once its lobby has this many\n"
+		"players (and network_test_start seconds have passed); 0 or 1 does not wait." },
+	{ "debug.net_tcp_echo", _config_string, "\"\"", "HALO_NET_TCP_ECHO", _environment_value, _platform_all,
+		"The Dreamcast network disc's TCP test: \"ADDRESS:PORT\" of an echo server\n"
+		"(dreamcast/tools/tcp_echo_server.py) a stream is timed against; empty none." },
+	{ "debug.net_tcp_loss", _config_integer, "0", "HALO_NET_TCP_LOSS", _environment_value, _platform_all,
+		"The Dreamcast network disc drops one outgoing TCP frame in this many, at\n"
+		"random, a lossy line for the TCP test; 0 none." },
+	/* port: LAN M3 (2026-11-18, --w5500-poll builds): the W5500 A/B in one program */
+	{ "debug.w5500_ab", _config_integer, "0", "HALO_W5500_AB", _environment_value, _platform_all,
+		"A --w5500-poll build alternates KOS's receive thread and the game's poll, this many net lines a\n"
+		"window (thread, poll, thread, poll, thread); 0 polls throughout." },
+	/* port: LAN M3 (2026-11-19): the A/B of the early W5500 init (the pick's pause) */
+	{ "debug.w5500_cold", _config_integer, "0", "HALO_W5500_COLD", _environment_value, _platform_all,
+		"1: the W5500 is not initialised at the menus (the pick's net_init does it: the pre-fix pause, for the A/B)." },
+	{ "debug.net_tcp_burst", _config_integer, "0", "HALO_NET_TCP_BURST", _environment_value, _platform_all,
+		"The Dreamcast network disc's TCP test also sends a burst of this many bytes\n"
+		"every 5 seconds (a late joiner's objects at once); 0 none." },
+	{ "debug.net_tcp_delay", _config_integer, "40000", "HALO_NET_TCP_DELAY", _environment_value, _platform_all,
+		"The Dreamcast network disc's TCP test connects this many ms after the\n"
+		"network starts (40 s: after the hosted map's load); 0 at once, its stream\n"
+		"across the load." },
+	/* port: phase KST (2026-11-15): the TCP test's forced trigger (net-lean.patch's halo_tcp_test_cut) */
+	{ "debug.net_tcp_cut", _config_integer, "0", "HALO_NET_TCP_CUT", _environment_value, _platform_all,
+		"The Dreamcast network disc's TCP test: KOS takes every Nth in-order segment\n"
+		"of its stream as if its window ended halfway through it; 0 none." },
+	/* port: the Dreamcast's one program (phase OP1, dreamcast/src/dc_one_program.c,
+	network_test.c): its tests of the modes */
+	{ "debug.one_program_switches", _config_integer, "0", "HALO_ONE_PROGRAM_SWITCHES", _environment_value,
+		_platform_all,
+		"The Dreamcast one program's mode test: an automated test host's games alternate\n"
+		"System Link and split screen, back to the main menu between, this many times; 0 none." },
+	{ "debug.one_program_split_players", _config_integer, "1", "HALO_ONE_PROGRAM_SPLIT_PLAYERS",
+		_environment_value, _platform_all,
+		"The local players (views) of the mode test's split screen games, 1 to 4." },
+	{ "debug.network_speed_check_off", _config_integer, "0", "HALO_NETWORK_SPEED_CHECK_OFF", _environment_value,
+		_platform_all,
+		"1: the host finds no client's game running fast (no speed hack refused or\n"
+		"dropped). A measurement's switch (phase NH): two emulators on one machine, the\n"
+		"host's slowed under time, read the joiner at twice its speed and dropped it." },
+	{ "debug.one_program_restart", _config_integer, "0", "HALO_ONE_PROGRAM_RESTART", _environment_value,
+		_platform_all,
+		"The Dreamcast one program restarts itself into the first network mode it enters\n"
+		"(its restart path, with the hand-over block, forced once); 0 never." },
 	{ "debug.network_test_shoot", _config_real, "0.0", "HALO_NETWORK_TEST_SHOOT", _environment_value, _platform_all,
 		"Every this many seconds each automated test player hits the next with\n"
 		"their weapon, within its reach (the host brings far players near the\n"

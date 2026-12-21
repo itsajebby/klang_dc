@@ -72,7 +72,15 @@ void d3d8_surface_initialize(D3DSurface *surface, D3DFORMAT format, unsigned lon
 {
 	unsigned long pitch = (width * bytes_per_texel(format) + D3DTEXTURE_PITCH_ALIGNMENT - 1) &
 		~(unsigned long)(D3DTEXTURE_PITCH_ALIGNMENT - 1);
+#ifdef HALO_DREAMCAST
+	/* port: the device's targets draw nothing on the Dreamcast (Direct3D runs
+	in its null mode) and take no memory: they describe their size, with no
+	data, as when an allocation fails. The widest screen's back and depth
+	buffers took 3.6 MB of its heap */
+	void *memory = NULL;
+#else
 	void *memory = allocate_resource_memory(pitch * height);
+#endif
 
 	memset(surface, 0, sizeof(*surface));
 	/* owned by the device: without D3DCOMMON_D3DCREATED, Release never frees it */
@@ -140,7 +148,7 @@ void WINAPI D3DResource_BlockUntilNotBusy(D3DResource *resource)
 /* ---------- textures */
 
 static HRESULT create_texture(unsigned long width, unsigned long height, unsigned long depth, unsigned long levels,
-	D3DFORMAT format, BOOL cube_map, D3DBaseTexture **result)
+	D3DFORMAT format, BOOL cube_map, DWORD usage, D3DBaseTexture **result)
 {
 	D3DBaseTexture *texture = calloc(1, sizeof(*texture));
 	struct xgpu_texture_description description;
@@ -175,6 +183,20 @@ static HRESULT create_texture(unsigned long width, unsigned long height, unsigne
 		texture->Size = 0;
 	}
 	xgpu_texture_describe(texture->Format, texture->Size, &description);
+#ifdef HALO_DREAMCAST
+	/* port: a render target's texels are the PVR's, in its video memory
+	(dreamcast/src/dc_xbox_pvr.c), not main memory's: it has none here (the
+	game's targets took 900 KB of the heap), as a target the device has not
+	drawn into */
+	if (usage & D3DUSAGE_RENDERTARGET)
+	{
+		texture->Data = 0;
+		*result = texture;
+		return S_OK;
+	}
+#else
+	(void)usage;
+#endif
 	memory = allocate_resource_memory(xgpu_texture_face_size(&description) * (cube_map ? 6 : 1));
 	if (!memory)
 	{
@@ -189,25 +211,22 @@ static HRESULT create_texture(unsigned long width, unsigned long height, unsigne
 HRESULT WINAPI D3DDevice_CreateTexture(UINT width, UINT height, UINT levels, DWORD usage, D3DFORMAT format,
 	D3DPOOL pool, D3DTexture **texture)
 {
-	(void)usage;
 	(void)pool;
-	return create_texture(width, height, 1, levels, format, FALSE, (D3DBaseTexture **)texture);
+	return create_texture(width, height, 1, levels, format, FALSE, usage, (D3DBaseTexture **)texture);
 }
 
 HRESULT WINAPI D3DDevice_CreateVolumeTexture(UINT width, UINT height, UINT depth, UINT levels, DWORD usage,
 	D3DFORMAT format, D3DPOOL pool, D3DVolumeTexture **texture)
 {
-	(void)usage;
 	(void)pool;
-	return create_texture(width, height, depth, levels, format, FALSE, (D3DBaseTexture **)texture);
+	return create_texture(width, height, depth, levels, format, FALSE, usage, (D3DBaseTexture **)texture);
 }
 
 HRESULT WINAPI D3DDevice_CreateCubeTexture(UINT edge_length, UINT levels, DWORD usage, D3DFORMAT format,
 	D3DPOOL pool, D3DCubeTexture **texture)
 {
-	(void)usage;
 	(void)pool;
-	return create_texture(edge_length, edge_length, 1, levels, format, TRUE, (D3DBaseTexture **)texture);
+	return create_texture(edge_length, edge_length, 1, levels, format, TRUE, usage, (D3DBaseTexture **)texture);
 }
 
 static void lock_level(const DWORD *resource, unsigned long face, unsigned long level,

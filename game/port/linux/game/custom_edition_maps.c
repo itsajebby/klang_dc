@@ -115,6 +115,17 @@ typedef char verify_multiplayer_display_indices[
 typedef char verify_campaign_display_indices[
 	FIRST_CUSTOM_CAMPAIGN_DISPLAY_INDEX + MAXIMUM_CUSTOM_EDITION_CAMPAIGNS <= 0x7000 ? 1 : -1];
 
+/* port: the Dreamcast reads no Custom Edition map (custom_edition_maps_look_for),
+so its lists keep room for one each, not 6.4 MB of them; the stock levels'
+display indices, names and pictures are as they are */
+#ifdef HALO_DREAMCAST
+#define MAPS_CAPACITY 1
+#define CAMPAIGNS_CAPACITY 1
+#else
+#define MAPS_CAPACITY CUSTOM_EDITION_MAPS_MAXIMUM
+#define CAMPAIGNS_CAPACITY MAXIMUM_CUSTOM_EDITION_CAMPAIGNS
+#endif
+
 /* ---------- structures */
 
 struct custom_edition_map
@@ -136,13 +147,18 @@ struct custom_edition_maps_globals
 {
 	boolean looked_for;
 	short map_count;
-	struct custom_edition_map maps[CUSTOM_EDITION_MAPS_MAXIMUM];
+	struct custom_edition_map maps[MAPS_CAPACITY]; /* port: (MAPS_CAPACITY) */
 	/* campaign maps, kept out of the level list */
 	short campaign_count;
-	struct custom_edition_map campaigns[MAXIMUM_CUSTOM_EDITION_CAMPAIGNS];
+	struct custom_edition_map campaigns[CAMPAIGNS_CAPACITY]; /* port: (CAMPAIGNS_CAPACITY) */
 	/* the latest level list: the Xbox levels, then the CE maps */
 	short xbox_level_count;
-	char *levels[MAXIMUM_XBOX_LEVELS + CUSTOM_EDITION_MAPS_MAXIMUM];
+	char *levels[MAXIMUM_XBOX_LEVELS + MAPS_CAPACITY]; /* port: (MAPS_CAPACITY) */
+	/* port: the Dreamcast lists only the Xbox levels whose maps are on its
+	disc; each listed level's index among the Xbox's 13 (its name, picture
+	and description) */
+	boolean xbox_on_disc[MAXIMUM_XBOX_LEVELS];
+	short xbox_display[MAXIMUM_XBOX_LEVELS];
 };
 
 /* ---------- globals */
@@ -462,6 +478,12 @@ static void custom_edition_maps_look_for(
 
 	custom_edition_maps_forget();
 	globals->looked_for = TRUE;
+#ifdef HALO_DREAMCAST
+	/* port: (none on the Dreamcast: MAPS_CAPACITY) */
+	(void)folders;
+	(void)folder_index;
+	return;
+#endif
 	if (!halo_custom_edition_tag_cache())
 	{
 		return;
@@ -632,6 +654,24 @@ static short campaign_level_from_name(
 	return NONE;
 }
 
+#ifdef HALO_DREAMCAST
+/* port: whether a level's map is on the disc (a disc may hold some of the
+Xbox's 13, and a map not on it stops the game when chosen) */
+static boolean xbox_level_on_disc(
+	char const *level_name)
+{
+	char path[256];
+	FILE *file;
+
+	snprintf(path, sizeof(path), "%s%s.map", cache_files_map_directory(), tag_name_strip_path(level_name));
+	file = fopen(path, "rb");
+	if (!file)
+		return FALSE;
+	fclose(file);
+	return TRUE;
+}
+#endif
+
 /* ---------- public code */
 
 char **custom_edition_maps_level_list(
@@ -643,16 +683,28 @@ char **custom_edition_maps_level_list(
 	short level_index;
 	short map_index;
 
-	globals->xbox_level_count = MIN(xbox_level_count, MAXIMUM_XBOX_LEVELS);
-	for (level_index = 0; level_index < globals->xbox_level_count; level_index++)
-	{
-		globals->levels[level_index] = xbox_levels[level_index];
-	}
+	xbox_level_count = MIN(xbox_level_count, MAXIMUM_XBOX_LEVELS);
 	/* (the menus ask for the list every tick, so the folders are scanned
 	once, and again when a map list opens: custom_edition_maps_look_again) */
 	if (!globals->looked_for)
 	{
 		custom_edition_maps_look_for();
+		for (level_index = 0; level_index < xbox_level_count; level_index++)
+		{
+#ifdef HALO_DREAMCAST
+			globals->xbox_on_disc[level_index] = xbox_level_on_disc(xbox_levels[level_index]);
+#else
+			globals->xbox_on_disc[level_index] = TRUE;
+#endif
+		}
+	}
+	globals->xbox_level_count = 0;
+	for (level_index = 0; level_index < xbox_level_count; level_index++)
+	{
+		if (!globals->xbox_on_disc[level_index])
+			continue;
+		globals->xbox_display[globals->xbox_level_count] = level_index;
+		globals->levels[globals->xbox_level_count++] = xbox_levels[level_index];
 	}
 	for (map_index = 0; map_index < globals->map_count; map_index++)
 	{
@@ -679,6 +731,8 @@ short custom_edition_maps_level_display_index(
 	struct custom_edition_maps_globals *globals = &custom_edition_maps_globals;
 	short map_index = level_index - globals->xbox_level_count;
 
+	if (level_index >= 0 && level_index < globals->xbox_level_count)
+		return globals->xbox_display[level_index];
 	return map_index >= 0 && map_index < globals->map_count ? FIRST_DISPLAY_INDEX + map_index : level_index;
 }
 

@@ -77,6 +77,11 @@ symbols in this file:
 #include "units/unit_definitions.h"
 #include "units/units.h"
 
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+#include "game/game_engine.h" /* port: (game_engine_running: multiplayer only) */
+#include "view_fov.h" /* port: port/linux/game/view_fov.c (render_fov_reticle_scale) */
+#endif
+
 #include <math.h>
 #include <string.h>
 
@@ -625,6 +630,24 @@ static void render_grenade_hud(
 		hud_state->last_grenade_flash_time = NONE;
 	}
 
+#ifdef HALO_DC_NATIVE_HUD
+	/* port: the panel's quads as last drawn from the same counts, kept by the
+	native HUD (as render_weapon_hud's, above) */
+	if (!TEST_FLAG(draw_flags, _hud_draw_flashing_bit))
+	{
+		unsigned long key = dc_native_hud_hash(2166136261UL, unit->unit.grenade_counts,
+			sizeof(unit->unit.grenade_counts));
+
+		key = dc_native_hud_hash(key, &unit->unit.current_grenade_index, sizeof(unit->unit.current_grenade_index));
+		key = dc_native_hud_hash(key, &draw_flags, sizeof(draw_flags));
+		if (dc_native_hud_panel_begin(definition, key))
+		{
+			dc_native_hud_panel_end();
+			goto finished;
+		}
+	}
+#endif
+
 	if (definition->background.interface_bitmap.index != NONE)
 	{
 		hud_draw_static_element(
@@ -683,6 +706,9 @@ static void render_grenade_hud(
 	}
 
 finished:
+#ifdef HALO_DC_NATIVE_HUD
+	dc_native_hud_panel_end(); /* port: (above) */
+#endif
 	match_assert_stack_frame("c:\\halo\\SOURCE\\interface\\hud_weapon.c", 0x3A2);
 	return;
 }
@@ -1141,6 +1167,7 @@ static void crosshairs_draw(
 											!unit->unit.grenade_throw_state &&
 											TEST_FLAG(unit->unit.control_flags, _unit_control_throw_grenade_bit);
 									}
+									HUD_TIME_READ(); /* port: (phase NH-W) */
 									if (!firing_active &&
 										game_time_get() - state->value.reference_data >= get_flash_duration(&item->colors))
 									{
@@ -1167,6 +1194,7 @@ static void crosshairs_draw(
 									rather than dividing by zero */
 									if (item->frame_rate > 0 && sequence && sequence->sprites.count > 0)
 									{
+										HUD_TIME_READ(); /* port: (phase NH-W) */
 										frame_index = (short)(((game_time_get() - state->value.reference_data) /
 											item->frame_rate / TICKS_PER_SECOND) % sequence->sprites.count);
 									}
@@ -1247,7 +1275,7 @@ static void crosshairs_draw(
 										error(_error_silent, "crosshair %d item %d has no bitmap #%d (not drawn)",
 											crosshair_index, item_index, bitmap_index);
 									}
-									if (bitmap && _texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE))
+									if (bitmap && hud_bitmap_resident(bitmap)) /* port: (hud_draw.h) */
 									{
 										if (TEST_FLAG(item->flags, _hud_crosshair_hide_outside_area_bit))
 										{
@@ -1715,6 +1743,59 @@ static void render_weapon_hud(
 	SET_FLAG(map_type_flags, 1, local_player_count() == 1);
 	SET_FLAG(map_type_flags, 2, local_player_count() > 1);
 
+#ifdef HALO_DC_NATIVE_HUD
+	/* port: the elements' quads as last drawn from the same states, numbers
+	and view, kept by the native HUD (phase N6's 3c, build.py --hud-panels;
+	hud_draw.h): the elements' calls skipped. Not while any state flashes
+	(its colours follow the game's time) */
+	{
+		boolean flashing = FALSE;
+		unsigned long key;
+
+		/* (the states the elements show: a state nothing shows may flash,
+		as a weapon without heat's heat does) */
+		for (element_index = 0; element_index < definition->statics.count; element_index++)
+		{
+			state_index = TAG_BLOCK_GET_ELEMENT(&definition->statics, element_index,
+				struct weapon_hud_static_element)->header.state_type;
+			flashing |= weapon_hud_state_index_valid(state_index, NUMBER_OF_WEAPON_HUD_FLASH_REFERENCES) &&
+				TEST_FLAG(state_flags[state_index], _hud_draw_flashing_bit);
+		}
+		for (element_index = 0; element_index < definition->meters.count; element_index++)
+		{
+			state_index = TAG_BLOCK_GET_ELEMENT(&definition->meters, element_index,
+				struct weapon_hud_meter_element)->header.state_type;
+			flashing |= weapon_hud_state_index_valid(state_index, NUMBER_OF_WEAPON_HUD_FLASH_REFERENCES) &&
+				TEST_FLAG(state_flags[state_index], _hud_draw_flashing_bit);
+		}
+		for (element_index = 0; element_index < definition->numbers.count; element_index++)
+		{
+			state_index = TAG_BLOCK_GET_ELEMENT(&definition->numbers, element_index,
+				struct weapon_hud_number_element)->header.state_type;
+			flashing |= weapon_hud_state_index_valid(state_index, NUMBER_OF_WEAPON_HUD_FLASH_REFERENCES) &&
+				TEST_FLAG(state_flags[state_index], _hud_draw_flashing_bit);
+		}
+		for (element_index = 0; element_index < definition->overlays.count; element_index++)
+		{
+			state_index = TAG_BLOCK_GET_ELEMENT(&definition->overlays, element_index,
+				struct weapon_hud_overlays_element)->state_type;
+			flashing |= weapon_hud_state_index_valid(state_index, NUMBER_OF_WEAPON_HUD_FLASH_REFERENCES) &&
+				TEST_FLAG(state_flags[state_index], _hud_draw_flashing_bit);
+		}
+		key = dc_native_hud_hash(2166136261UL, state_flags, sizeof(state_flags));
+		key = dc_native_hud_hash(key, overlay_flags, sizeof(overlay_flags));
+		key = dc_native_hud_hash(key, number_values, sizeof(number_values));
+		key = dc_native_hud_hash(key, numbers_real, sizeof(numbers_real));
+		key = dc_native_hud_hash(key, &map_type_flags, sizeof(map_type_flags));
+		key = dc_native_hud_hash(key, &weapon_definition, sizeof(weapon_definition));
+		if (!flashing && dc_native_hud_panel_begin(definition, key))
+		{
+			dc_native_hud_panel_end();
+			goto elements_drawn;
+		}
+	}
+#endif
+
 	for (element_index = 0;
 		element_index < definition->statics.count;
 		element_index++)
@@ -1885,6 +1966,10 @@ static void render_weapon_hud(
 		}
 	}
 
+#ifdef HALO_DC_NATIVE_HUD
+	dc_native_hud_panel_end(); /* port: (above) */
+elements_drawn:
+#endif
 	match_assert_stack_frame("c:\\halo\\SOURCE\\interface\\hud_weapon.c", 0x308);
 	return;
 }
@@ -2007,6 +2092,124 @@ void hud_update_weapon(
 	return;
 }
 
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+/* port: phase NH-W (build.py --hud-retained-wide; dc_native_hud.c's wide_begin): the weapon interface's region, the
+crosshair, the weapon's panel and the grenades', kept whole while every raw input its code reads is the same. The
+snapshot's first words are the HUD state the region's code writes (the flash times, the crosshair's states): the kept
+runs are those of a call that left it as found. A unit with a parent (a vehicle's seat) is the game's code */
+static unsigned weapon_wide_state(
+	short local_player_index,
+	unsigned long *words)
+{
+	struct weapon_hud_state const *hud_state = get_hud_state(local_player_index);
+	unsigned count = 0, index;
+
+	for (index = 0; index < NUMBER_OF_WEAPON_HUD_FLASH_REFERENCES; index++)
+		words[count++] = (unsigned long)hud_state->last_weapon_flash_time[index];
+	words[count++] = (unsigned long)hud_state->last_grenade_flash_time;
+	memcpy(words + count, get_crosshair_state(local_player_index), sizeof(struct crosshair_hud_state));
+	count += sizeof(struct crosshair_hud_state) / sizeof(unsigned long);
+	return count;
+}
+
+static boolean weapon_wide_begin(
+	struct player_datum *player,
+	long path,
+	long weapon_index,
+	long hud_index,
+	struct weapon_interface_state const *weapon_state)
+{
+	short local_player_index = player->local_player_index;
+	struct unit_datum *unit;
+	unsigned long words[64];
+	unsigned count, state_words, index;
+	long target_object_index;
+
+	if (local_player_index == NONE || local_player_index != render.local_player_index || !game_engine_running() ||
+		!dc_native_hud_wide_enabled(HUD_WIDE_WEAPON))
+	{
+		return FALSE;
+	}
+	unit = unit_get(player->unit_index);
+	if (unit->object.parent_object_index != NONE)
+		return FALSE;
+	count = state_words = weapon_wide_state(local_player_index, words);
+	words[count++] = (unsigned long)path;
+	words[count++] = (unsigned long)hud_index;
+	words[count++] = weapon_index == NONE ? (unsigned long)NONE :
+		(unsigned long)weapon_get(weapon_index)->definition_index;
+	words[count++] = (unsigned long)local_player_count() | ((unsigned long)(global_scenario_get()->type !=
+		_scenario_type_main_menu) << 8);
+	words[count++] = (unsigned long)weapon_hud_globals->script_flags;
+	{
+		real scale = render_fov_reticle_scale(local_player_index);
+
+		words[count++] = *(unsigned long const *)&scale;
+	}
+	words[count++] = *(unsigned long const *)&weapon_state->heat;
+	words[count++] = *(unsigned long const *)&weapon_state->age;
+	words[count++] = (unsigned long)(unsigned char)weapon_state->overheated |
+		((unsigned long)(unsigned short)weapon_state->magazine_count << 8);
+	for (index = 0; index < 2; index++)
+	{
+		struct weapon_interface_magazine_state const *magazine = &weapon_state->magazines[index];
+
+		words[count++] = (unsigned long)(unsigned char)magazine->reloading |
+			((unsigned long)(unsigned char)magazine->can_fire << 8);
+		words[count++] = (unsigned long)(unsigned short)magazine->rounds_loaded |
+			((unsigned long)(unsigned short)magazine->rounds_loaded_maximum << 16);
+		words[count++] = (unsigned long)(unsigned short)magazine->rounds_remaining |
+			((unsigned long)(unsigned short)magazine->rounds_remaining_maximum << 16);
+	}
+	/* (the unit: what the grenade panel and the crosshair's states read) */
+	words[count++] = (unsigned long)(unsigned char)unit->unit.current_grenade_index |
+		((unsigned long)(unsigned char)unit->unit.grenade_throw_state << 8) |
+		((unsigned long)(unsigned char)unit->unit.grenade_counts[0] << 16) |
+		((unsigned long)(unsigned char)unit->unit.grenade_counts[1] << 24);
+	words[count++] = (unsigned long)(unsigned short)unit->unit.current_weapon_index |
+		(unit->unit.control_flags & (FLAG(_unit_control_weapon_primary_trigger_bit) |
+			FLAG(_unit_control_throw_grenade_bit)) ? 0x10000ul : 0) |
+		(unit->unit.control_flags & FLAG(_unit_control_throw_grenade_bit) ? 0x20000ul : 0);
+	/* (the aim: a target's distance and height, as render_weapon_hud's numbers read them) */
+	target_object_index = player_control_get_target_object_index(local_player_index);
+	if (player_control_get_autoaim_level(local_player_index) == 1.0f && target_object_index != NONE)
+	{
+		real_point3d position, target_position;
+
+		unit_get_camera_position(player->unit_index, &position);
+		object_get_origin(target_object_index, &target_position);
+		words[count++] = 1;
+		words[count++] = *(unsigned long const *)&position.x;
+		words[count++] = *(unsigned long const *)&position.y;
+		words[count++] = *(unsigned long const *)&position.z;
+		words[count++] = *(unsigned long const *)&target_position.x;
+		words[count++] = *(unsigned long const *)&target_position.y;
+		words[count++] = *(unsigned long const *)&target_position.z;
+	}
+	else
+	{
+		words[count++] = 0;
+	}
+	if (dc_native_hud_wide_begin(HUD_WIDE_WEAPON, words, count, state_words))
+	{
+		/* (the kept runs of the crosshair, the weapon's panel and the grenades', drawn where the code would have) */
+		dc_native_hud_wide_draw(0);
+		dc_native_hud_wide_draw(1);
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static void weapon_wide_end(
+	short local_player_index)
+{
+	unsigned long words[32];
+
+	weapon_wide_state(local_player_index, words);
+	dc_native_hud_wide_end(words);
+}
+#endif
+
 void hud_render_weapon_interface(
 	struct player_datum *player)
 {
@@ -2014,6 +2217,9 @@ void hud_render_weapon_interface(
 		player->unit_index,
 		unit_get(player->unit_index)->unit.current_weapon_index);
 	boolean seat_disallows_hud = FALSE;
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+	boolean wide_hit = FALSE, wide_called = FALSE;
+#endif
 
 	if (weapon_index == NONE)
 	{
@@ -2057,21 +2263,31 @@ void hud_render_weapon_interface(
 			weapon_index,
 			&weapon_state);
 		hud_index = definition->weapon.interface_definition.hud_interface.index;
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+		/* port: NH-W: the region's runs sent in place of its code (above) */
+		wide_called = TRUE;
+		wide_hit = weapon_wide_begin(player, 0, weapon_index, hud_index, &weapon_state);
+#endif
 		if (hud_index != NONE)
 		{
-			crosshairs_draw(
-				player,
-				weapon_index,
-				hud_index,
-				&weapon_state);
-			render_weapon_hud(
-				hud_index,
-				player->local_player_index,
-				definition,
-				&weapon_state,
-				NULL,
-				NULL,
-				NULL);
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+			if (!wide_hit)
+#endif
+			{
+				crosshairs_draw(
+					player,
+					weapon_index,
+					hud_index,
+					&weapon_state);
+				render_weapon_hud(
+					hud_index,
+					player->local_player_index,
+					definition,
+					&weapon_state,
+					NULL,
+					NULL,
+					NULL);
+			}
 			play_weapon_hud_sounds(
 				player->local_player_index,
 				hud_index,
@@ -2082,6 +2298,11 @@ void hud_render_weapon_interface(
 	{
 		struct weapon_interface_state weapon_state = { 0 };
 
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+		wide_called = TRUE;
+		wide_hit = weapon_wide_begin(player, 1, NONE, hud_globals->defaults.default_weapon_hud.index, &weapon_state);
+		if (!wide_hit)
+#endif
 		crosshairs_draw(
 			player,
 			NONE,
@@ -2089,9 +2310,24 @@ void hud_render_weapon_interface(
 			&weapon_state);
 	}
 
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+	if (!wide_called)
+	{
+		/* (the grenades' panel alone) */
+		struct weapon_interface_state weapon_state = { 0 };
+
+		wide_called = TRUE;
+		wide_hit = weapon_wide_begin(player, 2, weapon_index, NONE, &weapon_state);
+	}
+	if (!wide_hit)
+#endif
 	render_grenade_hud(
 		player->local_player_index,
 		player->unit_index);
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+	if (wide_called && !wide_hit)
+		weapon_wide_end(player->local_player_index);
+#endif
 	if (player->local_player_index != NONE)
 	{
 		get_hud_state(player->local_player_index)->last_weapon_index = weapon_index;

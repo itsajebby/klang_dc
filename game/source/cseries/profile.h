@@ -32,6 +32,14 @@ enum profile_dump_format_mode
 
 /* ---------- macros */
 
+#ifdef HALO_DC_NO_PROFILE
+/* port: (build.py, off with --debug-text) the game's own profile sections
+(33 of them, 1,528 bytes of data each, 50 KB of the console's image, read by
+nothing while profile_global_enable is off): entered and left by nothing, so
+the sections are not referenced and the link drops them */
+#define profile_enter(section)
+#define profile_exit(section)
+#else
 #define profile_enter(section)							\
 if (profile_global_enable && section.active)	\
 {														\
@@ -42,7 +50,9 @@ if (profile_global_enable && section.active)	\
 if (profile_global_enable && section.active)	\
 {														\
 	profile_exit_private(&section);						\
-}														\
+}
+
+#endif
 
 /* ---------- structures */
 

@@ -72,12 +72,19 @@ struct network_player
 {
 	wchar_t name[12];
 	short primary_color_index;
+	/* (port: unused by the game; Dreamcast Live's ready, NETWORK_PLAYER_PORT_READY) */
 	short icon_index;
 	char machine_index;
 	char controller_index;
 	char team_index;
 	char player_list_index;
 };
+
+/* port: Dreamcast Live's lobby (phase LUI item 7, the user, 2026-12-01: "Require players to ready with A before host
+can start match"): a player's icon_index is this while it is ready. The player's own record carries it to the host
+(message_client_player_settings_request, the whole record) and the host's pregame game data to every machine, as a
+team change does: no message or field of its own. Anything else (NONE, as a player is added) is not ready */
+enum { NETWORK_PLAYER_PORT_READY = 1 };
 
 struct player_datum
 {
@@ -360,6 +367,10 @@ boolean player_teleport(
 	real_point3d const *position);
 
 boolean local_player_exists(
+	long local_player_index);
+/* port: a local player whose player is still in the game: its player datum stays for the scores after it has quit
+(quit_out_of_game), and a quit player must not open the pause screen */
+boolean local_player_in_game(
 	long local_player_index);
 long local_player_get_player_index(
 	short local_player_index);

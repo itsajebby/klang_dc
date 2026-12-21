@@ -10,6 +10,9 @@ header included in hcex build.
 
 /* ---------- headers */
 
+/* port: (this overlay is included first in source/render's units, before
+the cseries.h each of them starts with) */
+#include "cseries.h"
 #include "render_cameras.h"
 #include "structures/structures.h"
 #include "structures/structure_render.h"
@@ -20,10 +23,36 @@ enum
 {
 	MAXIMUM_RENDERED_DISTANT_LIGHTS = 2,
 	MAXIMUM_RENDERED_POINT_LIGHTS = 2,
+#if defined(HALO_DREAMCAST) && !defined(HALO_DC_DISC_CAMPAIGN) && !defined(HALO_DC_NETWORK)
+	/* port: the multiplayer disc's 9216 structure triangles a view (build.py
+	--highwater, 2026-10-30: at most 4,324 in a view, on the 13 maps at 1 view
+	and CTF and seven heavy maps at 4; 2.1x; render's indices 64 KB -> 36 KB) */
+	MAXIMUM_RENDERED_ENVIRONMENT_SURFACES = 9216,
+#elif defined(HALO_DREAMCAST)
+	/* port: the Xbox's 16384 structure triangles a frame, on the Dreamcast
+	(OpenCE's 32768 took 128 KB of render's indices; its dynamic triangle
+	buffer is the Xbox's too: rasterizer.h) */
+	MAXIMUM_RENDERED_ENVIRONMENT_SURFACES = 16384,
+#else
 	/* port: twice the Xbox's 16384 structure triangles a frame */
 	MAXIMUM_RENDERED_ENVIRONMENT_SURFACES = 32768,
+#endif
+#if defined(HALO_DREAMCAST) && !defined(HALO_DC_DISC_CAMPAIGN) && !defined(HALO_DC_NETWORK)
+	/* port: the multiplayer disc's sizes by what its 13 maps use (build.py
+	--highwater, 2026-10-30): at most 23 clusters in view of 41, 10,494 triangles
+	in a bsp; 64 clusters (2.8x) and 16,384 triangles (1.56x) */
+	MAXIMUM_RENDERED_CLUSTERS = 64,
+#ifdef HALO_DC_FAR_STRUCTURE
+	/* port: (phase G1F) the far structure's surfaces after the BSP's own: Sidewinder's 10,036 and 8,089 (three bit
+	vectors of the surfaces grow by 2 KB each) */
+	MAXIMUM_SURFACES_PER_STRUCTURE = 0x8000,
+#else
+	MAXIMUM_SURFACES_PER_STRUCTURE = 0x4000,
+#endif
+#else
 	MAXIMUM_RENDERED_CLUSTERS = 128,
 	MAXIMUM_SURFACES_PER_STRUCTURE = 0x20000,
+#endif
 	MAXIMUM_RENDERED_LIGHTS = 128,
 	/* the native builds' larger light pool (halo_port_capacity.h) */
 	MAXIMUM_LIGHTS_PER_MAP = HALO_PORT_MAXIMUM_LIGHTS_PER_MAP,
@@ -94,7 +123,10 @@ struct render_globals
 	unsigned long visible_cluster_flags[MAXIMUM_CLUSTERS_PER_STRUCTURE / LONG_BITS];
 	struct rendered_cluster rendered_clusters[MAXIMUM_RENDERED_CLUSTERS];
 	short rendered_cluster_count;
-	unsigned long environment_surface_flags[MAXIMUM_SURFACES_PER_STRUCTURE];
+	/* port: a bit for each surface, as every use takes it
+	(BIT_VECTOR_TEST_FLAG, BIT_VECTOR_SIZE_IN_BYTES): a long for each was 512 KB
+	(the Dreamcast's memory) */
+	unsigned long environment_surface_flags[BIT_VECTOR_SIZE_IN_LONGS(MAXIMUM_SURFACES_PER_STRUCTURE)];
 	/* port: a long, as a short would wrap at the raised count */
 	long environment_surface_count;
 	long environment_surface_indices[MAXIMUM_RENDERED_ENVIRONMENT_SURFACES];

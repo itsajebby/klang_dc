@@ -347,6 +347,7 @@ symbols in this file:
 #include "game/players.h"
 #include "main/main.h"
 #include "networking/network_client_manager.h"
+#include "networking/network_server_manager.h" /* port: the lobby's kick (phase LUI item 7) */
 #include "networking/network_game_globals.h"
 #include "networking/network_game_manager.h"
 #include "networking/network_messages.h"
@@ -356,6 +357,9 @@ symbols in this file:
 #include "text/unicode.h"
 #include "custom_edition_maps.h" /* port: port/linux/game/custom_edition_maps.c */
 #include "halo_menus.h" /* port: PC_MENU_FUNCTION_BASE */
+#if defined(HALO_DC_ONE_PROGRAM)
+#include "dc_one_program.h" /* port: the adapter's detect (phase OP2) */
+#endif
 
 /* ---------- constants */
 
@@ -930,6 +934,476 @@ static void difficulty_select_menu_update_extended_description(
 	return;
 }
 
+#if defined(HALO_DC_ONE_PROGRAM)
+/* port: Dreamcast Live's games list as a table (phase LUI, an internal note): each listed game a
+row of its host's name, map, game type, players and ping, all from the game's own advertisement but the ping (the
+tunnel's, dc_kos_sockets.c); Quick Join's choice among them. ui_widget.c draws the rows. System Link's list is
+untouched: none of this runs outside Dreamcast Live. */
+extern long config_integer(char const *name); /* port/linux/src/port_config.c */
+
+/* the games the list shows this frame (server_list_menu_update's), in its order */
+static struct network_advertised_game **ui_port_live_listed;
+static long ui_port_live_listed_count;
+
+/* a test build's stand-in games (debug.live_test_games N lists the first N after the real ones, for the screens'
+pictures): their stand-ins are no console's, so a join of one is refused (the game's compatibility check: they are
+not in its list of answers) */
+static struct
+{
+	wchar_t const *name;
+	char const *map;
+	short engine;
+	short players;
+	short maximum;
+	short ping;
+	boolean open;
+	short score;
+	/* (phase JIP: open and under way, a late join's) */
+	boolean in_progress;
+} const ui_port_live_test_games[] =
+{
+	{ L"NightOwl", "bloodgulch", game_engine_ctf, 6, 8, 38, TRUE, 3 },
+	{ L"Warthog Willy", "damnation", game_engine_slayer, 5, 8, 54, TRUE, 25, TRUE },
+	{ L"Dreamer", "sidewinder", game_engine_king, 3, 16, 91, TRUE, 5 },
+	{ L"PelicanPilot", "boardingaction", game_engine_oddball, 8, 8, 61, TRUE, 5 },
+	{ L"Kat", "wizard", game_engine_slayer, 2, 4, 120, TRUE, 15 },
+	{ L"Grunt Birthday", "carousel", game_engine_race, 4, 8, 47, FALSE, 3 },
+	{ L"Sniper Ace", "hangemhigh", game_engine_ctf, 6, 16, 72, TRUE, 3 },
+};
+/* (taken from the heap the first time a test build lists them: nothing in any other build) */
+static struct network_advertised_game *ui_port_live_test_storage;
+
+static long ui_port_live_test_index(
+	struct network_advertised_game const *game)
+{
+	long index = ui_port_live_test_storage ? (long)(game - ui_port_live_test_storage) : NONE;
+
+	return ui_port_live_test_storage && index >= 0 && index < (long)NUMBEROF(ui_port_live_test_games) ? index : NONE;
+}
+
+/* the list's games, a test build's stand-ins added after the real ones; the count */
+static long ui_port_live_games(
+	struct network_advertised_game **displayed,
+	long count)
+{
+	long test_count = halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE ? config_integer("debug.live_test_games") : 0;
+	long index;
+
+	if (test_count > 0 && !ui_port_live_test_storage)
+		ui_port_live_test_storage = system_malloc(sizeof(*ui_port_live_test_storage) * NUMBEROF(ui_port_live_test_games));
+	if (!ui_port_live_test_storage)
+		test_count = 0;
+	for (index = 0; index < test_count && index < (long)NUMBEROF(ui_port_live_test_games) &&
+		count < MAXIMUM_NETWORK_ADVERTISED_GAMES; index++)
+	{
+		struct network_advertised_game *game = &ui_port_live_test_storage[index];
+		/* (100.64.0.200 + index, network order) */
+		unsigned long stand_in = 0x64U | 0x40U << 8 | (unsigned long)(200 + index) << 24;
+
+		csmemset(game, 0, sizeof(*game));
+		csmemcpy(game->padding00 + 0x20, &stand_in, sizeof(stand_in));
+		/* (the advertisement's time: the list keeps a game heard from in the last 6 s) */
+		{
+			unsigned long now = system_milliseconds();
+
+			csmemcpy(game->padding00 + 0x2C, &now, sizeof(now));
+		}
+		ustrncpy(game->game_name, ui_port_live_test_games[index].name, NUMBEROF(game->game_name) - 1);
+		csstrncpy(game->map_name, ui_port_live_test_games[index].map, sizeof(game->map_name) - 1);
+		game->engine_type = ui_port_live_test_games[index].engine;
+		game->player_count = (word)ui_port_live_test_games[index].players;
+		game->maximum_player_count = ui_port_live_test_games[index].maximum;
+		game->platform = _network_game_platform_xbox;
+		game->open = ui_port_live_test_games[index].open;
+		game->valid = TRUE;
+		game->has_teams = game->engine_type == game_engine_ctf;
+		displayed[count++] = game;
+	}
+	ui_port_live_listed = displayed;
+	ui_port_live_listed_count = count;
+
+	return count;
+}
+
+/* the map's place in the game's map list (ui\shell\main_menu\mp_map_list, the pictures' order), as the list's
+description finds it */
+static short ui_port_live_map_index(
+	char const *map_name)
+{
+	static char const *const names[] =
+	{
+		"beavercreek", "sidewinder", "damnation", "ratrace", "prisoner", "hangemhigh", "chillout", "carousel",
+		"boardingaction", "bloodgulch", "wizard", "putput", "longest"
+	};
+	short index;
+
+	if (custom_edition_map_display_index(map_name) != NONE)
+		return custom_edition_map_display_index(map_name);
+	for (index = 0; index < (short)NUMBEROF(names); index++)
+	{
+		if (strstr(map_name, names[index]))
+			return index;
+	}
+	return 13;
+}
+
+long ui_widget_port_live_count(
+	void)
+{
+	return halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE && ui_port_live_listed ? ui_port_live_listed_count : 0;
+}
+
+void *ui_widget_port_live_game(
+	long row)
+{
+	return row >= 0 && row < ui_widget_port_live_count() ? ui_port_live_listed[row] : NULL;
+}
+
+/* a listed game's stand-in (the advertisement's XNADDR, at 0x18: its ina, 8 bytes in; network order) */
+static unsigned long ui_port_live_address(
+	struct network_advertised_game const *game)
+{
+	unsigned long address;
+
+	csmemcpy(&address, game->padding00 + 0x20, sizeof(address));
+	return address;
+}
+
+/* a listed game's ping in ms, -1 when none was timed */
+static short ui_port_live_ping(
+	struct network_advertised_game const *game)
+{
+	long test = ui_port_live_test_index(game);
+
+	return test != NONE ? ui_port_live_test_games[test].ping : (short)halo_dc_live_ping(ui_port_live_address(game));
+}
+
+/* a game type's strings (ui\\multiplayer_game_text): its name and its score's unit */
+static void ui_port_live_engine_strings(
+	short engine_type,
+	boolean oddball_variant,
+	struct ui_widget_port_live_row *out)
+{
+	switch (engine_type)
+	{
+	case game_engine_ctf:
+		out->type_string = _multiplayer_game_text_string_capture_the_flag;
+		out->score_string = _multiplayer_game_text_string_captures;
+		break;
+	case game_engine_slayer:
+		out->type_string = _multiplayer_game_text_string_slayer;
+		out->score_string = _multiplayer_game_text_string_frags;
+		break;
+	case game_engine_oddball:
+		out->type_string = _multiplayer_game_text_string_oddball;
+		out->score_string = oddball_variant ?
+			_multiplayer_game_text_string_frags : _multiplayer_game_text_string_minutes;
+		break;
+	case game_engine_king:
+		out->type_string = _multiplayer_game_text_string_king_of_the_hill;
+		out->score_string = _multiplayer_game_text_string_minutes;
+		break;
+	case game_engine_race:
+		out->type_string = _multiplayer_game_text_string_race;
+		out->score_string = _multiplayer_game_text_string_laps;
+		break;
+	default:
+		out->type_string = _multiplayer_game_text_string_unknown_game_type;
+		out->score_string = 1;
+		break;
+	}
+}
+
+/* a row of the table and of the pane (ui_widget_game_data_input_functions.h); FALSE past the list's games. The pane's
+lines as server_list_menu_update gives them to the game's own pane */
+boolean ui_widget_port_live_row(
+	long row,
+	struct ui_widget_port_live_row *out)
+{
+	struct network_advertised_game *game = ui_widget_port_live_game(row);
+	long test = game ? ui_port_live_test_index(game) : NONE;
+
+	if (!game)
+		return FALSE;
+	out->host = game->game_name;
+	out->map_string = ui_port_live_map_index(game->map_name);
+	ui_port_live_engine_strings(game->engine_type, game->oddball_variant == TRUE, out);
+	out->players = (short)game->player_count;
+	out->maximum = game->maximum_player_count;
+	out->ping = ui_port_live_ping(game);
+	out->open = game->open == TRUE;
+	/* (phase JIP: a game under way that can still be joined is open, apart from in progress: the host's advertisement
+	carries it (HALO_PORT_ADVERTISED_IN_PROGRESS_FLAG)) */
+	out->in_progress = out->open && (test != NONE ? ui_port_live_test_games[test].in_progress :
+		network_game_client_advertised_game_in_progress(global_network_game_client_get(), game) != FALSE);
+	out->status_string = out->open ? 20 : 21;
+	out->mode_string = game->has_teams == TRUE ? 12 : 13;
+	out->score_limit = test != NONE ? ui_port_live_test_games[test].score : game->score_limit;
+
+	return TRUE;
+}
+
+/* a test build's stand-in players in the lobby (debug.live_test_lobby N adds the first N after the real ones, for the
+screens' pictures; drawn only: the game has none of them). With them the lobby is drawn as a joiner's, NightOwl's
+game (debug.live_test_lobby_as_host: as the host's, the stand-ins all joiners), and debug.live_test_lobby_countdown S
+starts a stand-in countdown of 30 s, S s after the lobby opened */
+static struct
+{
+	wchar_t const *name;
+	short team;
+	/* the READY column: 1 ready, 0 not */
+	short ready;
+	/* its stand-in console (100 + this; 0 NightOwl's, the host's in a joiner's view), or NONE: this console's (a
+	second player on it) */
+	short console;
+} const ui_port_live_test_players[] =
+{
+	{ L"NightOwl", _team_red, 1, 0 },
+	{ L"Kat", _team_blue, 1, 1 },
+	{ L"Guest", _team_red, 0, NONE },
+	{ L"Dreamer", _team_red, 1, 0 },
+	{ L"Sniper Ace", _team_blue, 1, 2 },
+	{ L"Grunt Birthday", _team_blue, 0, 2 },
+	{ L"Warthog Joe", _team_blue, 0, 3 },
+};
+
+short ui_widget_port_live_lobby_test_seconds(
+	void)
+{
+	static unsigned long opened_at = 0;
+	long countdown = config_integer("debug.live_test_lobby_countdown");
+	unsigned long now = system_milliseconds();
+	long elapsed;
+
+	if (halo_dc_net_mode != HALO_DC_MODE_DREAMCAST_LIVE || config_integer("debug.live_test_lobby") <= 0 ||
+		countdown <= 0)
+	{
+		return -1;
+	}
+	if (!opened_at)
+		opened_at = now;
+	elapsed = (long)((now - opened_at) / 1000);
+
+	return elapsed >= countdown ? (short)MAX(1, 30 - (elapsed - countdown)) : -1;
+}
+
+/* whether the lobby is drawn as a test joiner's (the stand-ins, NightOwl's game): its A is a joiner's */
+boolean ui_widget_port_live_lobby_test_joiner(
+	void)
+{
+	return halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE && config_integer("debug.live_test_lobby") > 0 &&
+		!config_integer("debug.live_test_lobby_as_host");
+}
+
+boolean ui_widget_port_live_lobby(
+	struct ui_widget_port_live_lobby *out)
+{
+	struct network_game *game = network_game_get_game();
+	struct network_game_client *client = global_network_game_client_get();
+	long test_count = halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE ? config_integer("debug.live_test_lobby") : 0;
+	boolean test_joiner = ui_widget_port_live_lobby_test_joiner();
+	short local_machine = client ? network_game_client_get_machine_index(client) : NONE;
+	short host_machine = NONE;
+	long index, other;
+
+	if (!game || halo_dc_net_mode != HALO_DC_MODE_DREAMCAST_LIVE)
+		return FALSE;
+	csmemset(out, 0, sizeof(*out));
+	out->game.host = game->name;
+	out->game.map_string = ui_port_live_map_index(game->map.name);
+	ui_port_live_engine_strings((short)game->variant.game_engine_index,
+		game->variant.game_engine_index == game_engine_oddball &&
+		game->variant.game_engine_variant.oddball.oddball_ball_type == 2, &out->game);
+	out->game.players = game->player_count;
+	out->game.maximum = game->maximum_players;
+	out->game.ping = -1;
+	out->game.open = TRUE;
+	out->game.in_progress = FALSE;
+	out->game.status_string = 20;
+	out->teams = game->variant.universal_variant.teams == TRUE;
+	out->game.mode_string = out->teams ? 12 : 13;
+	out->game.score_limit = (short)game->variant.universal_variant.score_to_win;
+	out->hosting = global_network_game_server_get() != NULL && !test_joiner;
+	out->seconds_to_start = client ? network_game_client_get_seconds_to_game_start(client) : -1;
+	out->own_ping = out->hosting ? UI_PORT_LIVE_LOBBY_HOST : -1;
+	/* (the host's machine: the lowest valid one, the host's own client's, which joined its game first) */
+	for (index = 0; index < MAXIMUM_NETWORK_MACHINE_COUNT; index++)
+	{
+		if (network_machine_is_valid(&game->machines[index]) &&
+			(host_machine == NONE || game->machines[index].machine_index < host_machine))
+		{
+			host_machine = game->machines[index].machine_index;
+		}
+	}
+	/* (a joiner's own ping to the host: the list's, from a search to its answer, by the host's stand-in address) */
+	if (client && !out->hosting && !test_joiner)
+	{
+		struct transport_address server;
+
+		/* (the game's transport addresses are in host order (transport_endpoint_winsock.c's SWAP4); the list's, from
+		the advertisement's XNADDR, in network order) */
+		network_game_client_get_remote_server_address(client, &server);
+		out->own_ping = (short)halo_dc_live_ping((unsigned long)SWAP4((unsigned long)server.address.long_words[0]));
+	}
+	for (index = 0; index < (long)NUMBEROF(game->players) && out->count < UI_PORT_LIVE_LOBBY_PLAYERS; index++)
+	{
+		struct network_player *player = &game->players[index];
+		struct ui_widget_port_live_lobby_player *row = &out->players[out->count];
+
+		if (!network_player_is_valid(player))
+			continue;
+		row->name = player->name;
+		row->team = out->teams ? player->team_index : NONE;
+		row->local = player->machine_index == local_machine;
+		row->ready = player->icon_index == NETWORK_PLAYER_PORT_READY;
+		/* (the host console's player 1: its lowest controller; a test joiner's view crowns NightOwl) */
+		row->host = player->machine_index == host_machine && !test_joiner;
+		for (other = 0; row->host && other < (long)NUMBEROF(game->players); other++)
+		{
+			row->host = !(network_player_is_valid(&game->players[other]) &&
+				game->players[other].machine_index == host_machine &&
+				game->players[other].controller_index < player->controller_index);
+		}
+		row->slot = (short)index;
+		row->machine = player->machine_index;
+		out->count++;
+	}
+	if (test_count > 0)
+	{
+		short test_seconds = ui_widget_port_live_lobby_test_seconds();
+
+		if (test_joiner)
+		{
+			out->game.host = L"NightOwl";
+			out->own_ping = 38;
+		}
+		for (index = 0; index < test_count && index < (long)NUMBEROF(ui_port_live_test_players) &&
+			out->count < UI_PORT_LIVE_LOBBY_PLAYERS; index++)
+		{
+			struct ui_widget_port_live_lobby_player *row = &out->players[out->count++];
+			row->name = ui_port_live_test_players[index].name;
+			row->team = out->teams ? ui_port_live_test_players[index].team : NONE;
+			row->local = ui_port_live_test_players[index].console == NONE;
+			row->ready = ui_port_live_test_players[index].ready;
+			row->host = test_joiner && index == 0;
+			row->slot = NONE;
+			row->machine = row->local ? local_machine : (short)(100 + ui_port_live_test_players[index].console);
+		}
+		out->game.players = out->count;
+		if (test_seconds >= 0)
+			out->seconds_to_start = test_seconds;
+	}
+	return TRUE;
+}
+
+/* this console's player of CONTROLLER_INDEX turned ready, or not, through the game's own player settings (as its team
+is changed); FALSE when it has none */
+boolean ui_widget_port_live_lobby_toggle_ready(
+	short controller_index)
+{
+	struct network_game_client *client = global_network_game_client_get();
+	struct network_game *game = client ? network_game_client_get_game(client) : NULL;
+	short machine_index = client ? network_game_client_get_machine_index(client) : NONE;
+	long index;
+
+	for (index = 0; game && index < (long)NUMBEROF(game->players); index++)
+	{
+		struct network_player player = game->players[index];
+
+		if (network_player_is_valid(&player) && (short)player.machine_index == machine_index &&
+			(short)player.controller_index == controller_index)
+		{
+			player.icon_index = player.icon_index == NETWORK_PLAYER_PORT_READY ? NONE : NETWORK_PLAYER_PORT_READY;
+			return network_game_client_update_local_player_data(client, &player);
+		}
+	}
+	return FALSE;
+}
+
+/* this console's player of CONTROLLER_INDEX on the other team (Y's CHANGE TEAM, phase LUI item 7; the user,
+2026-12-01), through the game's own player settings as the team spinner did; FALSE when it has none, or in a
+free-for-all */
+boolean ui_widget_port_live_lobby_change_team(
+	short controller_index)
+{
+	struct network_game_client *client = global_network_game_client_get();
+	struct network_game *game = client ? network_game_client_get_game(client) : NULL;
+	short machine_index = client ? network_game_client_get_machine_index(client) : NONE;
+	long index;
+
+	if (!game || game->variant.universal_variant.teams != TRUE)
+		return FALSE;
+	for (index = 0; index < (long)NUMBEROF(game->players); index++)
+	{
+		struct network_player player = game->players[index];
+
+		if (network_player_is_valid(&player) && (short)player.machine_index == machine_index &&
+			(short)player.controller_index == controller_index)
+		{
+			player.team_index = player.team_index == _team_red ? _team_blue : _team_red;
+			return network_game_client_update_local_player_data(client, &player);
+		}
+	}
+	return FALSE;
+}
+
+/* the host's kick of the console MACHINE (its box's A): dropped as the scoreboard's Kick does, may join again */
+boolean ui_widget_port_live_lobby_kick(
+	short machine)
+{
+	if (machine >= 100)
+	{
+		error(_error_log, "dreamcast live: a stand-in console is not kicked");
+		return FALSE;
+	}
+	return network_game_server_kick_machine_of_player(machine, FALSE);
+}
+
+/* Quick Join's choice: the listed open game with the most players that has room for LOCAL_PLAYERS more, ties by the
+lowest ping (an untimed one last), but the one at EXCLUDED (a stand-in: the game a join just failed in); its row, or
+NONE */
+long ui_widget_port_live_quick_pick(
+	short local_players,
+	unsigned long excluded)
+{
+	struct network_game_client *client = global_network_game_client_get();
+	long row, best = NONE;
+	short best_players = 0, best_ping = 0;
+
+	for (row = 0; row < ui_widget_port_live_count(); row++)
+	{
+		struct network_advertised_game *game = ui_port_live_listed[row];
+		short ping = ui_port_live_ping(game);
+
+		if (game->open != TRUE || game->maximum_player_count - (short)game->player_count < local_players ||
+			(excluded && ui_port_live_address(game) == excluded) ||
+			(ui_port_live_test_index(game) == NONE &&
+			(!client || !network_game_client_advertised_game_compatible(client, game, FALSE))))
+		{
+			continue;
+		}
+		if (ping < 0)
+			ping = 0x7FFF;
+		if (best == NONE || (short)game->player_count > best_players ||
+			((short)game->player_count == best_players && ping < best_ping))
+		{
+			best = row;
+			best_players = (short)game->player_count;
+			best_ping = ping;
+		}
+	}
+	return best;
+}
+
+unsigned long ui_widget_port_live_row_address(
+	long row)
+{
+	struct network_advertised_game *game = ui_widget_port_live_game(row);
+
+	return game ? ui_port_live_address(game) : 0;
+}
+#endif
+
 static void server_list_menu_update(
 	struct widget_instance *widget)
 {
@@ -989,6 +1463,30 @@ static void server_list_menu_update(
 			}
 		}
 
+#if defined(HALO_DC_ONE_PROGRAM)
+		/* port: Dreamcast Live's table (phase LUI): the list noted, a test build's stand-in games added; its rows 10
+		lower than System Link's, once a list, for the headings under the title */
+		displayed_server_count = ui_port_live_games(displayed_servers, displayed_server_count);
+		if (halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE)
+		{
+			static struct widget_instance *lowered;
+			static unsigned long lowered_at;
+
+			if (lowered != widget || lowered_at != widget->creation_time)
+			{
+				struct widget_instance *row;
+
+				for (row = widget->child; row; row = row->next)
+				{
+					row->vertical_offset = (short)(row->vertical_offset + 10);
+					/* (and 2 left: the rows' text at System Link's leftmost text, the title-safe line) */
+					row->horizontal_offset = (short)(row->horizontal_offset - 2);
+				}
+				lowered = widget;
+				lowered_at = widget->creation_time;
+			}
+		}
+#endif
 		widget->parameters.list.list_items = displayed_servers;
 		widget->parameters.list.number_of_items = (word)displayed_server_count;
 		widget->parameters.list.selected_list_item_index = (short)CEILING(
@@ -1029,6 +1527,11 @@ static void server_list_menu_update(
 						displayed_servers[item_index]->game_name);
 				}
 				item->parameters.text_box.text[0x1F] = 0;
+#if defined(HALO_DC_ONE_PROGRAM)
+				/* port: (LUI: Dreamcast Live's table draws its rows' names itself, cut to its column) */
+				if (halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE)
+					item->parameters.text_box.text[0] = 0;
+#endif
 			}
 		}
 
@@ -1308,6 +1811,29 @@ static void server_list_menu_update(
 					(milliseconds_since_creation >= 1000) ? 1 : 0;
 				message_text->visible = TRUE;
 			}
+#if defined(HALO_DC_ONE_PROGRAM)
+			/* port: (LUI: the pane narrowed to the map's picture, at the screen's right (ui_widget.c draws its frame and
+			its lines, Host first, in the small font): the picture moved there once a list, the game type's picture and
+			the game's own lines hidden, the message kept) */
+			if (halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE)
+			{
+				static struct widget_instance *moved;
+				static unsigned long moved_at;
+				struct widget_instance *child;
+
+				for (child = widget->parameters.list.extended_description->child; child; child = child->next)
+				{
+					if (child != message_text && child != map_bitmap)
+						child->visible = FALSE;
+				}
+				if (moved != widget || moved_at != widget->creation_time)
+				{
+					map_bitmap->horizontal_offset = (short)(map_bitmap->horizontal_offset + 139);
+					moved = widget;
+					moved_at = widget->creation_time;
+				}
+			}
+#endif
 		}
 	}
 	return;
@@ -2022,6 +2548,10 @@ static void set_textbox_to_build_number(
 	   the function is unattested. January corroborates: .bss +0x28, referenced only here. */
 	static wchar_t build_number_string[64];
 
+	/* port: the main menu's orange build number ("01.01.14.2342" on the Xbox) is left empty: the user, 2026-11-16,
+	   "Can we remove the orange build code as well?" (a departure from the Xbox's look, by the owner's choice). The
+	   text box stays, empty, so the menu's layout is unchanged. */
+#if 0
 	if (!build_number_string[0])
 	{
 		ascii_to_wide(
@@ -2029,6 +2559,7 @@ static void set_textbox_to_build_number(
 			build_number_string,
 			sizeof(build_number_string));
 	}
+#endif
 
 	if (!widget->parameters.text_box.text)
 	{
@@ -3048,7 +3579,13 @@ static void dim_if_no_system_link_cable(
 		widget->type == _ui_widget_type_text_box,
 		"expected a text box widget for system link menu text item");
 
+#if defined(HALO_DC_ONE_PROGRAM)
+	/* port: (the one program, phase OP2) in split screen the link is down for the game's own server, so the item
+	is dim only when no adapter answers (the drivers' detect, KOS's network not started) */
+	widget->alpha_modifier = (transport_network_available() || halo_dc_net_adapter_present()) ? 1.0f : 0.333f;
+#else
 	widget->alpha_modifier = transport_network_available() ? 1.0f : 0.333f;
+#endif
 	return;
 }
 

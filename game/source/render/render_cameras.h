@@ -95,6 +95,37 @@ void render_camera_build_frustum(
 	const real_rectangle2d *frustum_bounds,
 	struct render_frustum *frustum,
 	boolean build_projection);
+#if defined(HALO_DC_FRUSTUM_CAMERA_ONCE) || defined(HALO_DC_SMALL_WINS_20_AB)
+/* port: a frustum's camera part, made once a view (build.py
+--frustum-camera-once, small-wins step 20, 19a): what render_camera_build_frustum
+makes from the camera alone, kept for the view's cluster frustums */
+struct render_frustum_camera_part
+{
+	real field_of_view_tangent;
+	real_matrix4x3 view_to_world;
+	real_matrix4x3 world_to_view;
+	real_plane3d near_plane;
+	real_plane3d far_plane;
+	real_plane3d projection_plane;
+};
+
+void render_camera_build_frustum_camera_part(
+	const struct render_camera *camera,
+	struct render_frustum_camera_part *part);
+#if defined(HALO_DC_FRUSTUM_KERNEL) || defined(HALO_DC_FRUSTUM_KERNEL_AB) || defined(HALO_DC_FRUSTUM_KERNEL_CHECK)
+/* port: (phase CF, build.py --frustum-kernel) the same frustum by the SH-4's vector unit, its side planes pushed outward
+and its bounds grown (render_cameras.c); and (--frustum-kernel-check) its twin made beside today's and compared */
+void render_camera_build_frustum_from_part_kernel(const struct render_camera *camera,
+	const struct render_frustum_camera_part *part, const real_rectangle2d *frustum_bounds, struct render_frustum *frustum);
+void render_camera_frustum_kernel_check(const struct render_camera *camera, const struct render_frustum_camera_part *part,
+	const real_rectangle2d *frustum_bounds, struct render_frustum const *exact);
+#endif
+void render_camera_build_frustum_from_part(
+	const struct render_camera *camera,
+	const struct render_frustum_camera_part *part,
+	const real_rectangle2d *frustum_bounds,
+	struct render_frustum *frustum);
+#endif
 real render_camera_get_adjusted_field_of_view_tangent(
 	real field_of_view);
 void render_camera_hack_frustum_z(

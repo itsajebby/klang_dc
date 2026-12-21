@@ -94,12 +94,22 @@ static boolean warned_about_bsp3d_nodes;
 
 /* ---------- public code */
 
+#ifdef HALO_DC_PROBE_N146_COUNT
+/* port: PROBE (phase N146; collision_bsp.c's counters): point tests, nodes, and each one's prefix (all of it: a point
+walk is one path) */
+extern unsigned long halo_dc_n146_bsp[2][3][3];
+#endif
+
 long bsp3d_test_point(
 	struct bsp3d const *bsp,
 	long node_index,
 	union real_point3d const *point)
 {
 	short depth = 0;
+#ifdef HALO_DC_PROBE_N146_COUNT
+	struct n146_depth { short *depth; long start; } n146 = { &depth, node_index };
+	halo_dc_n146_bsp[1][2][0]++;
+#endif
 
 	do
 	{
@@ -132,6 +142,10 @@ long bsp3d_test_point(
 		node_index = node->children[plane3d_distance_to_point(plane, point) >= 0.f];
 	}
 	while (!(node_index & LONG_MIN));
+#ifdef HALO_DC_PROBE_N146_COUNT
+	halo_dc_n146_bsp[1][2][1] += depth;
+	halo_dc_n146_bsp[1][2][2] += n146.start == 0 ? depth : 0;
+#endif
 
 	if (node_index != NONE)
 		return node_index & LONG_MAX;

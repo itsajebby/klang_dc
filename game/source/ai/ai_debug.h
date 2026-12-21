@@ -8,6 +8,11 @@ header included in hcex build.
 #define __AI_DEBUG_H
 #pragma once
 
+/* port: the AI's units force-include this overlay (it must win over the
+copy beside them: dreamcast/build.py), ahead of their own headers: the
+game's types first, as every unit includes them */
+#include "cseries/cseries.h"
+
 /* ---------- headers */
 
 #include "actors.h"
@@ -22,10 +27,27 @@ enum
 	MAXIMUM_AI_DEBUG_IDLE_LOOK_PROPS = 32,
 	NUMBER_OF_AI_DEBUG_COMMUNICATION_TYPES = 57,
 	NUMBER_OF_AI_DEBUG_VOCALIZATION_TYPES = 209,
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast's line-of-sight debug tables (16384 points and
+	8192 pairs took 311 KB); fuller ones are not recorded, as the count's
+	bound already has it. The asserts on the fields after them are the
+	Xbox's layout (below) */
+	MAXIMUM_AI_DEBUG_LINEOFSIGHT_POINTS = 256,
+	MAXIMUM_AI_DEBUG_LINEOFSIGHT_PAIRS = 128,
+#else
 	MAXIMUM_AI_DEBUG_LINEOFSIGHT_POINTS = 16384,
 	MAXIMUM_AI_DEBUG_LINEOFSIGHT_PAIRS = 8192,
+#endif
 	NUMBER_OF_AI_DEBUG_ACTOR_RECORDS = 512,
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast keeps no actor paths for the debug drawing: each
+	holds a copy of the pathfinder's state, 114 KB (32 took 3.6 MB). With no
+	slots ai_debug_get_path_storage gives none, and the pathfinder takes
+	none, as for its own searches (path_state_new) */
+	MAXIMUM_AI_DEBUG_PATH_STORAGE = 0,
+#else
 	MAXIMUM_AI_DEBUG_PATH_STORAGE = 32,
+#endif
 };
 
 enum
@@ -325,14 +347,33 @@ struct ai_debug_state
 	real field_4C814;
 	boolean field_4C818;
 	char __unknown4C819[3];
+#ifdef HALO_DREAMCAST
+	/* port: the debug path test's pathfinder state and its path (82 and 117
+	KB, nearly all of this structure) are made when the test first runs
+	(ai_debug_path_test_storage, ai_debug.c), not kept in .bss: an image
+	199 KB smaller lowers the fixed base, and the heap grows by as much
+	(an internal note, the load peak) */
+	struct path_state *path_state;
+#else
 	struct path_state path_state;
+#endif
 	boolean field_608A8;
 	char __unknown608A9[91];
+#ifdef HALO_DREAMCAST
+	struct path_debug_storage *path_storage; /* port: (path_state, above) */
+#else
 	struct path_debug_storage path_storage;
+#endif
 	boolean evaluation_context_valid;
 	char __unknown7D381[3];
 	struct firing_position_evaluation_context evaluation_context;
+#ifdef HALO_DREAMCAST
+	/* port: the records are made when the AI's debug state starts (ai_debug_initialize, dc_debug_units.c), not
+	kept in .bss: 512 of them are 32 KB of the image, whose room the draw paths' switches need */
+	struct ai_debug_actor_record *actor_record;
+#else
 	struct ai_debug_actor_record actor_record[NUMBER_OF_AI_DEBUG_ACTOR_RECORDS];
+#endif
 	long field_859F4;
 	boolean field_859F8;
 	boolean field_859F9;
@@ -363,32 +404,97 @@ typedef char ai_debug_state_render_offset_assert[
 	offsetof(struct ai_debug_state, render) == 0xA5 ? 1 : -1];
 typedef char ai_debug_state_last_render_id_offset_assert[
 	offsetof(struct ai_debug_state, last_render_id) == 0xF4 ? 1 : -1];
+#ifndef HALO_DREAMCAST /* port: (the line-of-sight tables, above) */
 typedef char ai_debug_state_ballistic_lineoffire_valid_offset_assert[
 	offsetof(struct ai_debug_state, ballistic_lineoffire_valid) == 0x4C2F4 ? 1 : -1];
+#endif
+#ifndef HALO_DREAMCAST /* port: (the line-of-sight tables, above) */
 typedef char ai_debug_state_ballistic_lineoffire_point_count_offset_assert[
 	offsetof(struct ai_debug_state, ballistic_lineoffire_point_count) == 0x4C4D4 ? 1 : -1];
+#endif
+#ifndef HALO_DREAMCAST /* port: (the line-of-sight tables, above) */
 typedef char ai_debug_state_field_859F4_offset_assert[
 	offsetof(struct ai_debug_state, field_859F4) == 0x859F4 ? 1 : -1];
+#endif
+#ifndef HALO_DREAMCAST /* port: (the line-of-sight tables, above) */
 typedef char ai_debug_state_path_state_offset_assert[
 	offsetof(struct ai_debug_state, path_state) == 0x4C81C ? 1 : -1];
+#endif
+#ifndef HALO_DREAMCAST /* port: (the line-of-sight tables, above) */
 typedef char ai_debug_state_path_storage_offset_assert[
 	offsetof(struct ai_debug_state, path_storage) == 0x60904 ? 1 : -1];
+#endif
+#ifndef HALO_DREAMCAST /* port: (the line-of-sight tables, above) */
 typedef char ai_debug_state_field_7D3C7_offset_assert[
 	offsetof(struct ai_debug_state, evaluation_context.find_path_direction_from_target) == 0x7D3C7 ? 1 : -1];
+#endif
+#ifndef HALO_DREAMCAST /* port: (the line-of-sight tables, above) */
 typedef char ai_debug_state_field_7D980_offset_assert[
 	offsetof(struct ai_debug_state, evaluation_context.has_target) == 0x7D980 ? 1 : -1];
+#endif
+#ifndef HALO_DREAMCAST /* port: (the line-of-sight tables, above) */
 typedef char ai_debug_state_field_7D988_offset_assert[
 	offsetof(struct ai_debug_state, evaluation_context.target_point) == 0x7D988 ? 1 : -1];
+#endif
+#ifndef HALO_DREAMCAST /* port: (the line-of-sight tables, above) */
 typedef char ai_debug_state_actor_record_offset_assert[
 	offsetof(struct ai_debug_state, actor_record) == 0x7D9F4 ? 1 : -1];
+#endif
 typedef char ai_debug_actor_record_size_assert[
 	sizeof(struct ai_debug_actor_record) == 0x40 ? 1 : -1];
 typedef char ai_debug_actor_record_field_24_offset_assert[
 	offsetof(struct ai_debug_actor_record, firing_position.path_direction_from_target) == 0x24 ? 1 : -1];
 typedef char ai_debug_actor_record_field_3C_offset_assert[
 	offsetof(struct ai_debug_actor_record, firing_position.evaluation) == 0x3C ? 1 : -1];
+#ifndef HALO_DREAMCAST /* port: (the line-of-sight tables, above) */
 typedef char ai_debug_state_field_7D380_offset_assert[
 	offsetof(struct ai_debug_state, evaluation_context_valid) == 0x7D380 ? 1 : -1];
+#endif
+
+#ifdef HALO_DREAMCAST
+/* port: struct vector_avoidance_data with room for fewer cylinders; the
+fields before them are its own, so the functions that read a
+vector_avoidance_data's frame read this one's (ai_debug.c's drawing) */
+#define MAXIMUM_NUMBER_OF_DEBUG_AVOIDANCE_OBJECTS 16
+
+struct vector_avoidance_data_debug
+{
+	const struct structure_bsp *structure;
+	const struct collision_bsp *bsp;
+	int object_index;
+	real_point3d origin;
+	real_vector3d forward;
+	real_vector3d left;
+	real_vector3d up;
+	short avoidance_object_count;
+	struct vehicle_avoidance_cylinder avoidance_objects[MAXIMUM_NUMBER_OF_DEBUG_AVOIDANCE_OBJECTS];
+	real avoid_width;
+	real avoid_distance;
+};
+
+/* the avoidance's frame and its first cylinders, into an actor's debug record */
+static __inline__ void ai_debug_copy_avoidance_data(
+	struct vector_avoidance_data_debug *debug,
+	struct vector_avoidance_data const *data)
+{
+	short count = data->avoidance_object_count < MAXIMUM_NUMBER_OF_DEBUG_AVOIDANCE_OBJECTS
+		? data->avoidance_object_count : MAXIMUM_NUMBER_OF_DEBUG_AVOIDANCE_OBJECTS;
+	short index;
+
+	debug->structure = data->structure;
+	debug->bsp = data->bsp;
+	debug->object_index = data->object_index;
+	debug->origin = data->origin;
+	debug->forward = data->forward;
+	debug->left = data->left;
+	debug->up = data->up;
+	debug->avoidance_object_count = count;
+	for (index = 0; index < count; index++)
+		debug->avoidance_objects[index] = data->avoidance_objects[index];
+	debug->avoid_width = data->avoid_width;
+	debug->avoid_distance = data->avoid_distance;
+}
+#endif
 
 struct actor_debug_info
 {
@@ -469,7 +575,15 @@ struct actor_debug_info
 	boolean field_198;
 	short flying_error_ticks;
 	long field_19C;
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast's copy of the actor's vector avoidance, for the
+	debug drawing, keeps 16 of its 1024 cylinders: with every one, each
+	actor's record was 26 KB, and 256 of them 6.5 MB of its 16
+	(actor_moving.c copies it with ai_debug_copy_avoidance_data) */
+	struct vector_avoidance_data_debug avoidance_data;
+#else
 	struct vector_avoidance_data avoidance_data;
+#endif
 	short avoidance_type[ACTOR_MAXIMUM_AVOIDANCE_RAYS];
 	real collision_t[ACTOR_MAXIMUM_AVOIDANCE_RAYS];
 	real_point3d ray_origin[ACTOR_MAXIMUM_AVOIDANCE_RAYS];
@@ -611,6 +725,16 @@ void ai_debug_speak(
 
 extern struct ai_debug_state ai_debug;
 extern struct actor_debug_info *actor_debug_array;
+/* port: an actor's debug record. The Dreamcast keeps none per actor (256 of
+them took 447 KB of its heap, 6.5 MB as the Xbox has them): every actor's
+writes go to one scratch record, which the debug drawing, off on the
+Dreamcast, would read for each */
+#ifdef HALO_DREAMCAST
+extern struct actor_debug_info ai_debug_scratch_record;
+#define AI_DEBUG_ACTOR_RECORD(absolute_index) ((void)(absolute_index), &ai_debug_scratch_record)
+#else
+#define AI_DEBUG_ACTOR_RECORD(absolute_index) (&actor_debug_array[absolute_index])
+#endif
 extern struct path_debug_storage *actor_path_debug_array;
 
 

@@ -77,6 +77,9 @@ symbols in this file:
 #include "text/font_group.h"
 #include "text/unicode.h"
 #include "tag_files/tag_files.h"
+#ifdef HALO_DREAMCAST
+#include "dc_hud_half.h" /* port: (phase HA) */
+#endif
 
 /* port: the high-res text (port/linux/src/text_hires.c): the text drawn with
 fonts at the display's resolution, laid out as before. Characters are drawn
@@ -238,6 +241,34 @@ static void rasterizer_draw_hires_character_with_dropshadow(
 
 
 static struct hardware_character_cache hardware_character_cache;
+
+#ifdef HALO_DREAMCAST
+/* port: (small-wins step 19, build.py --glyph-cache; N52 find 1) the character cache's texture, which the
+device checksums whole every frame and converts and uploads whole each time a character is added (20 ms
+a time): the writes counted, and the rows they wrote kept, so the device can skip the checksum while
+nothing was written and convert and upload only the rows that were (dc_xbox_pvr.c) */
+unsigned long halo_dc_text_cache_serial = 1;
+void const *halo_dc_text_cache_texels = NULL;
+void const *halo_dc_text_cache_texture = NULL; /* (the D3D texture's header: the device's) */
+static short text_cache_dirty_y0 = 0, text_cache_dirty_y1 = 0;
+
+#ifdef HALO_DC_HUD_GLYPH_COUNT
+/* PROBE (phase HM, build.py --hud-glyph-count): the character cache's glyphs added, those evicted, and the
+string flushes a new glyph forced, since the device last read them (dc_xbox_pvr.c's present) */
+unsigned long halo_dc_glyph_counts[3];
+#endif
+
+/* the rows written since the last call: 1, and [*y0, *y1), or 0 for none */
+int halo_dc_text_cache_take_dirty(short *y0, short *y1)
+{
+	if (text_cache_dirty_y1 <= text_cache_dirty_y0)
+		return 0;
+	*y0 = text_cache_dirty_y0;
+	*y1 = text_cache_dirty_y1;
+	text_cache_dirty_y0 = text_cache_dirty_y1 = 0;
+	return 1;
+}
+#endif
 static struct bitmap_data *hires_text_atlas = NULL;
 static long hires_text_font = NONE;
 /* port: the high-res text's fonts of the font tags of the map (forgotten
@@ -256,6 +287,96 @@ static real text_scale_origin_y = 0.0f;
 static pixel32 global_shadow_color = 0;
 static short rasterizer_text_unused = 0;
 static short magic_number= 12;
+
+#if defined(HALO_DC_HUD_TEXT_QUADS) || defined(HALO_DC_HUD_TEXT_QUADS_AB)
+/* port: (phase N90, build.py --hud-text-quads; N87's H1) a string's quads
+kept and drawn again while everything its layout reads is the same: the
+draw mode but its colour (draw_string.c's draw_string_layout_key), the
+bounds, the clip, the view, the scale and the character cache (its writes'
+serial: a character added or dropped anywhere moves no kept glyph unseen).
+The layout and the device's per-corner transform are skipped; the quads
+are tinted again with the colour of the draw (dc_xbox_native.c's
+dc_native_text_quads_replay). A string the drop shadow does not draw, or
+of more than the key holds, is drawn as before */
+#define HALO_DC_TEXT_QUADS_CODE 1
+long draw_string_layout_key(unsigned long *words);
+pixel32 draw_string_packed_color(void);
+int dc_native_text_quads_on(void);
+int dc_native_text_quads_replay(unsigned long const *key, long key_words, unsigned long text_argb,
+	unsigned long shadow_argb, point2d *cursor);
+void dc_native_text_quads_record(unsigned long const *key, long key_words, unsigned long text_argb,
+	unsigned long shadow_argb);
+void dc_native_text_quads_record_end(int keep, point2d const *cursor);
+void dc_native_text_quads_reset(void);
+
+enum
+{
+	TEXT_QUADS_KEY_WORDS = 48,
+};
+
+static unsigned long text_quads_word(
+	real value)
+{
+	union { real value; unsigned long word; } bits;
+
+	bits.value = value;
+	return bits.word;
+}
+
+static unsigned long text_quads_rectangle(
+	rectangle2d const *rectangle,
+	boolean second)
+{
+	return second ?
+		(unsigned long)(unsigned short)rectangle->x1 | (unsigned long)(unsigned short)rectangle->y1 << 16 :
+		(unsigned long)(unsigned short)rectangle->x0 | (unsigned long)(unsigned short)rectangle->y0 << 16;
+}
+
+/* the words of a string's key, or 0 for a string not kept */
+static long text_quads_key(
+	unsigned long *key,
+	struct bitmap_data const *bitmap,
+	rectangle2d const *window_bounds,
+	rectangle2d const *viewport_bounds,
+	short height_adjust,
+	wchar_t const *string)
+{
+	long count;
+	long index;
+
+	/* (text drawn scaled, the names over players' heads, moves with them
+	nearly every frame: not kept, so as not to push out what is kept) */
+	if (text_scale != 1.0f)
+		return 0;
+	count = draw_string_layout_key(key);
+	if (!count)
+		return 0;
+	key[count++] = text_quads_rectangle(&global_window_parameters.camera.viewport_bounds, FALSE);
+	key[count++] = text_quads_rectangle(&global_window_parameters.camera.viewport_bounds, TRUE);
+	key[count++] = text_quads_rectangle(&render.camera.viewport_bounds, FALSE);
+	key[count++] = text_quads_rectangle(&render.camera.viewport_bounds, TRUE);
+	key[count++] = text_quads_rectangle(window_bounds, FALSE);
+	key[count++] = text_quads_rectangle(window_bounds, TRUE);
+	key[count++] = text_quads_rectangle(viewport_bounds, FALSE);
+	key[count++] = text_quads_rectangle(viewport_bounds, TRUE);
+	key[count++] = (unsigned long)(unsigned short)height_adjust;
+	key[count++] = text_quads_word(text_scale);
+	key[count++] = text_quads_word(text_scale_origin_x);
+	key[count++] = text_quads_word(text_scale_origin_y);
+	key[count++] = (unsigned long)bitmap;
+	key[count++] = halo_dc_text_cache_serial;
+	for (index = 0; string[index]; index += 2)
+	{
+		if (count == TEXT_QUADS_KEY_WORDS)
+			return 0;
+		key[count++] = (unsigned long)(word)string[index] |
+			(string[index + 1] ? (unsigned long)(word)string[index + 1] << 16 : 0);
+		if (!string[index + 1])
+			break;
+	}
+	return count;
+}
+#endif
 
 /* ---------- public code */
 
@@ -294,13 +415,27 @@ rasterizer_text_cache_initialize(
 		{
 			hardware_character_cache.bitmap = bitmap;
 			hardware_character_cache.initialized = TRUE;
+#ifdef HALO_DREAMCAST
+			halo_dc_text_cache_texels = bitmap_2d_address(bitmap, 0, 0, 0);
+			halo_dc_text_cache_texture = bitmap->hardware_format;
+			halo_dc_text_cache_serial++;
+			text_cache_dirty_y0 = 0;
+			text_cache_dirty_y1 = HARDWARE_CHARACTER_CACHE_BITMAP_HEIGHT;
+#endif
 
 			/* port: the high-res text atlas's placeholder */
+#ifdef HALO_DREAMCAST
+			/* port: none on the Dreamcast, which draws no high-res text
+			(dc_xbox_assets.c): the atlas and its texture took 192 KB of
+			the heap (an internal note, "The heap diet") */
+			hires_text_atlas = NULL;
+#else
 			hires_text_atlas = bitmap_2d_new(
 				HIRES_TEXT_ATLAS_BITMAP_SIZE,
 				HIRES_TEXT_ATLAS_BITMAP_SIZE,
 				0,
 				_bitmap_format_a4r4g4b4);
+#endif
 			if (hires_text_atlas && !rasterizer_bitmap_new(hires_text_atlas))
 			{
 				bitmap_delete(hires_text_atlas);
@@ -338,12 +473,54 @@ rasterizer_text_set_shadow_color(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_N150_GP
+/* port: PROBE (phase N150's GP, --probe-define HALO_DC_PROBE_N150_GP; off in every build): the HUD fonts' printable
+characters put in the character cache at the map's first string (game_engine.c's halo_dc_n150_text_preload names the
+fonts), so a message's first draw in the game adds none: the same glyphs, drawn from the same cache, the text the same.
+The first death's message drew 13 new glyphs in its frame (+16-18 console ms of HUD at 4 views; N150) */
+static boolean text_preloaded = FALSE;
+boolean halo_dc_n150_text_preload(void); /* game_engine.c: FALSE before a game */
+unsigned long halo_dc_n150_preloaded_glyphs = 0;
+
+void rasterizer_text_preload_font(
+	long font_index)
+{
+	struct font_header *font;
+	word code;
+
+	if (font_index == NONE || !hardware_character_cache.initialized)
+		return;
+	font = font_definition_get(font_index);
+	for (code = 32; code < 127; code++)
+	{
+		struct font_character *font_character = font_get_character_by_ascii_code(font, code);
+
+		if (font_character && font_character->hardware_character_index == NONE)
+		{
+			cache_hardware_format_character(font, font_character);
+			halo_dc_n150_preloaded_glyphs++;
+		}
+	}
+}
+
+static void text_preload_once(
+	void)
+{
+	if (!text_preloaded && hardware_character_cache.initialized)
+		text_preloaded = halo_dc_n150_text_preload();
+}
+#endif
+
 void
 rasterizer_text_cache_flush(
 	void)
 {
 	struct hardware_character *hardware_character;
 	long hardware_character_count;
+
+#ifdef HALO_DC_PROBE_N150_GP
+	text_preloaded = FALSE;
+#endif
 
 	if (hardware_character_cache.initialized)
 	{
@@ -360,6 +537,10 @@ rasterizer_text_cache_flush(
 	/* port: the next map's font tags may be at the same addresses */
 	memset(hires_text_fonts, 0, sizeof(hires_text_fonts));
 	hires_text_next_font = 0;
+#ifdef HALO_DC_TEXT_QUADS_CODE
+	/* port: (phase N90) and the strings' quads kept from them */
+	dc_native_text_quads_reset();
+#endif
 
 	return;
 }
@@ -371,6 +552,10 @@ rasterizer_text_cache_dispose(
 	if (hardware_character_cache.initialized)
 	{
 		rasterizer_text_cache_flush();
+#ifdef HALO_DREAMCAST
+		halo_dc_text_cache_texels = NULL;
+		halo_dc_text_cache_texture = NULL;
+#endif
 		bitmap_delete(hardware_character_cache.bitmap);
 		hardware_character_cache.initialized = FALSE;
 		if (hires_text_atlas)
@@ -400,7 +585,12 @@ rasterizer_draw_character(
 	/* port: the string's characters so far drawn before a character is
 	cached, which can give another's place in the cache to it */
 	if (font_character->hardware_character_index == NONE)
+	{
+#ifdef HALO_DC_HUD_GLYPH_COUNT
+		halo_dc_glyph_counts[2]++;
+#endif
 		rasterizer_text_flush();
+	}
 	cache_hardware_format_character(font, font_character);
 
 	if (font_character->hardware_character_index != NONE)
@@ -441,6 +631,14 @@ rasterizer_draw_string(
 {
 	boolean drop_shadow = TRUE;
 
+#ifdef HALO_DC_HUD_HALF_RATE_ANY
+	/* port: (phase HA, dc_hud_half.h) a frame the view's HUD is sent again: its code's text not laid out */
+	if (dc_hud_half_muted)
+		return;
+#endif
+#ifdef HALO_DC_PROBE_N150_GP
+	text_preload_once();
+#endif
 	if (rasterizer_debug_options.draw_dynamic_screen_geometry
 		&& global_window_parameters.rasterizer_target == _rasterizer_target_render_primary)
 	{
@@ -572,6 +770,14 @@ rasterizer_draw_unicode_string(
 {
 	boolean drop_shadow = TRUE;
 
+#ifdef HALO_DC_HUD_HALF_RATE_ANY
+	/* port: (phase HA, dc_hud_half.h) a frame the view's HUD is sent again: its code's text not laid out */
+	if (dc_hud_half_muted)
+		return;
+#endif
+#ifdef HALO_DC_PROBE_N150_GP
+	text_preload_once();
+#endif
 	if (rasterizer_debug_options.draw_dynamic_screen_geometry
 		&& global_window_parameters.rasterizer_target == _rasterizer_target_render_primary)
 	{
@@ -679,6 +885,45 @@ rasterizer_draw_unicode_string(
 			parameters.map[0] = bitmap;
 
 			rasterizer_text_begin(&parameters);
+#ifdef HALO_DC_TEXT_QUADS_CODE
+			/* port: (phase N90, above) the string's quads kept: drawn again
+			from them, or recorded as the layout draws them */
+			if (draw_character == rasterizer_draw_character_with_dropshadow && dc_native_text_quads_on())
+			{
+				unsigned long key[TEXT_QUADS_KEY_WORDS];
+				long key_words = text_quads_key(key, bitmap, &window_bounds, &viewport_bounds, height_adjust, string);
+
+				if (key_words)
+				{
+					pixel32 text_color = draw_string_packed_color();
+					pixel32 shadow_color = global_shadow_color ? global_shadow_color : (text_color & 0xFF000000);
+					unsigned long serial = halo_dc_text_cache_serial;
+					point2d cursor;
+
+					if (dc_native_text_quads_replay(key, key_words, text_color, shadow_color, &cursor))
+					{
+						if (cursor_reference)
+							*cursor_reference = cursor;
+						rasterizer_text_end();
+						return;
+					}
+					dc_native_text_quads_record(key, key_words, text_color, shadow_color);
+					draw_unicode_string(
+						draw_character,
+						&window_bounds,
+						&cursor,
+						&viewport_bounds,
+						height_adjust,
+						string);
+					rasterizer_text_end();
+					/* (a character added while it was laid out: not kept) */
+					dc_native_text_quads_record_end(serial == halo_dc_text_cache_serial, &cursor);
+					if (cursor_reference)
+						*cursor_reference = cursor;
+					return;
+				}
+			}
+#endif
 			draw_unicode_string(
 				draw_character,
 				&window_bounds,
@@ -709,7 +954,12 @@ rasterizer_draw_character_with_dropshadow(
 	/* port: the string's characters so far drawn before a character is
 	cached, which can give another's place in the cache to it */
 	if (font_character->hardware_character_index == NONE)
+	{
+#ifdef HALO_DC_HUD_GLYPH_COUNT
+		halo_dc_glyph_counts[2]++;
+#endif
 		rasterizer_text_flush();
+	}
 	cache_hardware_format_character(font, font_character);
 
 	if (font_character->hardware_character_index != NONE)
@@ -1097,6 +1347,9 @@ flush_hardware_character(
 
 	if (hardware_character->character)
 	{
+#ifdef HALO_DC_HUD_GLYPH_COUNT
+		halo_dc_glyph_counts[1]++;
+#endif
 		hardware_character->character->hardware_character_index = NONE;
 
 		if (hardware_character->character->pad == magic_number)
@@ -1135,6 +1388,9 @@ cache_hardware_format_character(
 		match_assert("c:\\halo\\SOURCE\\rasterizer\\rasterizer_text.c", 646, font_character->bitmap_height<=HARDWARE_CHARACTER_CACHE_BITMAP_HEIGHT);
 
 		font_character->pad = magic_number;
+#ifdef HALO_DC_HUD_GLYPH_COUNT
+		halo_dc_glyph_counts[0]++;
+#endif
 
 		if (cell_width + hardware_character_cache.x0 > HARDWARE_CHARACTER_CACHE_BITMAP_WIDTH)
 		{
@@ -1223,6 +1479,21 @@ cache_hardware_format_character(
 		}
 
 		rasterizer_bitmap_changed(hardware_character_cache.bitmap);
+#ifdef HALO_DREAMCAST
+		halo_dc_text_cache_serial++;
+		if (text_cache_dirty_y1 <= text_cache_dirty_y0)
+		{
+			text_cache_dirty_y0 = hardware_character->y0;
+			text_cache_dirty_y1 = (short)(hardware_character->y0 + cell_height);
+		}
+		else
+		{
+			if (hardware_character->y0 < text_cache_dirty_y0)
+				text_cache_dirty_y0 = hardware_character->y0;
+			if (hardware_character->y0 + cell_height > text_cache_dirty_y1)
+				text_cache_dirty_y1 = (short)(hardware_character->y0 + cell_height);
+		}
+#endif
 
 		hardware_character_cache.x0 += cell_width;
 		hardware_character_cache.write_index = (hardware_character_cache.write_index + 1) & (MAXIMUM_HARDWARE_CHARACTERS - 1);

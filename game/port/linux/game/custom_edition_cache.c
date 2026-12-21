@@ -60,7 +60,14 @@ of changes to it from the faults writes take (port/linux/src/memory_watch.c);
 the kernel fails a read into such memory instead of faulting. Reads for the
 game therefore land here first and are copied, as the platform's own file
 layer does (port/linux/src/xbox_files.c, read_at). */
+#ifdef HALO_DREAMCAST
+/* port: the Dreamcast reads no Custom Edition map (custom_edition_maps.c)
+and watches no memory: a small staging buffer, not 64 KB of its memory
+(the reads go through it in pieces of any size) */
+#define READ_STAGING_BYTES 0x800
+#else
 #define READ_STAGING_BYTES 0x10000
+#endif
 
 /* ---------- structures */
 

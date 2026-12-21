@@ -65,6 +65,7 @@ same datum index (identifier and all), so that any message can name one:
 #include "cutscene/cinematics.h"
 #include "network_coop.h"
 #include "network_distributed.h"
+#include "network_counts.h"
 #include "profile_sections.h"
 
 #include <math.h>
@@ -325,6 +326,31 @@ struct distributed_inventory_message
 
 /* ---------- globals */
 
+/* port: the Dreamcast's network disc keeps the units' inventories (the
+host's) and damage animations (a client's), and the dead bipeds (a
+client's), in slots of their absolute index, each slot keyed by its unit,
+not one for each of the map's 2,048 objects (155 KB of .bss together; LAN
+M1). A multiplayer game has its 16 players' bipeds and the vehicles; two
+units of one slot take it in turn, so the host sends their inventories to
+every client again, and a client plays its own pick of the other's
+animation, as a local game does (a power of two each) */
+#if defined(HALO_DREAMCAST)
+#define HOST_INVENTORY_SLOTS 256
+#define CLIENT_DAMAGE_ANIMATION_SLOTS 128
+#define CLIENT_DEAD_SLOTS 64
+#define HOST_INVENTORY(absolute_index) objects_host_inventories[distributed_host_inventory_slot(absolute_index)]
+#define CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index) ((absolute_index) & (CLIENT_DAMAGE_ANIMATION_SLOTS - 1))
+#define CLIENT_DEAD_SLOT(absolute_index) ((absolute_index) & (CLIENT_DEAD_SLOTS - 1))
+static long distributed_host_inventory_slot(long absolute_index);
+#else
+#define HOST_INVENTORY_SLOTS MAXIMUM_TRACKED_OBJECTS
+#define CLIENT_DAMAGE_ANIMATION_SLOTS MAXIMUM_TRACKED_OBJECTS
+#define CLIENT_DEAD_SLOTS MAXIMUM_TRACKED_OBJECTS
+#define HOST_INVENTORY(absolute_index) objects_host_inventories[absolute_index]
+#define CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index) (absolute_index)
+#define CLIENT_DEAD_SLOT(absolute_index) (absolute_index)
+#endif
+
 /* the host: the objects it has told its clients of, by absolute index
 (the object's datum index), NONE for none */
 static long objects_host_told[MAXIMUM_TRACKED_OBJECTS];
@@ -347,7 +373,28 @@ static struct
 	long time;
 	long ammunition_time;
 	long carried_time;
-} objects_host_inventories[MAXIMUM_TRACKED_OBJECTS];
+#if defined(HALO_DREAMCAST)
+	/* port: the unit's absolute index (NONE: no unit's) */
+	long absolute_index;
+#endif
+} objects_host_inventories[HOST_INVENTORY_SLOTS];
+#if defined(HALO_DREAMCAST)
+/* port: the unit's slot, taken from another unit as a new game has it */
+static long distributed_host_inventory_slot(
+	long absolute_index)
+{
+	long slot = absolute_index & (HOST_INVENTORY_SLOTS - 1);
+
+	if (objects_host_inventories[slot].absolute_index != absolute_index)
+	{
+		csmemset(&objects_host_inventories[slot], 0, sizeof(objects_host_inventories[slot]));
+		objects_host_inventories[slot].carried_time = NONE;
+		objects_host_inventories[slot].ammunition_time = NONE;
+		objects_host_inventories[slot].absolute_index = absolute_index;
+	}
+	return slot;
+}
+#endif
 /* ... each client machine, found once a tick: where its players' living
 units are, those units, and the vehicles they drive (with the player's
 absolute index); and where every player's living unit is, for a machine
@@ -417,7 +464,7 @@ static struct
 {
 	long object_index;
 	long time;
-} objects_client_dead[MAXIMUM_TRACKED_OBJECTS];
+} objects_client_dead[CLIENT_DEAD_SLOTS]; /* port: (MAXIMUM_TRACKED_OBJECTS) */
 /* ... its own objects made since the last tick (of any kind: those of the
 kinds the host has go), and whether to look through all the objects
 instead (the host's all told, too many made, or made where it cannot say) */
@@ -949,7 +996,7 @@ static struct
 	short animation_index[NUMBER_OF_UNIT_DAMAGE_ANIMATIONS];
 	byte number[NUMBER_OF_UNIT_DAMAGE_ANIMATIONS];
 	long time[NUMBER_OF_UNIT_DAMAGE_ANIMATIONS];
-} client_damage_animations[MAXIMUM_TRACKED_OBJECTS];
+} client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOTS]; /* port: (MAXIMUM_TRACKED_OBJECTS) */
 
 /* whether the animation is one of the unit's graph */
 static boolean distributed_unit_has_animation(
@@ -987,14 +1034,14 @@ short network_objects_damage_animation(
 		host_damage_animations[host_damage_animation_count++].sends = DAMAGE_ANIMATION_SENDS;
 	}
 	else if (connection == _game_connection_network_client && absolute_index >= 0 &&
-		absolute_index < MAXIMUM_TRACKED_OBJECTS && client_damage_animations[absolute_index].unit_index == unit_index)
+		absolute_index < MAXIMUM_TRACKED_OBJECTS && client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)].unit_index == unit_index)
 	{
-		long *time = &client_damage_animations[absolute_index].time[type];
+		long *time = &client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)].time[type];
 
 		if (*time != NONE && game_time_get() - *time < DAMAGE_ANIMATION_KEPT_TICKS)
 		{
 			*time = NONE;
-			return client_damage_animations[absolute_index].animation_index[type];
+			return client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)].animation_index[type];
 		}
 	}
 	return animation_index;
@@ -1047,22 +1094,22 @@ void network_objects_handle_damage_animations(
 		{
 			continue;
 		}
-		if (client_damage_animations[absolute_index].unit_index != animation->unit_index)
+		if (client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)].unit_index != animation->unit_index)
 		{
-			csmemset(&client_damage_animations[absolute_index], 0, sizeof(client_damage_animations[absolute_index]));
-			client_damage_animations[absolute_index].unit_index = animation->unit_index;
+			csmemset(&client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)], 0, sizeof(client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)]));
+			client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)].unit_index = animation->unit_index;
 			for (type = 0; type < NUMBER_OF_UNIT_DAMAGE_ANIMATIONS; type++)
-				client_damage_animations[absolute_index].time[type] = NONE;
+				client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)].time[type] = NONE;
 		}
 		/* (a pick sent again) */
-		else if (client_damage_animations[absolute_index].number[animation->type] == animation->number)
+		else if (client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)].number[animation->type] == animation->number)
 		{
 			continue;
 		}
-		client_damage_animations[absolute_index].number[animation->type] = animation->number;
-		client_damage_animations[absolute_index].animation_index[animation->type] = animation->animation_index;
+		client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)].number[animation->type] = animation->number;
+		client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)].animation_index[animation->type] = animation->animation_index;
 		/* (replayed here already: switched to the host's if it has only just begun) */
-		client_damage_animations[absolute_index].time[animation->type] =
+		client_damage_animations[CLIENT_DAMAGE_ANIMATION_SLOT(absolute_index)].time[animation->type] =
 			unit_port_correct_damage_animation(animation->unit_index, animation->type, animation->animation_index) ?
 			NONE : game_time_get();
 	}
@@ -1239,7 +1286,8 @@ void network_objects_client_asked(
 		return;
 	}
 	distributed_host_update_objects();
-	for (absolute_index = 0; absolute_index < objects_host_told_count; absolute_index++)
+	/* port: (every slot's, on the Dreamcast) */
+	for (absolute_index = 0; absolute_index < MIN(objects_host_told_count, HOST_INVENTORY_SLOTS); absolute_index++)
 	{
 		/* (what every unit carries, with the next of them) */
 		objects_host_inventories[absolute_index].checksum = 0;
@@ -1447,9 +1495,20 @@ times), and a few at rest, round them all */
 static void distributed_host_send_states(
 	void)
 {
+	/* port: the Dreamcast's network disc gathers 256 a tick (a multiplayer
+	game's moving objects, and those at rest in their turn); one past them
+	waits for a tick with room. Every object took 92 KB of .bss (LAN M1) */
+#if defined(HALO_DC_NET_DIET)
+	/* port: 128 (phase ND, B3; build.py --no-net-diet bisects): see the "host states" line of a fight's log */
+	enum { HOST_STATES_PER_TICK = 128 };
+#elif defined(HALO_DREAMCAST)
+	enum { HOST_STATES_PER_TICK = 256 };
+#else
+	enum { HOST_STATES_PER_TICK = MAXIMUM_TRACKED_OBJECTS + RESTING_STATES_PER_TICK };
+#endif
 	/* (one come to rest may be in its turn too) */
-	static struct distributed_object_state states[MAXIMUM_TRACKED_OBJECTS + RESTING_STATES_PER_TICK];
-	static byte kinds[MAXIMUM_TRACKED_OBJECTS + RESTING_STATES_PER_TICK];
+	static struct distributed_object_state states[HOST_STATES_PER_TICK];
+	static byte kinds[HOST_STATES_PER_TICK];
 	struct distributed_object_state_message message;
 	short limit = MIN(MAXIMUM_ENTRIES_PER_MESSAGE, DATAGRAM_ENTRIES(struct distributed_object_state));
 	short resting = 0;
@@ -1475,11 +1534,17 @@ static void distributed_host_send_states(
 			objects_host_rest_times[absolute_index] = game_time_get();
 		if (at_rest && !distributed_host_rest_state_due(absolute_index))
 			continue;
+		if (state_count >= HOST_STATES_PER_TICK) /* port: (none past the gathered) */
+		{
+			NET_REFUSED("host states");
+			continue;
+		}
 		distributed_state_from_object(object_index, &states[state_count]);
 		kinds[state_count++] = at_rest ? _host_state_to_all : _host_state_moving;
 	}
 	/* those at rest from the cursor on, round to it */
-	for (step = 0; step < told_count && resting < RESTING_STATES_PER_TICK; step++)
+	for (step = 0; step < told_count && resting < RESTING_STATES_PER_TICK &&
+		state_count < HOST_STATES_PER_TICK; step++) /* port: (none past the gathered) */
 	{
 		long object_index;
 
@@ -1492,6 +1557,7 @@ static void distributed_host_send_states(
 		distributed_state_from_object(object_index, &states[state_count]);
 		kinds[state_count++] = _host_state_to_all;
 	}
+	NET_PEAK("host states", state_count, HOST_STATES_PER_TICK);
 	for (machine_number = 0; machine_number < objects_host_viewers.count; machine_number++)
 	{
 		long machine_index = objects_host_viewers.indices[machine_number];
@@ -1630,9 +1696,17 @@ see its shots less) */
 static void distributed_host_send_inventories(
 	void)
 {
-	static struct distributed_inventory inventories[MAXIMUM_TRACKED_OBJECTS];
-	static byte kinds[MAXIMUM_TRACKED_OBJECTS];
-	static real_point3d origins[MAXIMUM_TRACKED_OBJECTS];
+	/* port: the Dreamcast's network disc gathers a message's worth of units
+	(a multiplayer game's 16 players and their vehicles); the map's 2,048
+	objects took 157 KB of .bss (LAN M1) */
+#if defined(HALO_DREAMCAST)
+	enum { HOST_INVENTORY_UNITS = MAXIMUM_ENTRIES_PER_MESSAGE };
+#else
+	enum { HOST_INVENTORY_UNITS = MAXIMUM_TRACKED_OBJECTS };
+#endif
+	static struct distributed_inventory inventories[HOST_INVENTORY_UNITS];
+	static byte kinds[HOST_INVENTORY_UNITS];
+	static real_point3d origins[HOST_INVENTORY_UNITS];
 	struct distributed_inventory_message message;
 	short limit = MIN(MAXIMUM_ENTRIES_PER_MESSAGE, DATAGRAM_ENTRIES(struct distributed_inventory));
 	long inventory_count = 0;
@@ -1641,7 +1715,7 @@ static void distributed_host_send_inventories(
 	short machine_number;
 
 	object_iterator_new(&iterator, _object_mask_unit, 0);
-	while (object_iterator_next(&iterator) && inventory_count < MAXIMUM_TRACKED_OBJECTS)
+	while (object_iterator_next(&iterator) && inventory_count < HOST_INVENTORY_UNITS) /* port: (MAXIMUM_TRACKED_OBJECTS) */
 	{
 		struct unit_datum *unit = unit_get(iterator.index);
 		long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.index);
@@ -1659,9 +1733,9 @@ static void distributed_host_send_inventories(
 		/* (one carrying nothing, as it has come to for a while: its last
 		weapon out of its hands everywhere, and then no more of it) */
 		if (carries)
-			objects_host_inventories[absolute_index].carried_time = game_time_get();
-		else if (objects_host_inventories[absolute_index].carried_time == NONE ||
-			game_time_get() - objects_host_inventories[absolute_index].carried_time >= EMPTY_INVENTORY_TICKS)
+			HOST_INVENTORY(absolute_index).carried_time = game_time_get();
+		else if (HOST_INVENTORY(absolute_index).carried_time == NONE ||
+			game_time_get() - HOST_INVENTORY(absolute_index).carried_time >= EMPTY_INVENTORY_TICKS)
 		{
 			continue;
 		}
@@ -1670,20 +1744,20 @@ static void distributed_host_send_inventories(
 		/* (its weapons, the one in hand and its grenades: the bytes up to the
 		ammunition) */
 		weapons_checksum = distributed_checksum(inventory, (long)offsetof(struct distributed_inventory, rounds_total));
-		if (objects_host_inventories[absolute_index].weapons_checksum != weapons_checksum ||
-			game_time_get() - objects_host_inventories[absolute_index].time >= INVENTORY_REFRESH_TICKS)
+		if (HOST_INVENTORY(absolute_index).weapons_checksum != weapons_checksum ||
+			game_time_get() - HOST_INVENTORY(absolute_index).time >= INVENTORY_REFRESH_TICKS)
 		{
 			kind = _host_inventory_to_all;
-			objects_host_inventories[absolute_index].time = game_time_get();
-			objects_host_inventories[absolute_index].ammunition_time = NONE;
+			HOST_INVENTORY(absolute_index).time = game_time_get();
+			HOST_INVENTORY(absolute_index).ammunition_time = NONE;
 		}
-		else if (objects_host_inventories[absolute_index].checksum != checksum)
+		else if (HOST_INVENTORY(absolute_index).checksum != checksum)
 		{
 			kind = _host_inventory_ammunition;
-			objects_host_inventories[absolute_index].ammunition_time = game_time_get();
+			HOST_INVENTORY(absolute_index).ammunition_time = game_time_get();
 		}
-		else if (objects_host_inventories[absolute_index].ammunition_time != NONE &&
-			game_time_get() - objects_host_inventories[absolute_index].ammunition_time <
+		else if (HOST_INVENTORY(absolute_index).ammunition_time != NONE &&
+			game_time_get() - HOST_INVENTORY(absolute_index).ammunition_time <
 				MAXIMUM_OBJECT_PERIOD_TICKS * INVENTORY_INTERVAL_TICKS)
 		{
 			kind = _host_inventory_ammunition_lately;
@@ -1692,8 +1766,8 @@ static void distributed_host_send_inventories(
 		{
 			continue;
 		}
-		objects_host_inventories[absolute_index].checksum = checksum;
-		objects_host_inventories[absolute_index].weapons_checksum = weapons_checksum;
+		HOST_INVENTORY(absolute_index).checksum = checksum;
+		HOST_INVENTORY(absolute_index).weapons_checksum = weapons_checksum;
 		kinds[inventory_count] = kind;
 		object_get_origin(iterator.index, &origins[inventory_count]);
 		inventory_count++;
@@ -1728,7 +1802,7 @@ static void distributed_host_send_inventories(
 					short period = distributed_host_object_period(machine_number, &origins[index]);
 
 					if ((round + absolute_index) % period != 0 ||
-						game_time_get() - objects_host_inventories[absolute_index].ammunition_time >=
+						game_time_get() - HOST_INVENTORY(absolute_index).ammunition_time >=
 							period * INVENTORY_INTERVAL_TICKS)
 					{
 						continue;
@@ -2522,12 +2596,12 @@ static void distributed_client_dead_biped(
 
 	if (!unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit) || unit->unit.player_index != NONE)
 		return;
-	if (objects_client_dead[absolute_index].object_index != object_index)
+	if (objects_client_dead[CLIENT_DEAD_SLOT(absolute_index)].object_index != object_index)
 	{
-		objects_client_dead[absolute_index].object_index = object_index;
-		objects_client_dead[absolute_index].time = game_time_get();
+		objects_client_dead[CLIENT_DEAD_SLOT(absolute_index)].object_index = object_index;
+		objects_client_dead[CLIENT_DEAD_SLOT(absolute_index)].time = game_time_get();
 	}
-	else if (game_time_get() - objects_client_dead[absolute_index].time >= DEAD_BIPED_FALLBACK_TICKS)
+	else if (game_time_get() - objects_client_dead[CLIENT_DEAD_SLOT(absolute_index)].time >= DEAD_BIPED_FALLBACK_TICKS)
 	{
 		unit_kill_silent(object_index);
 		unit_kill_no_statistics(object_index);
@@ -3218,10 +3292,10 @@ void network_objects_new_game(
 		objects_host_told[absolute_index] = NONE;
 		objects_host_state_moving[absolute_index] = FALSE;
 		objects_host_rest_times[absolute_index] = NONE;
-		objects_host_inventories[absolute_index].carried_time = NONE;
-		objects_host_inventories[absolute_index].ammunition_time = NONE;
+		HOST_INVENTORY(absolute_index).carried_time = NONE;
+		HOST_INVENTORY(absolute_index).ammunition_time = NONE;
 		objects_client_has[absolute_index] = NONE;
-		objects_client_dead[absolute_index].object_index = NONE;
+		objects_client_dead[CLIENT_DEAD_SLOT(absolute_index)].object_index = NONE;
 	}
 	objects_host_told_count = 0;
 	objects_host_resting_cursor = 0;

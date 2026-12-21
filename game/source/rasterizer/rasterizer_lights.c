@@ -82,6 +82,7 @@ symbols in this file:
 
 #include "cseries.h"
 #include "errors.h"
+#include "dc_highwater.h" /* port: build.py --highwater */
 #include "bitmaps/bitmaps.h"
 #include "interface/hud_draw.h"
 #include "bitmaps/bitmap_color_conversion.h"
@@ -103,6 +104,26 @@ symbols in this file:
 #include "rasterizer/xbox/rasterizer_xbox.h"
 #include "main/main.h"
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h"
+#endif
+#if defined(HALO_DC_FLARE_OCCLUSION) || defined(HALO_DC_NATIVE_FLARES_AB)
+/* port: phase N45 step 2 (build.py --flare-occlusion, or the A/B window of --native-flares-ab): a flare behind a wall
+hidden, as the Xbox's depth test hides it */
+#include "physics/collisions.h"
+#define FLARE_OCCLUSION_BUILT 1
+#endif
+/* port: (the held weapons' flares' cost, 2026-11-21; build.py --flares-lean, dc_bench.h's
+DC_FLARES_LEAN) the first-person weapon's projection (view_fov.c) entered once for a run of a view's
+first-person flares and left where the run ends, not entered and left about each: each entry rebuilds two frustums and
+each exit copies the cameras and frustums back; and a reflection's texture not set again where it is the one set (the
+tint's set draws the sprites batched before it). The flares are tested and drawn in the same order, each in the same
+projection: the same picture. Off: Flycast reads it about 0 (-0.03 ms of 0.48 at Chill Out's four-pistol spawn); it is
+a cache-kind candidate for the console */
+#ifndef DC_FLARES_LEAN
+#define DC_FLARES_LEAN 0
+#endif
+
 
 /* ---------- constants */
 
@@ -354,11 +375,82 @@ static void lens_flare_data_error(
 
 /* ---------- globals */
 
-static struct lens_flare_occlusion_test_results local_lens_flare_occlusion_test_results[MAXIMUM_LIGHTS_PER_MAP] = {0};
-static byte local_lens_flare_occlusion_test_results2[MAXIMUM_LENS_FLARE_MARKERS_PER_STRUCTURE+MAXIMUM_QUEUED_LENS_FLARES][MAXIMUM_WINDOWS];
-static struct rasterizer_lens_flare_submit_parameters local_lens_flare_parameters[MAXIMUM_LENS_FLARES_PER_FRAME] = {0};
+#if defined(HALO_DREAMCAST) && !defined(HALO_DC_DISC_CAMPAIGN) && !defined(HALO_DC_NETWORK)
+/* port: the multiplayer program's lens flare tables, sized from the most any
+of its 13 maps and scenes used (build.py --highwater, 2026-10-29: the most
+flares submitted in a frame 201 at four players, light index 31, BSP markers
+892 of putput's) with room; the flares 512, 2.5x it (a firing stress did
+not raise it, and the dynamic lights are 128 a window at most). A flare past
+one is dropped, said once (lens_flare_data_error): 104,224 bytes became
+33,312 */
+#define LENS_FLARE_OCCLUSION_LIGHTS 256
+#define LENS_FLARE_OCCLUSION_MARKERS 1024
+#define LENS_FLARES_PER_FRAME 512
+#elif defined(HALO_DREAMCAST)
+/* port: the Dreamcast's occlusion results hold 8192 BSP markers (the stock
+levels' most is d40's 4616), not every marker index a short reaches: 256 KB
+became 32 KB. Markers past it are skipped as the ones past a short's are
+(rasterizer_lights_submit_structure_lens_flares' marker_count) */
+#define LENS_FLARE_OCCLUSION_LIGHTS MAXIMUM_LIGHTS_PER_MAP
+#define LENS_FLARE_OCCLUSION_MARKERS 8192
+#define LENS_FLARES_PER_FRAME MAXIMUM_LENS_FLARES_PER_FRAME
+#else
+#define LENS_FLARE_OCCLUSION_LIGHTS MAXIMUM_LIGHTS_PER_MAP
+#define LENS_FLARE_OCCLUSION_MARKERS MAXIMUM_LENS_FLARE_MARKERS_PER_STRUCTURE
+#define LENS_FLARES_PER_FRAME MAXIMUM_LENS_FLARES_PER_FRAME
+#endif
+static struct lens_flare_occlusion_test_results local_lens_flare_occlusion_test_results[LENS_FLARE_OCCLUSION_LIGHTS] = {0}; /* port: (LENS_FLARE_OCCLUSION_LIGHTS) */
+static byte local_lens_flare_occlusion_test_results2[LENS_FLARE_OCCLUSION_MARKERS+MAXIMUM_QUEUED_LENS_FLARES][MAXIMUM_WINDOWS]; /* port: (LENS_FLARE_OCCLUSION_MARKERS) */
+static struct rasterizer_lens_flare_submit_parameters local_lens_flare_parameters[LENS_FLARES_PER_FRAME] = {0}; /* port: (LENS_FLARES_PER_FRAME) */
 static long local_lens_flare_count = 0;
+
+#ifdef FLARE_OCCLUSION_BUILT
+/* port: phase N45 step 2. The Dreamcast has no depth test to count a flare's pixels with (the device's answer is "all seen",
+so every flare in a visible cluster shows through walls and players). A structure ray from the eye to the flare's occlusion
+point decides instead, kept for each flare and view (the results' own slots, beside them): bit 0 hidden, bits 1-7 the
+frame it was cast in (mod 128); recast every fourth frame (a flare's own phase), or at once when the memo is 8 frames old.
+The ray is the structure's front-facing surfaces, as N17's objects' (render_objects.c). It changes the picture */
+#define FLARE_RAY_PERIOD 4
+#define FLARE_RAY_STALE 8
+static byte local_flare_ray_memo[sizeof(local_lens_flare_occlusion_test_results)];
+static byte local_flare_ray_memo2[sizeof(local_lens_flare_occlusion_test_results2)];
+static byte local_flare_ray_hidden[LENS_FLARES_PER_FRAME]; /* the frame's flares (by index) a ray found hidden */
+static const unsigned long flare_ray_flags =
+	FLAG(_collision_test_front_facing_surfaces_bit) | FLAG(_collision_test_structure_bit) |
+	FLAG(_collision_test_ignore_two_sided_surfaces_bit) | FLAG(_collision_test_ignore_invisible_surfaces_bit) |
+	FLAG(_collision_test_ignore_breakable_surfaces_bit);
+#endif
 extern short global_screenshot_count;
+
+/* port: (M, the held weapons' flares from their markers: object_lights.c takes BSP marker slots from the top, which
+no map's BSP reaches (the most is d40's 4616 of 8192) and which no BSP flare uses where M is in force (2-4 views)) */
+long rasterizer_lens_flare_marker_slot_count(
+	void)
+{
+	return LENS_FLARE_OCCLUSION_MARKERS;
+}
+
+void rasterizer_lens_flare_marker_slots_clear(
+	long first,
+	long count)
+{
+	if (first < 0 || count <= 0 || first + count > LENS_FLARE_OCCLUSION_MARKERS)
+		return;
+	/* (a marker slot's row is its index after the queued flares', rasterizer_lens_flare_submit) */
+	memset(local_lens_flare_occlusion_test_results2[first + MAXIMUM_QUEUED_LENS_FLARES], 0,
+		(size_t)count * sizeof(local_lens_flare_occlusion_test_results2[0]));
+#ifdef FLARE_OCCLUSION_BUILT
+	memset(&local_flare_ray_memo2[(first + MAXIMUM_QUEUED_LENS_FLARES) * sizeof(local_lens_flare_occlusion_test_results2[0])],
+		0, (size_t)count * sizeof(local_lens_flare_occlusion_test_results2[0]));
+#endif
+}
+
+/* (a flare's fade distance, 0 for none: its definition is this file's) */
+real rasterizer_lens_flare_far_fade_distance(
+	struct lens_flare_definition const *definition)
+{
+	return definition->far_fade_distance;
+}
 
 /* ---------- private code */
 
@@ -370,7 +462,7 @@ static void lens_flare_data_error(
 
 	if (!reported)
 	{
-		error(_error_silent, "### ERROR a BSP lens flare marker has a bad %s index; it is skipped", problem);
+		error(_error_silent, "### ERROR a lens flare has a bad %s index; it is skipped", problem);
 		reported= TRUE;
 	}
 
@@ -419,7 +511,7 @@ static byte *lens_flare_occlusion_test_results_get(
 		match_assert(
 			"c:\\halo\\SOURCE\\rasterizer\\rasterizer_lights.c",
 			88,
-			structure_lens_flare_index>=0 && structure_lens_flare_index<(MAXIMUM_LENS_FLARE_MARKERS_PER_STRUCTURE+MAXIMUM_QUEUED_LENS_FLARES));
+			structure_lens_flare_index>=0 && structure_lens_flare_index<(LENS_FLARE_OCCLUSION_MARKERS+MAXIMUM_QUEUED_LENS_FLARES)); /* port: (LENS_FLARE_OCCLUSION_MARKERS) */
 
 		return &local_lens_flare_occlusion_test_results2[structure_lens_flare_index][window_index];
 	}
@@ -427,12 +519,56 @@ static byte *lens_flare_occlusion_test_results_get(
 	match_assert(
 		"c:\\halo\\SOURCE\\rasterizer\\rasterizer_lights.c",
 		94,
-		lens_flare_parameters->light_index>=0 && lens_flare_parameters->light_index<MAXIMUM_LIGHTS_PER_MAP);
+		lens_flare_parameters->light_index>=0 && lens_flare_parameters->light_index<LENS_FLARE_OCCLUSION_LIGHTS); /* port: (LENS_FLARE_OCCLUSION_LIGHTS) */
 
 	return &local_lens_flare_occlusion_test_results[lens_flare_parameters->light_index].
 		data[lens_flare_parameters->lens_flare_index]
 		[lens_flare_parameters->compressed_window_index & _lens_flare_window_index_mask];
 }
+
+#ifdef FLARE_OCCLUSION_BUILT
+/* port: phase N45 step 2: TRUE when the flare's occlusion point is behind the structure, from the ray last cast for it */
+static boolean lens_flare_ray_hidden(
+	struct rasterizer_lens_flare_submit_parameters *lens_flare_parameters,
+	real_point3d const *occlusion_point)
+{
+	byte *result = lens_flare_occlusion_test_results_get(lens_flare_parameters);
+	byte *memo;
+	unsigned long offset;
+	long frame = render.frame_index;
+	long age;
+	boolean hidden;
+
+	if (lens_flare_parameters->light_index & _lens_flare_dynamic_light_flag)
+	{
+		offset = (unsigned long)(result - (byte *)local_lens_flare_occlusion_test_results2);
+		memo = &local_flare_ray_memo2[offset];
+	}
+	else
+	{
+		offset = (unsigned long)(result - (byte *)local_lens_flare_occlusion_test_results);
+		memo = &local_flare_ray_memo[offset];
+	}
+	age = (frame - (*memo >> 1)) & 127;
+	if (age < FLARE_RAY_STALE && ((frame + (long)(offset ^ (offset >> 2))) & (FLARE_RAY_PERIOD - 1)) != 0)
+	{
+		return (*memo & 1) != 0;
+	}
+	{
+		struct collision_result collision;
+		real_vector3d vector;
+
+		/* (a point on the surface the light sits on is short of it, as N17's samples are) */
+		vector.i = (occlusion_point->x - global_window_parameters.camera.position.x) * 0.99f;
+		vector.j = (occlusion_point->y - global_window_parameters.camera.position.y) * 0.99f;
+		vector.k = (occlusion_point->z - global_window_parameters.camera.position.z) * 0.99f;
+		hidden = collision_test_vector(flare_ray_flags, &global_window_parameters.camera.position, &vector, NONE,
+			&collision) && collision.type == _collision_result_structure;
+	}
+	*memo = (byte)(((frame & 127) << 1) | (hidden ? 1 : 0));
+	return hidden;
+}
+#endif
 
 static real lens_flare_evaluate_corona_rotation_function(
 	short corona_rotation_function,
@@ -524,6 +660,10 @@ void rasterizer_lights_reset_for_new_map(
 		0,
 		sizeof(local_lens_flare_occlusion_test_results));
 	memset(local_lens_flare_occlusion_test_results2, 0, sizeof(local_lens_flare_occlusion_test_results2));
+#ifdef FLARE_OCCLUSION_BUILT
+	memset(local_flare_ray_memo, 0, sizeof(local_flare_ray_memo));
+	memset(local_flare_ray_memo2, 0, sizeof(local_flare_ray_memo2));
+#endif
 	local_lens_flare_count = 0;
 
 	return;
@@ -553,7 +693,7 @@ void rasterizer_lens_flare_submit(
 	if (rasterizer_debug_options.draw_lens_flares && !screenshot_in_progress() &&
 		global_window_parameters.rasterizer_target==_rasterizer_target_render_primary)
 	{
-		if (local_lens_flare_count<MAXIMUM_LENS_FLARES_PER_FRAME)
+		if (local_lens_flare_count<LENS_FLARES_PER_FRAME) /* port: (LENS_FLARES_PER_FRAME) */
 		{
 			real_vector3d camera_offset;
 			real camera_distance;
@@ -571,7 +711,13 @@ void rasterizer_lens_flare_submit(
 			test's offset point and size, rasterizer_lens_flares_submit_occlusion_tests).
 			Not the first-person weapon's: it is drawn at the weapon's own
 			projection (display.viewmodel_fov, view_fov.c), not this frustum's */
-			if ((parameters->definition->far_fade_distance==0.0f ||
+			/* port: and a light the occlusion results hold (LENS_FLARE_OCCLUSION_LIGHTS) */
+			if (parameters->light_identifier!=NONE &&
+				(parameters->light_index<0 || parameters->light_index>=LENS_FLARE_OCCLUSION_LIGHTS))
+			{
+				lens_flare_data_error("light");
+			}
+			else if ((parameters->definition->far_fade_distance==0.0f ||
 				camera_distance<parameters->definition->far_fade_distance) &&
 				(parameters->compressed_light_color&LENS_FLARE_LIGHT_COLOR_ALPHA_MASK)>0 &&
 				((parameters->compressed_window_index&_lens_flare_first_person_weapon_flag) ||
@@ -582,6 +728,10 @@ void rasterizer_lens_flare_submit(
 					lens_flare_parameters_get((short)local_lens_flare_count++);
 
 				memcpy(lens_flare_parameters, parameters, sizeof(*lens_flare_parameters));
+#ifdef FLARE_OCCLUSION_BUILT
+				local_flare_ray_hidden[lens_flare_parameters - local_lens_flare_parameters] = 0;
+#endif
+				HIGHWATER("lens_flares_per_frame", local_lens_flare_count);
 
 				if (parameters->light_identifier==NONE)
 				{
@@ -604,6 +754,7 @@ void rasterizer_lens_flare_submit(
 							structure_lens_flare_index>=0 && structure_lens_flare_index<MAXIMUM_LENS_FLARE_MARKERS_PER_STRUCTURE);
 
 						lens_flare_parameters->lens_flare_index= (short)(structure_lens_flare_index+MAXIMUM_QUEUED_LENS_FLARES);
+						HIGHWATER("lens_flare_marker_index", (structure_lens_flare_index & 0xFFFF) + 1);
 						lens_flare_parameters->light_index= (short)((structure_lens_flare_index>>16)|(short)_lens_flare_dynamic_light_flag);
 					}
 				}
@@ -611,6 +762,8 @@ void rasterizer_lens_flare_submit(
 				{
 					struct lens_flare_occlusion_test_results *occlusion_test_results=
 						&local_lens_flare_occlusion_test_results[lens_flare_parameters->light_index];
+
+					HIGHWATER("lens_flare_lights", lens_flare_parameters->light_index + 1);
 
 					match_assert(
 						"c:\\halo\\SOURCE\\rasterizer\\rasterizer_lights.c",
@@ -661,6 +814,10 @@ void rasterizer_lights_begin_for_new_frame(
 			if (lens_flare_parameters->internal__occlusion_pixels>0)
 			{
 				long visible_pixels= rasterizer_widget_get_occlusion_test_result(lens_flare_index);
+#ifdef FLARE_OCCLUSION_BUILT
+				if (DC_FLARE_OCCLUSION && local_flare_ray_hidden[lens_flare_index])
+					visible_pixels= 0;
+#endif
 				long occlusion_pixels= lens_flare_parameters->internal__occlusion_pixels;
 
 				latest_visibility= (byte)MIN(255, (255*visible_pixels + (occlusion_pixels>>1))/occlusion_pixels);
@@ -783,6 +940,9 @@ void rasterizer_lens_flare_submit_for_cluster(
 		long marker_count= MIN(
 			structure_bsp->lens_flare_markers.count,
 			SHORT_MAX+1-MAXIMUM_QUEUED_LENS_FLARES);
+		HIGHWATER("lens_flare_markers", structure_bsp->lens_flare_markers.count);
+		/* port: (LENS_FLARE_OCCLUSION_MARKERS) */
+		marker_count= MIN(marker_count, LENS_FLARE_OCCLUSION_MARKERS);
 
 		for (lens_flare_marker_index= 0; lens_flare_marker_index<cluster->lens_flare_marker_count; lens_flare_marker_index++)
 		{
@@ -849,6 +1009,7 @@ void rasterizer_lens_flares_submit_occlusion_tests(
 		local_lens_flare_count > 0)
 	{
 		short lens_flare_index;
+		boolean projection_once = DC_FLARES_LEAN != 0, viewmodel_open = FALSE;
 
 		rasterizer_widget_begin(
 			_widget_type_internal_occlusion_test,
@@ -869,8 +1030,19 @@ void rasterizer_lens_flares_submit_occlusion_tests(
 				real occlusion_radius = definition->occlusion_radius;
 				real_point3d occlusion_point;
 
-				/* port: the first-person weapon's projection (view_fov.c) */
-				if (first_person)
+				/* port: the first-person weapon's projection (view_fov.c); once for a run (above) */
+				if (projection_once)
+				{
+					if (first_person != viewmodel_open)
+					{
+						if (first_person)
+							viewmodel_projection_begin();
+						else
+							viewmodel_projection_end();
+						viewmodel_open = first_person;
+					}
+				}
+				else if (first_person)
 					viewmodel_projection_begin();
 
 				switch (definition->occlusion_offset_direction)
@@ -906,11 +1078,21 @@ void rasterizer_lens_flares_submit_occlusion_tests(
 						&occlusion_point,
 						occlusion_radius,
 						lens_flare_index);
+#ifdef FLARE_OCCLUSION_BUILT
+				/* (the first-person weapon's flares are at its own projection: never behind the structure) */
+				if (DC_FLARE_OCCLUSION && !first_person && lens_flare_parameters->internal__occlusion_pixels > 0)
+				{
+					local_flare_ray_hidden[lens_flare_index] =
+						(byte)lens_flare_ray_hidden(lens_flare_parameters, &occlusion_point);
+				}
+#endif
 
-				if (first_person)
+				if (first_person && !projection_once)
 					viewmodel_projection_end();
 			}
 		}
+		if (viewmodel_open)
+			viewmodel_projection_end();
 
 		rasterizer_widget_end();
 	}
@@ -930,6 +1112,9 @@ void rasterizer_lens_flares_draw(
 		local_lens_flare_count > 0)
 	{
 		short lens_flare_index;
+		boolean projection_once = DC_FLARES_LEAN != 0, viewmodel_open = FALSE;
+		long texture_set_group = NONE;
+		short texture_set_sequence = NONE;
 
 		rasterizer_widget_begin(_widget_type_internal_sprite, 0);
 
@@ -947,8 +1132,19 @@ void rasterizer_lens_flares_draw(
 					_lens_flare_first_person_weapon_flag) != 0;
 				struct lens_flare_definition *definition = lens_flare_parameters->definition;
 
-				/* port: the first-person weapon's projection (view_fov.c) */
-				if (first_person)
+				/* port: the first-person weapon's projection (view_fov.c); once for a run (above) */
+				if (projection_once)
+				{
+					if (first_person != viewmodel_open)
+					{
+						if (first_person)
+							viewmodel_projection_begin();
+						else
+							viewmodel_projection_end();
+						viewmodel_open = first_person;
+					}
+				}
+				else if (first_person)
 					viewmodel_projection_begin();
 
 				if (lens_flare_parameters->internal__occlusion_pixels > 0 &&
@@ -1162,12 +1358,23 @@ void rasterizer_lens_flares_draw(
 									point.y = offset*corona_axis.j + corona_position.y;
 									point.z = offset*corona_axis.k + corona_position.z;
 
-									if (rasterizer_widget_set_texture(
+									/* port: (--flares-lean, above) not set again where it is the one set */
+									if (projection_once && definition->primary_map.index == texture_set_group &&
+										reflection->bitmap_index == texture_set_sequence)
+									{
+									}
+									else if (rasterizer_widget_set_texture(
 										0,
 										definition->primary_map.index,
 										reflection->bitmap_index))
 									{
+										texture_set_group = NONE;
 										break;
+									}
+									else
+									{
+										texture_set_group = definition->primary_map.index;
+										texture_set_sequence = reflection->bitmap_index;
 									}
 
 									rasterizer_widget_set_tint_factor(tint_factor);
@@ -1192,10 +1399,12 @@ void rasterizer_lens_flares_draw(
 					}
 				}
 
-				if (first_person)
+				if (first_person && !projection_once)
 					viewmodel_projection_end();
 			}
 		}
+		if (viewmodel_open)
+			viewmodel_projection_end();
 
 		rasterizer_set_stencil_mode(RASTERIZER_STENCIL_MODE_NONE);
 		rasterizer_widget_end();

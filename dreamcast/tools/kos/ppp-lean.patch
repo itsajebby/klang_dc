@@ -1,0 +1,243 @@
+KOS's libppp (addons/libppp: ppp.c, lcp.c, ipcp.c, pap.c) for the port's PPP over the serial port (task SPP,
+build.py --serial-ppp; dreamcast/src/dc_serial_ppp.c), compiled from $KOS_BASE by build.py as net-lean.patch's units
+are, everything under HALO_PPP; the shared KOS is not changed:
+
+- the PPP thread sleeps when its device has nothing (halo_ppp_idle, the port's: a semaphore its receive interrupt
+  signals), where KOS's loops on thd_pass; on an 8 KB stack at priority 1 (the BBA's receive worker's), not KOS's default;
+- LCP gives up after halo_ppp_lcp_tries Configure-Requests, halo_ppp_lcp_interval ms apart (KOS's 10, 3 s apart: a 30 s
+  frozen menu; task SPA's probe of the serial port asks once at each rate, a few hundred ms apart);
+- ppp_shutdown stops the link for good (the thread joined, the device shut down) so that ppp_init can start it again,
+  and ppp_init clears the last link's addresses;
+- ppp_send leaves out the address and control fields (ACFC) and sends a one-byte protocol (PFC) when the peer asked
+  for them, as RFC 1661 6.5-6.6 allow: 3 bytes a packet;
+- an IPv4 packet goes through halo_ppp_ipv4_filter before KOS's network (the port's bound on what KOS holds), moved
+  to an even address first: after a one-byte protocol (PFC) it starts odd, and KOS's net_ipv4_checksum mis-sums an
+  odd start (every packet failed its header checksum, Flycast 2026-12-01).
+
+The libppp.a KOS builds has PPP_DEBUG on (a dbglog for every option); these units are compiled without it.
+
+diff -ru a/addons/libppp/ipcp.c b/addons/libppp/ipcp.c
+--- a/addons/libppp/ipcp.c	2026-12-18 15:30:05
++++ b/addons/libppp/ipcp.c	2026-12-18 15:30:05
+@@ -688,9 +688,27 @@
+     }
+ }
+ 
++#ifdef HALO_PPP
++/* halo port (ppp-lean.patch): an IPv4 packet looked at before KOS's network takes it (the port's bound on what KOS
++   holds for a socket, as the adapters' input is bounded); 0 drops it */
++int (*halo_ppp_ipv4_filter)(const uint8_t *buf, size_t len);
++#endif
++
+ static int ip_input(ppp_protocol_t *self, const uint8_t *buf, size_t len) {
+     (void)self;
+ 
++#ifdef HALO_PPP
++    /* halo port: with a one-byte protocol field (PFC) the packet starts at an odd address, and KOS's
++       net_ipv4_checksum pairs an odd start's bytes wrongly (it adds the first byte alone, then words): every header
++       failed its checksum. Moved down onto the protocol byte, which is read (ppp.c's receive buffer) */
++    if((uintptr_t)buf & 1) {
++        memmove((uint8_t *)buf - 1, buf, len);
++        --buf;
++    }
++
++    if(ipcp_state.state == PPP_STATE_OPENED && halo_ppp_ipv4_filter && !halo_ppp_ipv4_filter(buf, len))
++        return 0;
++#endif
+     if(ipcp_state.state == PPP_STATE_OPENED)
+         return net_ipv4_input(ipcp_state.ppp_state->netif, buf, len, NULL);
+ 
+diff -ru a/addons/libppp/lcp.c b/addons/libppp/lcp.c
+--- a/addons/libppp/lcp.c	2026-12-18 15:30:05
++++ b/addons/libppp/lcp.c	2026-12-18 15:30:12
+@@ -46,6 +46,14 @@
+ #define LCP_CONFIGURE_PROTO_COMP      7
+ #define LCP_CONFIGURE_ADDR_CTRL_COMP  8
+ 
++#ifdef HALO_PPP
++/* halo port (ppp-lean.patch): the Configure-Requests sent before the link is given up (KOS's 10, 3 s apart: 30 s of a
++   frozen menu when nothing answers) */
++int halo_ppp_lcp_tries = 10;
++/* (task SPA: the gap between them, ms: the port's probe of the serial port asks quickly, at each rate in turn) */
++int halo_ppp_lcp_interval = 3000;
++#endif
++
+ static void lcp_cfg_timeout(ppp_protocol_t *self) {
+     (void)self;
+ 
+@@ -117,12 +125,20 @@
+     pkt->len = htons(len);
+ 
+     /* Set the resend timer for 3 seconds. */
++#ifdef HALO_PPP
++    lcp_state.next_resend = timer_ms_gettime64() + (halo_ppp_lcp_interval > 0 ? halo_ppp_lcp_interval : 3000);
++#else
+     lcp_state.next_resend = timer_ms_gettime64() + 3000;
++#endif
+     lcp_state.resend_pkt = &lcp_send_client_cfg;
+     lcp_state.resend_timeout = &lcp_cfg_timeout;
+ 
+     if(!resend)
++#ifdef HALO_PPP
++        lcp_state.resend_cnt = halo_ppp_lcp_tries > 1 ? halo_ppp_lcp_tries - 1 : 0;
++#else
+         lcp_state.resend_cnt = 10;
++#endif
+ 
+     return ppp_send(rawpkt, len, PPP_PROTOCOL_LCP);
+ }
+diff -ru a/addons/libppp/ppp.c b/addons/libppp/ppp.c
+--- a/addons/libppp/ppp.c	2026-12-18 15:30:05
++++ b/addons/libppp/ppp.c	2026-12-18 15:30:05
+@@ -50,6 +50,21 @@
+ /* Forward declaration. */
+ static netif_t ppp_if;
+ 
++#ifdef HALO_PPP
++/* halo port (task SPP, ppp-lean.patch): what the PPP thread does when its device had nothing (KOS's: thd_pass, a
++   busy loop; the port's serial device sleeps on its receive interrupt), and the PPP thread's stack (KOS's default
++   otherwise) */
++void (*halo_ppp_idle)(void);
++static const kthread_attr_t halo_ppp_thread_attr = {
++    .stack_size = 8192,
++    .label = "ppp",
++    /* (above the game's thread, as net-lean.patch's bba-rx-worker: it sleeps until bytes come and reads them at once;
++       at the default priority a busy game thread left it a 10 ms slice, and the receive ring overflowed at 1.56 Mbit/s,
++       Flycast 2026-12-01) */
++    .prio = 1,
++};
++#endif
++
+ #ifdef PPP_DEBUG
+ const char *phases[5] = {
+     "Dead", "Establish", "Authenticate", "Network", "Terminate"
+@@ -104,6 +119,11 @@
+     i = 0;
+     tmp[i++] = FLAG_SEQUENCE;
+ 
++#ifdef HALO_PPP
++    /* halo port: the address and control fields left out when the peer asked for it (ACFC; never on LCP, RFC 1661
++       6.6), and the protocol field one byte (PFC, RFC 1661 6.5): 3 bytes a packet on a 11.5 KB/s line */
++    if(proto == PPP_PROTOCOL_LCP || !(ppp_state.peer_flags & PPP_FLAG_ACCOMP)) {
++#endif
+     if(check_accm_bit(ppp_state.out_accm, ADDRESS_FIELD)) {
+         tmp[i++] = ESCAPE_CHAR;
+         tmp[i++] = ADDRESS_FIELD ^ 0x20;
+@@ -122,12 +142,29 @@
+ 
+     fcs = (fcs >> 8) ^ fcstab[(fcs ^ ADDRESS_FIELD) & 0xFF];
+     fcs = (fcs >> 8) ^ fcstab[(fcs ^ CONTROL_FIELD) & 0xFF];
++#ifdef HALO_PPP
++    }
++#endif
+ 
+     ppp_state.device->tx(ppp_state.device, tmp, i, 0);
+ 
+     /* Next deal with the PPP protocol field. */
+     i = 0;
+ 
++#ifdef HALO_PPP
++    if(!(proto >> 8) && (ppp_state.peer_flags & PPP_FLAG_PCOMP)) {
++        if(check_accm_bit(ppp_state.out_accm, (uint8_t)proto)) {
++            tmp[i++] = ESCAPE_CHAR;
++            tmp[i++] = ((uint8_t)proto) ^ 0x20;
++        }
++        else {
++            tmp[i++] = (uint8_t)proto;
++        }
++
++        fcs = (fcs >> 8) ^ fcstab[(fcs ^ ((uint8_t)proto)) & 0xFF];
++    }
++    else {
++#endif
+     if(check_accm_bit(ppp_state.out_accm, (uint8_t)(proto >> 8))) {
+         tmp[i++] = ESCAPE_CHAR;
+         tmp[i++] = ((uint8_t)(proto >> 8)) ^ 0x20;
+@@ -146,6 +183,9 @@
+ 
+     fcs = (fcs >> 8) ^ fcstab[(fcs ^ ((uint8_t)(proto >> 8))) & 0xFF];
+     fcs = (fcs >> 8) ^ fcstab[(fcs ^ ((uint8_t)proto)) & 0xFF];
++#ifdef HALO_PPP
++    }
++#endif
+ 
+     ppp_state.device->tx(ppp_state.device, tmp, i, 0);
+ 
+@@ -393,6 +433,13 @@
+         }
+ 
+         mutex_unlock(&mutex);
++#ifdef HALO_PPP
++        /* (the device's wait returns at once while it holds bytes: at priority 1 a thd_pass would not let the
++           game's thread run) */
++        if(halo_ppp_idle && ppp_state.phase != PPP_PHASE_DEAD)
++            halo_ppp_idle();
++        else
++#endif
+         thd_pass();
+     }
+ 
+@@ -560,7 +607,11 @@
+     }
+ 
+     /* Start the PPP thread, which will establish the connection for us. */
++#ifdef HALO_PPP
++    if(!(ppp_state.thd = thd_create_ex(&halo_ppp_thread_attr, &ppp_main, NULL))) {
++#else
+     if(!(ppp_state.thd = thd_create(0, &ppp_main, NULL))) {
++#endif
+         ppp_state.device->shutdown(ppp_state.device);
+         mutex_unlock(&mutex);
+         return -1;
+@@ -665,6 +716,12 @@
+     ppp_state.out_accm[0] = 0xffffffff;
+     ppp_state.peer_mru = 1500;
+     ppp_state.netif = &ppp_if;
++#ifdef HALO_PPP
++    /* halo port: a new link asks for an address afresh (the last link's was kept in the interface) */
++    memset(ppp_if.ip_addr, 0, sizeof(ppp_if.ip_addr));
++    memset(ppp_if.gateway, 0, sizeof(ppp_if.gateway));
++    memset(ppp_if.dns, 0, sizeof(ppp_if.dns));
++#endif
+ 
+     /* Initialize a few sane defaults for the LCP configuration. */
+     ppp_state.our_magic = time(NULL);
+@@ -710,6 +767,32 @@
+         i = next;
+     }
+ 
++#ifdef HALO_PPP
++    /* halo port: the link stopped for good, so that ppp_init can start it again (the one program leaves a network mode
++       and enters another): the PPP thread ended and joined, the device shut down */
++    {
++        kthread_t *thd = ppp_state.thd;
++        ppp_device_t *dev = ppp_state.device;
++
++        ppp_state.phase = PPP_PHASE_DEAD;
++        ppp_state.thd = NULL;
++        ppp_state.initted = 0;
++        waiting_thd = NULL;
++        net_unreg_device(&ppp_if);
++        mutex_unlock(&mutex);
++
++        if(thd && thd != thd_get_current())
++            thd_join(thd, NULL);
++
++        if(dev)
++            dev->shutdown(dev);
++
++        free(ppp_state.username);
++        free(ppp_state.passwd);
++        ppp_state.username = ppp_state.passwd = NULL;
++        return 0;
++    }
++#else
+     /* XXXX: Do real cleanup... */
+     ppp_state.initted = 0;
+ 
+@@ -717,4 +800,5 @@
+ 
+     mutex_unlock(&mutex);
+     return 0;
++#endif
+ }

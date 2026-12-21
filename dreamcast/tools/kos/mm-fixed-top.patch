@@ -1,0 +1,51 @@
+Every program's KOS heap ends at the fixed regions (phase DISC2, 2026-11-13,
+an internal note): the game state and the tag cache sit
+at fixed addresses at the top of RAM, under the kernel stack
+(dreamcast/include/halo_port_capacity.h), so KOS's sbrk must stop where they
+begin, not at _arch_mem_top - THD_KERNEL_STACK_SIZE. The limit is the linker
+script's _halo_dc_heap_top (dreamcast/build.py, write_linker_script), the game
+state's address. Made against KOS 568c3404.
+
+With HALO_DC_HEAP_LIMIT_VARIABLE (build.py --one-program, phase OP1) the
+limit is a variable, halo_dc_heap_limit, at the game state while no network
+mode is on; dc_one_program.c lowers it to the network section's start
+(.halo_net, under the game state) while one is.
+
+Not applied to the shared KOS: build.py copies kernel/mm/mm.c from $KOS_BASE,
+applies this to the copy and links it ahead of libkallisti.a in every program,
+whose own mm.o is then not pulled. _arch_mem_top is left as it is: the kernel
+thread's stack, maple's DMA bound and the stack scans read it.
+
+--- a/kernel/mm/mm.c
++++ b/kernel/mm/mm.c
+@@ -28,6 +28,21 @@
+    just longword-align that. sbrk() calls will move up from there. */
+ static uintptr_t sbrk_base;
+ 
++/* (Halo port, phase DISC2: the heap ends where the game state and the tag
++   cache begin, at fixed addresses at the top of RAM, not at the kernel
++   stack: the linker script's _halo_dc_heap_top, dreamcast/build.py) */
++extern char halo_dc_heap_top[];
++
++/* (Halo port, phase OP1, the one program: a variable, lowered to the network
++   section's start while a network mode is on: dc_one_program.c) */
++#ifdef HALO_DC_HEAP_LIMIT_VARIABLE
++volatile uintptr_t halo_dc_heap_limit = (uintptr_t)halo_dc_heap_top;
++
++#define HALO_DC_HEAP_LIMIT halo_dc_heap_limit
++#else
++#define HALO_DC_HEAP_LIMIT ((uintptr_t)halo_dc_heap_top)
++#endif
++
+ /* MM-wide initialization */
+ int mm_init(void) {
+     uintptr_t base = (uintptr_t)end;
+@@ -47,7 +62,7 @@
+     do {
+         new_base = base + increment;
+ 
+-        if(new_base >= (_arch_mem_top - THD_KERNEL_STACK_SIZE)) {
++        if(new_base >= HALO_DC_HEAP_LIMIT) {
+             char buf[128];
+ 
+             strcpy(buf, "Out of memory. Requested sbrk_base 0x");

@@ -1,0 +1,29 @@
+{
+ "aica_adpcm": {
+  "decode": "5764180985ec74f5c48bfe1b68abf50283e35807968ede9bb666e00e5477be19",
+  "decode_trellis": "116523019efd72175366adadd1cf768a4dcb13e214519102a48c9ade0e9b8e35",
+  "encode": "7e3d618a2efb2e3986459b12bbee4b21439ca46a7f70b509860ac126343724db",
+  "trellis": "d3749f8e9c47f6111f4c6b8582a1c39977353796fe2853639f51658816249739"
+ },
+ "fp_rays": {
+  "rays": "73f39c35e344665ca8f38d22bee8c652421a209e5a83393c6cfdeb8fe9a17c3e"
+ },
+ "fp_unseen": {
+  "fp_unseen": "fps_pose exported"
+ },
+ "hv_region": {
+  "hv_region": "5a4fd13204aeccd43e869fbc90bc8923f615f1f7936128ddf714f42ab9e00ae2"
+ },
+ "materials_host": {
+  "exit": 0,
+  "lines": 41,
+  "materials_host": "36875cba15fed4b0af81bc316172a5e0e17de64107ff0e840bf78a6455cf8877"
+ },
+ "sky_render": {
+  "dome": "7a7363e8c09853b9d6970448f2fb1d7853564abef8b30c9d8674535d3771b93e"
+ },
+ "vq_fit": {
+  "fit": "317b969665d0c941c88fd8cf793ad05e9b1fbe14b516e6b2d712f9bee4172a9a",
+  "nearest": "e710edd48b2a868d882f144957279a6013afe988ca6504f20964107771184181"
+ }
+}

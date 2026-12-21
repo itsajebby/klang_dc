@@ -1191,6 +1191,13 @@ boolean actor_nearby_firing_positions(
 	real_point3d const *test_point,
 	long test_surface_index,
 	short group_selection_mode);
+/* port: (phase CM2) actor_nearby_firing_positions with the caller's buffer for its path state (actor_firing_position.c) */
+boolean actor_nearby_firing_positions_in(
+	long actor_index,
+	real_point3d const *test_point,
+	long test_surface_index,
+	short group_selection_mode,
+	struct path_state *state_buffer);
 short actor_select_firing_position(
 	long actor_index,
 	struct firing_position_evaluation_context *evaluation_context,

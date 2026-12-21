@@ -122,6 +122,9 @@ symbols in this file:
 #include "lruv_cache.h"
 #include "memory_pool.h"
 #include "cluster_partitions.h"
+#if defined(HALO_DC_TOUCH_MARKS)
+#include "dc_resting.h" /* port: (phase W) dc_resting_reset */
+#endif
 /* port: object_bounds_cache.c's */
 void object_bounds_cache_invalidate(void);
 
@@ -191,6 +194,10 @@ static game_state_before_load_proc before_load_procs[] =
 	cluster_partitions_port_forget,
 	/* port: (the objects are put back: object_bounds_cache.c) */
 	object_bounds_cache_invalidate,
+#if defined(HALO_DC_TOUCH_MARKS)
+	/* port: (phase W) the objects are put back without their getters: no record is kept (dc_resting.c) */
+	dc_resting_reset,
+#endif
 };
 
 static game_state_after_load_proc after_load_procs[] =
@@ -211,6 +218,17 @@ static game_state_after_load_proc after_load_procs[] =
 };
 
 /* ---------- public code */
+
+#ifdef HALO_DC_CAMPAIGN_CENSUS
+/* port: MEASUREMENT (phase CM2, build.py --campaign-census): the game state's bytes taken so far and its size, for
+dc_campaign_census.c */
+long halo_dc_game_state_cpu_used(
+	long *size)
+{
+	*size = GAME_STATE_CPU_SIZE;
+	return game_state_globals.cpu_allocation_size;
+}
+#endif
 
 void dummy(
 	void)

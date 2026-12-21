@@ -59,10 +59,11 @@ symbols in this file:
 
 /* ---------- macros */
 
+/* port: ULL for MSVC's ui64 suffix, which GCC lacks */
 #define SWAP8(q) \
 	(((q)>>56) | (((q)>>40)&0xff00) | (((q)>>24)&0xff0000) | (((q)>>8)&0xff000000) | \
-	 (((q)<<8)&0xff00000000ui64) | (((q)<<24)&0xff0000000000ui64) | \
-	 (((q)<<40)&0xff000000000000ui64) | ((q)<<56))
+	 (((q)<<8)&0xff00000000ULL) | (((q)<<24)&0xff0000000000ULL) | \
+	 (((q)<<40)&0xff000000000000ULL) | ((q)<<56))
 
 /* ---------- structures */
 
@@ -136,6 +137,33 @@ void byte_swap_memory(
 		"c:\\halo\\SOURCE\\memory\\byte_swapping.c",
 		0x73,
 		code==_2byte || code==_4byte || code==_8byte);
+
+#if defined(HALO_DC_NETWORK_MP) || defined(HALO_DC_MENU_START) /* (and the menus' split screen host, phase MSS) */
+	/* port: the network's packed messages (data_encoding.c) put values at
+	any byte, which the SH-4 cannot read or write whole: swapped a byte at a
+	time there (the network disc, LAN M1) */
+	if ((unsigned long)memory & (unsigned long)(-code - 1))
+	{
+		byte *bytes = memory;
+		long size = -code;
+
+		while (count>0)
+		{
+			long low, high;
+
+			for (low = 0, high = size - 1; low < high; low++, high--)
+			{
+				byte swapped = bytes[low];
+
+				bytes[low] = bytes[high];
+				bytes[high] = swapped;
+			}
+			bytes += size;
+			count--;
+		}
+		return;
+	}
+#endif
 
 	switch (code)
 	{

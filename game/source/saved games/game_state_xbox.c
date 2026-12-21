@@ -230,6 +230,19 @@ void game_state_create_or_open_file(
 		87,
 		!xbox_game_state_globals.file_open);
 
+#ifdef HALO_DREAMCAST
+	/* port: no checkpoint file on the Dreamcast yet. The Xbox keeps the
+	whole game state (3.3 MB) in z:\\savegame.bin; the Dreamcast has no disk
+	to hold it, its RAM disk no room, and a VMU 100 KB. A checkpoint is
+	written to nothing and none is ever there to read back
+	(game_state_write_to_file); keeping one, compressed, in memory is for
+	later (the log, the project log, "Milestone 2: booting from a
+	disc", "Checkpoints are off") */
+	xbox_game_state_globals.handle = INVALID_HANDLE_VALUE;
+	xbox_game_state_globals.file_open = TRUE;
+
+	return;
+#endif
 	xbox_game_state_globals.handle = CreateFileA("z:\\savegame.bin",
 		GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_ALWAYS,
 		FILE_FLAG_NO_BUFFERING|FILE_FLAG_SEQUENTIAL_SCAN, NULL);
@@ -260,7 +273,11 @@ void game_state_close_file(
 		"c:\\halo\\SOURCE\\saved games\\game_state_xbox.c",
 		106,
 		xbox_game_state_globals.file_open);
-	CloseHandle(xbox_game_state_globals.handle);
+	/* port: (the Dreamcast's has no file: game_state_create_or_open_file) */
+	if (xbox_game_state_globals.handle != INVALID_HANDLE_VALUE)
+	{
+		CloseHandle(xbox_game_state_globals.handle);
+	}
 	xbox_game_state_globals.file_open = FALSE;
 
 	return;
@@ -281,6 +298,11 @@ boolean game_state_write_to_file(
 		121,
 		xbox_game_state_globals.file_open);
 
+#ifdef HALO_DREAMCAST
+	/* port: no checkpoint is kept (game_state_create_or_open_file): written
+	to nothing, and still none to read */
+	return TRUE;
+#endif
 	if (SetFilePointer(xbox_game_state_globals.handle, 0, NULL, FILE_BEGIN) !=
 			INVALID_SET_FILE_POINTER &&
 		WriteFile(xbox_game_state_globals.handle, xbox_game_state_globals.buffer,
@@ -479,8 +501,17 @@ static HANDLE game_state_open_persistent_storage(
 		}
 		strcat(path, "savegame.bin");
 
+#ifdef HALO_DC_NO_CHECKPOINT_FILE
+		/* port: a checkpoint that is there is read; none is made (game_state.h: 3.3 MB on a 16 MB console, and the menus'
+		checks for a saved game ask on every return to them): no file, no saved game */
+		file = CreateFileA(path, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0,
+			NULL);
+		if (file == INVALID_HANDLE_VALUE)
+			return INVALID_HANDLE_VALUE;
+#else
 		file = CreateFileA(path, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, 0,
 			NULL);
+#endif
 		if (file != INVALID_HANDLE_VALUE)
 		{
 			success = TRUE;

@@ -71,6 +71,15 @@ void vehicle_preprocess_node_orientations(
 	struct real_orientation *node_orientations);
 boolean vehicle_update(
 	long object_index);
+#if defined(HALO_DC_PARKED_NODES) || defined(HALO_DC_PARKED_NODES_AB)
+/* port: a parked vehicle's node matrices kept (vehicles.c) */
+boolean vehicle_node_matrices_kept(
+	long vehicle_index);
+void vehicle_node_matrices_made(
+	long vehicle_index);
+void vehicle_node_matrices_forget(
+	long object_index);
+#endif
 void vehicle_accelerate(
 	long vehicle_index,
 	real_vector3d const *acceleration);

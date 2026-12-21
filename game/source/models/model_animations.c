@@ -151,8 +151,17 @@ symbols in this file:
 #include "cseries/errors.h"
 #include "models/model_animation_definitions.h"
 #include "models/models.h"
+#ifdef HALO_DREAMCAST
+#include "dc_animations.h" /* port: encoded animations (animation_frame_valid) */
+#endif
 #include "models/model_definitions.h"
 #include "objects/objects.h"
+#ifdef HALO_DREAMCAST
+#include "dc_node_kernel.h" /* port: phase N23's overlays in assembly (build.py --tick-kernels) */
+#endif
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h" /* port: (phase PN's switch, DC_POSE_NATIVE) */
+#endif
 
 /* ---------- constants */
 
@@ -328,6 +337,17 @@ static boolean animation_frame_valid(
 static void animation_data_error(
 	struct animation const *animation,
 	char const *problem);
+/* port: an animation the map converter encoded (dc_animations.h): its
+frames are decoded into a ring of buffers, each call of
+animation_get_frame_data a new one, so the checks after a frame is read
+(that its flags' channels took frame_size bytes) can't ask for the frame
+again: animation_frame_valid checks the flags against frame_size before */
+#ifdef HALO_DREAMCAST
+static boolean animation_is_encoded(
+	struct animation const *animation);
+#else
+#define animation_is_encoded(animation) FALSE
+#endif
 static void animation_set_rest_orientations(
 	struct real_orientation *node_orientations,
 	short node_count);
@@ -644,6 +664,114 @@ void animation_graph_node_matrices_from_orientations(
 
 	return;
 }
+
+#ifdef DC_POSE_NATIVE_BUILT
+/* port: (phase PN, build.py --pose-native; N193's design) animation_graph_node_matrices_from_orientations in one loop: the
+graph's walk (its queue of siblings and children from node 0) made once a graph and kept, each step's node and parent;
+a step's matrices by the same calls in the same order (matrix4x3_from_orientation, matrix4x3_multiply), so the same
+bits. A graph whose walk meets a bad index (the error the long way reports) is not kept: FALSE, the long way draws it */
+extern unsigned long dc_native_materials_generation; /* (dc_xbox_native.c: a map's tags) */
+#define POSE_GRAPHS 4
+
+static struct pose_walk
+{
+	long graph_index;
+	unsigned long generation;
+	boolean whole;
+	short steps;
+	unsigned char node[MAXIMUM_NODES_PER_MODEL];
+	signed char parent[MAXIMUM_NODES_PER_MODEL]; /* (-1 the root matrix) */
+} pose_walks[POSE_GRAPHS];
+static unsigned long pose_walk_next;
+
+static struct pose_walk const *pose_walk_get(
+	long animation_graph_index,
+	struct animation_graph const *animation_graph)
+{
+	struct pose_walk *walk;
+	short node_indices[MAXIMUM_NODES_PER_MODEL];
+	short read_index = 0, write_index = 1;
+	short node_count = (short)MIN(animation_graph->nodes.count, MAXIMUM_NODES_PER_MODEL);
+	int k;
+
+	for (k = 0; k < POSE_GRAPHS; k++)
+	{
+		if (pose_walks[k].graph_index == animation_graph_index &&
+			pose_walks[k].generation == dc_native_materials_generation)
+			return pose_walks[k].whole ? &pose_walks[k] : NULL;
+	}
+	walk = &pose_walks[pose_walk_next++ % POSE_GRAPHS];
+	walk->graph_index = animation_graph_index;
+	walk->generation = dc_native_materials_generation;
+	walk->whole = node_count > 0 && node_count <= 127;
+	walk->steps = 0;
+	if (!walk->whole)
+		return NULL;
+	node_indices[0] = 0;
+	do
+	{
+		short node_index = node_indices[read_index++];
+		struct animation_graph_node const *node = TAG_BLOCK_GET_ELEMENT(&animation_graph->nodes, node_index,
+			struct animation_graph_node);
+
+		walk->node[walk->steps] = (unsigned char)node_index;
+		if (!node_index)
+			walk->parent[walk->steps] = -1;
+		else if (!VALID_INDEX(node->parent_node_index, node_count))
+			walk->whole = FALSE;
+		else
+			walk->parent[walk->steps] = (signed char)node->parent_node_index;
+		walk->steps++;
+		if (node->next_sibling_node_index != NONE)
+		{
+			if (VALID_INDEX(node->next_sibling_node_index, node_count) && write_index < MAXIMUM_NODES_PER_MODEL)
+				node_indices[write_index++] = node->next_sibling_node_index;
+			else
+				walk->whole = FALSE;
+		}
+		if (node->first_child_node_index != NONE)
+		{
+			if (VALID_INDEX(node->first_child_node_index, node_count) && write_index < MAXIMUM_NODES_PER_MODEL)
+				node_indices[write_index++] = node->first_child_node_index;
+			else
+				walk->whole = FALSE;
+		}
+	}
+	while (read_index != write_index && walk->whole);
+	return walk->whole ? walk : NULL;
+}
+
+boolean animation_graph_node_matrices_lean(
+	long animation_graph_index,
+	real_matrix4x3 *node_matrices,
+	struct real_orientation const *node_orientations,
+	real_point3d const *origin,
+	real_vector3d const *forward,
+	real_vector3d const *up)
+{
+	struct animation_graph const *animation_graph = animation_graph_definition_get(animation_graph_index);
+	struct pose_walk const *walk = pose_walk_get(animation_graph_index, animation_graph);
+	real_matrix4x3 root_matrix;
+	short step;
+
+	if (!walk)
+		return FALSE;
+	matrix4x3_from_point_and_vectors(&root_matrix, origin, forward, up);
+	for (step = 0; step < walk->steps; step++)
+	{
+		short node_index = walk->node[step];
+		real_matrix4x3 local_matrix;
+
+		if (step + 1 < walk->steps)
+			__builtin_prefetch(&node_orientations[walk->node[step + 1]]);
+		matrix4x3_from_orientation(&local_matrix, &node_orientations[node_index]);
+		/* port: (small-wins RX-F) the first person's pose: render-only */
+		MATRIX4X3_MULTIPLY_RENDER(walk->parent[step] < 0 ? &root_matrix : &node_matrices[walk->parent[step]],
+			&local_matrix, &node_matrices[node_index]);
+	}
+	return TRUE;
+}
+#endif
 
 short animation_graph_get_animation_by_name(
 	long animation_graph_index,
@@ -991,7 +1119,7 @@ void animation_get_node_orientations(
 		match_assert(
 			"c:\\halo\\SOURCE\\models\\model_animations.c",
 			321,
-			compressed || (byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size);
+			compressed || animation_is_encoded(animation) || (byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size);
 		match_assert(
 			"c:\\halo\\SOURCE\\models\\model_animations.c",
 			322,
@@ -1092,7 +1220,7 @@ void replacement_animation_apply(
 		match_assert(
 			"c:\\halo\\SOURCE\\models\\model_animations.c",
 			391,
-			compressed || ((byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size));
+			compressed || animation_is_encoded(animation) || ((byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size));
 	}
 
 	return;
@@ -1188,7 +1316,7 @@ void overlay_animation_apply(
 		match_assert(
 			"c:\\halo\\SOURCE\\models\\model_animations.c",
 			470,
-			compressed || ((byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size));
+			compressed || animation_is_encoded(animation) || ((byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size));
 	}
 
 	return;
@@ -1288,7 +1416,7 @@ void overlay_animation_apply_scaled(
 		match_assert(
 			"c:\\halo\\SOURCE\\models\\model_animations.c",
 			554,
-			compressed || ((byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size));
+			compressed || animation_is_encoded(animation) || ((byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size));
 	}
 
 	return;
@@ -1310,8 +1438,11 @@ void overlay_animation_apply_continuous(
 		return;
 	}
 
-	fraction = (real)fmod((double)real_frame_index, 1.0);
-	frame_index = (short)fast_ftol((real)floor(fabs(real_frame_index)));
+	/* port: in single precision: the doubles' FPSCR.PR switch had GCC 15
+	place a float fabs inside it, where the SH-4 changes the sign of the
+	wrong register (real_math.h's sine) */
+	fraction = fmodf(real_frame_index, 1.0f);
+	frame_index = (short)fast_ftol(floorf(fabsf(real_frame_index)));
 
 	if (real_frame_index < 0.0f || real_frame_index > (real)animation->frame_count)
 	{
@@ -1346,7 +1477,40 @@ void overlay_animation_apply_continuous(
 		long scale_index = 0;
 		unsigned long scale_flags;
 		short node_index;
+#ifdef TICK_KERNELS_BUILT
+		/* port: (phase N23 T1) the nodes in assembly, the C's sums
+		(dc_node_kernel_sh4.S); the check runs it on a copy beside the C */
+		struct dc_node_overlay kernel;
+#ifdef HALO_DC_TICK_KERNELS_CHECK
+		static real_orientation kernel_orientations[MAXIMUM_NODES_PER_MODEL];
+#endif
 
+		if (TICK_KERNEL_NODES && !compressed)
+		{
+			kernel.data = data;
+			kernel.next_data = next_data;
+			kernel.flags[0] = animation->nodes_with_rotation_flags;
+			kernel.flags[1] = animation->nodes_with_translation_flags;
+			kernel.flags[2] = (unsigned long const *)animation->nodes_with_scale_flags;
+			kernel.orientations = &node_orientations->rotation.v.i;
+			kernel.node_count = animation->node_count;
+			kernel.fraction = fraction;
+			kernel.decompress = 1.f / COMPRESSED_QUATERNION_COMPONENT_MAXIMUM;
+#ifdef HALO_DC_TICK_KERNELS_CHECK
+			memcpy(kernel_orientations, node_orientations, animation->node_count * sizeof(real_orientation));
+			kernel.orientations = &kernel_orientations->rotation.v.i;
+#endif
+			dc_node_overlay_continuous(&kernel);
+#ifndef HALO_DC_TICK_KERNELS_CHECK
+			data = (byte *)kernel.data;
+			next_data = (byte *)kernel.next_data;
+#endif
+		}
+#endif
+
+#if defined(TICK_KERNELS_BUILT) && !defined(HALO_DC_TICK_KERNELS_CHECK)
+		if (!(TICK_KERNEL_NODES && !compressed))
+#endif
 		for (node_index = 0; node_index < animation->node_count; node_index++)
 		{
 			struct real_orientation *orientation = &node_orientations[node_index];
@@ -1466,14 +1630,25 @@ void overlay_animation_apply_continuous(
 			scale_flags >>= 1;
 		}
 
+#if defined(TICK_KERNELS_BUILT) && defined(HALO_DC_TICK_KERNELS_CHECK)
+		if (TICK_KERNEL_NODES && !compressed)
+		{
+			dc_node_checks[DC_NODE_CHECK_CONTINUOUS][0]++;
+			if (memcmp(kernel_orientations, node_orientations, animation->node_count * sizeof(real_orientation)) ||
+				kernel.data != data || kernel.next_data != next_data)
+			{
+				dc_node_check_differs(DC_NODE_CHECK_CONTINUOUS, "a continuous overlay", (unsigned long)animation->node_count);
+			}
+		}
+#endif
 		match_assert(
 			"c:\\halo\\SOURCE\\models\\model_animations.c",
 			693,
-			compressed || ((byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size));
+			compressed || animation_is_encoded(animation) || ((byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size));
 		match_assert(
 			"c:\\halo\\SOURCE\\models\\model_animations.c",
 			694,
-			compressed || ((byte *)next_data-(byte *)animation_get_frame_data(animation, next_frame_index)==animation->frame_size));
+			compressed || animation_is_encoded(animation) || ((byte *)next_data-(byte *)animation_get_frame_data(animation, next_frame_index)==animation->frame_size));
 	}
 
 	return;
@@ -1571,7 +1746,7 @@ void overlay_animation_apply_continuous_scaled(
 	struct real_orientation *node_orientations)
 {
 	real inverse_animation_scale = 1.0f-animation_scale;
-	real fraction = (real)fmod((double)real_frame_index, 1.0);
+	real fraction = fmodf(real_frame_index, 1.0f);
 	short frame_index = (short)fast_ftol((real)floor(real_frame_index));
 
 	/* port: no frames, no overlay (a map's frame count of 0 made the frame
@@ -1743,11 +1918,11 @@ void overlay_animation_apply_continuous_scaled(
 		match_assert(
 			"c:\\halo\\SOURCE\\models\\model_animations.c",
 			820,
-			compressed || ((byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size));
+			compressed || animation_is_encoded(animation) || ((byte *)data-(byte *)animation_get_frame_data(animation, frame_index)==animation->frame_size));
 		match_assert(
 			"c:\\halo\\SOURCE\\models\\model_animations.c",
 			821,
-			compressed || ((byte *)next_data-(byte *)animation_get_frame_data(animation, next_frame_index)==animation->frame_size));
+			compressed || animation_is_encoded(animation) || ((byte *)next_data-(byte *)animation_get_frame_data(animation, next_frame_index)==animation->frame_size));
 	}
 
 	return;
@@ -1788,6 +1963,12 @@ void aiming_screen_apply(
 	unsigned long rotation_flags;
 	unsigned long translation_flags;
 	short node_index;
+#ifdef TICK_KERNELS_BUILT
+	struct dc_node_aiming kernel;
+#ifdef HALO_DC_TICK_KERNELS_CHECK
+	static real_orientation kernel_orientations[MAXIMUM_NODES_PER_MODEL];
+#endif
+#endif
 
 	if (animation->type!=_animation_overlay ||
 		animation->frame_count<grid_width*grid_height)
@@ -1800,7 +1981,7 @@ void aiming_screen_apply(
 		aiming_screen_bounds->positive_yaw_delta;
 	yaw_frame = yaw_delta==0.0f ? 0.0f : yaw/yaw_delta;
 	yaw_frame_index = (short)yaw_frame;
-	yaw_fraction = (real)fmod((double)yaw_frame, 1.0);
+	yaw_fraction = fmodf(yaw_frame, 1.0f);
 	if (yaw_fraction<0.0f)
 	{
 		yaw_fraction += 1.0f;
@@ -1834,7 +2015,7 @@ void aiming_screen_apply(
 		aiming_screen_bounds->positive_pitch_delta;
 	pitch_frame = pitch_delta==0.0f ? 0.0f : pitch/pitch_delta;
 	pitch_frame_index = (short)pitch_frame;
-	pitch_fraction = (real)fmod((double)pitch_frame, 1.0);
+	pitch_fraction = fmodf(pitch_frame, 1.0f);
 	if (pitch_fraction<0.0f)
 	{
 		pitch_fraction += 1.0f;
@@ -1879,6 +2060,36 @@ void aiming_screen_apply(
 	data11 = animation_get_frame_data(animation, frame_index11);
 	rotation_index = 0;
 	translation_index = 0;
+
+#ifdef TICK_KERNELS_BUILT
+	/* port: (phase N23 T1) the nodes in assembly, the C's sums
+	(dc_node_kernel_sh4.S); the check runs it on a copy beside the C, and
+	compares them after it */
+	if (TICK_KERNEL_NODES && !compressed)
+	{
+		kernel.data[0] = data00;
+		kernel.data[1] = data10;
+		kernel.data[2] = data01;
+		kernel.data[3] = data11;
+		kernel.flags[0] = animation->nodes_with_rotation_flags;
+		kernel.flags[1] = animation->nodes_with_translation_flags;
+		kernel.orientations = &node_orientations->rotation.v.i;
+		kernel.node_count = animation->node_count;
+		kernel.yaw = yaw_fraction;
+		kernel.inverse_yaw = 1.0f-yaw_fraction;
+		kernel.pitch = pitch_fraction;
+		kernel.inverse_pitch = 1.0f-pitch_fraction;
+		kernel.decompress = 1.f / COMPRESSED_QUATERNION_COMPONENT_MAXIMUM;
+#ifdef HALO_DC_TICK_KERNELS_CHECK
+		memcpy(kernel_orientations, node_orientations, animation->node_count * sizeof(real_orientation));
+		kernel.orientations = &kernel_orientations->rotation.v.i;
+		dc_node_aiming_screen(&kernel);
+#else
+		dc_node_aiming_screen(&kernel);
+		return;
+#endif
+	}
+#endif
 
 	for (node_index = 0; node_index<animation->node_count; node_index++)
 	{
@@ -1968,6 +2179,18 @@ void aiming_screen_apply(
 		}
 		translation_flags >>= 1;
 	}
+#if defined(TICK_KERNELS_BUILT) && defined(HALO_DC_TICK_KERNELS_CHECK)
+	if (TICK_KERNEL_NODES && !compressed)
+	{
+		dc_node_checks[DC_NODE_CHECK_AIMING][0]++;
+		if (memcmp(kernel_orientations, node_orientations, animation->node_count * sizeof(real_orientation)) ||
+			kernel.data[0] != data00 || kernel.data[1] != data10 || kernel.data[2] != data01 ||
+			kernel.data[3] != data11)
+		{
+			dc_node_check_differs(DC_NODE_CHECK_AIMING, "an aiming screen", (unsigned long)animation->node_count);
+		}
+	}
+#endif
 
 	return;
 }
@@ -2582,6 +2805,14 @@ static boolean animation_data_contains(
 {
 	long size = animation->data.size;
 
+#ifdef HALO_DREAMCAST
+	/* port: an encoded animation's data is a blob, smaller than the frames
+	it decodes to: animation_get_frame_data's frames are measured by the
+	frames there are (the blob itself by animation_frame_valid) */
+	if (animation_is_encoded(animation))
+		size = (long)animation->frame_count*animation->frame_size;
+#endif
+
 	if (offset<0 || offset>size)
 	{
 		return FALSE;
@@ -2652,6 +2883,14 @@ static boolean animation_frame_valid(
 	{
 		problem = "node count";
 	}
+#ifdef HALO_DREAMCAST
+	/* port: the converter encodes only animations the Xbox doesn't
+	compress (animation_get_frame_data reads the blob before keyframes) */
+	else if (animation_is_encoded(animation) && TEST_FLAG(animation->flags, _animation_compressed_bit))
+	{
+		problem = "encoded frame data";
+	}
+#endif
 	else if (animation_is_compressed(animation))
 	{
 		if (!animation_data_contains(animation, frame_offset, 0, 0, 1, offsetof(struct compressed_animation_header, rotation_node_headers)) ||
@@ -2685,6 +2924,22 @@ static boolean animation_frame_valid(
 		{
 			problem = "frame";
 		}
+#ifdef HALO_DREAMCAST
+		/* port: an encoded animation's blob decodes to frame_count frames
+		of frame_size bytes (the converter wrote it from them), and its
+		frames are read from the ring's buffers, each
+		DC_ANIMATION_MAXIMUM_FRAME_SIZE bytes: the frame its flags read is
+		all of one (the asserts of its readers can't check it after) */
+		else if (animation_is_encoded(animation) &&
+			(frame_bytes!=animation->frame_size ||
+				animation->frame_size>DC_ANIMATION_MAXIMUM_FRAME_SIZE ||
+				animation->data.size<DC_ANIMATION_HEADER_SIZE ||
+				dc_animation_frame_count(animation->data.address)!=animation->frame_count ||
+				dc_animation_frame_size(animation->data.address)!=animation->frame_size))
+		{
+			problem = "encoded frame data";
+		}
+#endif
 		else if (reads_default_data && default_bytes>animation->default_data.size)
 		{
 			problem = "default data";
@@ -2699,6 +2954,17 @@ static boolean animation_frame_valid(
 
 	return TRUE;
 }
+
+#ifdef HALO_DREAMCAST
+/* port: TRUE if the animation's data is the map converter's encoded blob
+(dc_animations.h's DC_ANIMATION_ENCODED_FLAG: the Xbox's flags use bits
+0-2) */
+static boolean animation_is_encoded(
+	struct animation const *animation)
+{
+	return (animation->flags & DC_ANIMATION_ENCODED_FLAG) != 0;
+}
+#endif
 
 /* port: a map's animation with data past what it has */
 static void animation_data_error(

@@ -109,6 +109,7 @@ symbols in this file:
 #include "cseries/errors.h"
 #include "game/game.h"
 #include "game/player_queues_new.h"
+#include "dc_highwater.h" /* port: build.py --highwater */
 #include "game/players.h"
 #include "interface/ui_widget.h"
 #include "main/main.h"
@@ -125,7 +126,14 @@ enum
 	MAXIMUM_NETWORK_MACHINE_COUNT = HALO_PORT_MAXIMUM_NETWORK_MACHINES,
 
 	MAXIMUM_SERVER_UPDATES = 32,
+#ifdef HALO_DC_NETWORK
 	MAXIMUM_CLIENT_UPDATES = 128,
+#else
+	/* port: a Dreamcast game with no network has the host as its only client: an update is
+	dequeued the tick it is built, the most ever in flight 2 (build.py --highwater, 24 scenes
+	at 1 and 4 views, 2026-10-30). 16 (a power of two: the ring is masked), 66,708 -> 8,468 bytes */
+	MAXIMUM_CLIENT_UPDATES = 16,
+#endif
 
 	/* the host's ticks after a client machine's player's last input that
 	the player's input is held: after them it stands still
@@ -643,10 +651,19 @@ void update_client_queue_push(
 	void)
 {
 	/* while the clock is stopped no tick will take them */
+#ifdef HALO_DC_TICK_15HZ_PROXY
+	/* port: (build.py --tick-15hz-proxy) taken only by the even ticks: kept
+	until one has run */
+	if (update_client_pending_game_time != (game_time_get() + 1) / 2 ||
+		game_time_get_paused() || game_time_held())
+	{
+		update_client_pending_game_time = (game_time_get() + 1) / 2;
+#else
 	if (update_client_pending_game_time != game_time_get() ||
 		game_time_get_paused() || game_time_held())
 	{
 		update_client_pending_game_time = game_time_get();
+#endif
 		csmemset(
 			update_client_pending_control_flags,
 			0,
@@ -835,6 +852,25 @@ long update_client_get_maximum_possible_server_time(
 	return update_number;
 }
 
+/* port: a host builds its updates before it dequeues them
+(game_time_update: network_game_server_update_ticks, then the ticks), and
+update_client_handle_server_update drops one outside its own client's ring:
+its time then waited on the hole for good. The ring is 16 (no HALO_DC_NETWORK
+on the network disc) and a host ran up to 30 ticks in a frame: the frame
+after the map's load (5.7 s on Damnation) stopped the game ~1 s in (LAN M1,
+disc 227). The updates the ring takes now, from the next one built. */
+#if !defined(HALO_DREAMCAST) || defined(HALO_DC_NETWORK) || defined(HALO_DC_NETWORK_MP) || \
+	defined(HALO_DC_MENU_START) /* port: the menus' split screen host too (phase MSS) */
+long update_client_ring_room(
+	void)
+{
+	long room = update_client_globals.next_update_number_to_dequeue + MAXIMUM_CLIENT_UPDATES -
+		update_server_globals.next_update_number_to_build;
+
+	return room > 0 ? room : 0;
+}
+#endif
+
 void update_client_local_ticks(
 	short ticks)
 {
@@ -848,12 +884,35 @@ void update_client_local_ticks(
 		0x20B,
 		game_connection()==_game_connection_local);
 	update_client_build_client_update(&action_collection);
+#ifdef HALO_DC_TICK_15HZ_PROXY
+	/* port: build.py --tick-15hz-proxy (phase N15, a feel test): the players'
+	input as a 15 Hz game takes it, once every second tick (the even ones);
+	the odd tick repeats the action before it, as a frame of two ticks
+	does */
+	{
+		long time = game_time_get(); /* (the first tick to run) */
+		boolean taken = FALSE;
+
+		while (ticks-->0)
+		{
+			if (!(time & 1) && !taken)
+			{
+				update_server_handle_client_update(machine_index, action_collection.actions);
+				taken = TRUE;
+			}
+			update_server_next_update();
+			update_server_build_server_update(machine_index, &update, &update_number);
+			time++;
+		}
+	}
+#else
 	update_server_handle_client_update(machine_index, action_collection.actions);
 	while (ticks-->0)
 	{
 		update_server_next_update();
 		update_server_build_server_update(machine_index, &update, &update_number);
 	}
+#endif
 
 	return;
 }
@@ -944,6 +1003,16 @@ void update_client_handle_server_update(
 			update_client_globals.latest_update_number_received = update_number;
 		}
 	}
+#ifdef HALO_DC_NET_TICK_LOG
+	else if (TRUE)
+	{
+		static unsigned long told;
+
+		if (told++ < 40)
+			printf("halo: net-tick: update %ld dropped: outside the ring (dequeue %ld, ring %d)\n", update_number,
+				(long)update_client_globals.next_update_number_to_dequeue, (int)MAXIMUM_CLIENT_UPDATES);
+	}
+#endif
 	else if (!global_network_game_client_get() || !global_network_game_server_get())
 	{
 		/* (only the host and a local game build updates now, which go
@@ -1215,12 +1284,28 @@ static struct update *update_server_get_update(
 	return update;
 }
 
+#ifdef HALO_DC_NET_TICK_LOG
+/* port: PROBE (build.py --net-tick-log): the queues' positions (game_time.c) */
+void update_queues_debug_print(
+	void)
+{
+	long number = update_client_globals.next_update_number_to_dequeue;
+	struct update *update = update_client_get_update(number);
+
+	printf("halo: net-tick: queues: build %ld dequeue %ld received %ld ring %d next's number %ld count %d\n",
+		(long)update_server_globals.next_update_number_to_build, (long)update_client_globals.next_update_number_to_dequeue,
+		(long)update_client_globals.latest_update_number_received, (int)MAXIMUM_CLIENT_UPDATES,
+		update ? (long)update->update_number : -2L, update ? (int)update->update.action_count : -2);
+}
+#endif
+
 static struct update *update_client_get_update(
 	long update_number)
 {
 	if (update_number>=update_client_globals.next_update_number_to_dequeue &&
 		update_number<update_client_globals.next_update_number_to_dequeue+MAXIMUM_CLIENT_UPDATES)
 	{
+		HIGHWATER("client_update_window", update_number-update_client_globals.next_update_number_to_dequeue+1);
 		return &update_client_globals.updates[update_number&(MAXIMUM_CLIENT_UPDATES-1)];
 	}
 

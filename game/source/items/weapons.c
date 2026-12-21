@@ -577,58 +577,7 @@ void weapons_dispose(
 {
 	return;
 }
-
-#ifdef HALO_PORT_MAXIMUM_NETWORK_PLAYERS
-/* A trail's first draw requests its bitmap asynchronously and is skipped
-until that read finishes. Warm only the projectile trails of a weapon that
-has been created or readied, before its first shot. Keep ordinary
-streaming nonblocking and leave the original trail tags and lifetime alone. */
-static void weapon_precache_projectile_trails(
-	long definition_index)
-{
-	if (definition_index != NONE)
-	{
-		struct weapon_definition *definition = weapon_definition_get(definition_index);
-		short trigger_index;
-
-		for (trigger_index = 0; trigger_index < definition->weapon.triggers.count; trigger_index++)
-		{
-			struct weapon_trigger_definition *trigger = TAG_BLOCK_GET_ELEMENT(
-				&definition->weapon.triggers, trigger_index, struct weapon_trigger_definition);
-
-			if (trigger->projectile.index != NONE)
-			{
-				struct projectile_definition *projectile = projectile_definition_get(trigger->projectile.index);
-				short attachment_index;
-
-				for (attachment_index = 0; attachment_index < projectile->object.attachments.count; attachment_index++)
-				{
-					struct object_attachment_definition *attachment = TAG_BLOCK_GET_ELEMENT(
-						&projectile->object.attachments, attachment_index, struct object_attachment_definition);
-
-					if (attachment->type.group_tag == CONTRAIL_DEFINITION_TAG && attachment->type.index != NONE)
-					{
-						struct contrail_definition *contrail = contrail_definition_get(attachment->type.index);
-
-						if (contrail->bitmap.index != NONE)
-						{
-							struct bitmap_group *bitmap = bitmap_group_get(contrail->bitmap.index);
-							short bitmap_index;
-
-							for (bitmap_index = 0; bitmap_index < bitmap->bitmaps.count; bitmap_index++)
-							{
-								_texture_cache_bitmap_get_hardware_format(
-									TAG_BLOCK_GET_ELEMENT(&bitmap->bitmaps, bitmap_index, struct bitmap_data),
-									FALSE, TRUE);
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
-#endif
+/* port: the Xbox's code (D7: no projectile-trail precache; an internal note) */
 
 void weapon_place(
 	long weapon_index,
@@ -661,9 +610,7 @@ void weapon_ready(
 	struct weapon_datum* weapon = weapon_get(weapon_index);
 	struct weapon_definition *weapon_definition = weapon_definition_get(weapon->definition_index);
 
-#ifdef HALO_PORT_MAXIMUM_NETWORK_PLAYERS
-	weapon_precache_projectile_trails(weapon->definition_index);
-#endif
+/* port: the Xbox's code (D7: no projectile-trail precache; an internal note) */
 	weapon_reset(weapon_index);
 	weapon_set_state(weapon_index, _weapon_state_ready, TRUE);
 	first_person_weapon_message_from_weapon(weapon_index, _first_person_weapon_message_ready);
@@ -875,9 +822,7 @@ boolean weapon_new(
 		trigger->idle_ticks = 127;
 	}
 
-#ifdef HALO_PORT_MAXIMUM_NETWORK_PLAYERS
-	weapon_precache_projectile_trails(weapon->definition_index);
-#endif
+/* port: the Xbox's code (D7: no projectile-trail precache; an internal note) */
 	return TRUE;
 }
 
@@ -2137,6 +2082,21 @@ static boolean weapon_magazine_state_interruptable(
 	return interruptable;
 }
 
+#ifdef HALO_DC_PROBE_N150
+/* port: PROBE (phase N150): weapon_effect_new's time and calls, inclusive (dc_bench.c's hitch, slot 32) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static long weapon_effect_new_untimed(long weapon_index, long effect_index, real effect_scale, real effect_error);
+static long weapon_effect_new(long weapon_index, long effect_index, real effect_scale, real effect_error)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(32);
+	long probe_r = weapon_effect_new_untimed(weapon_index, effect_index, effect_scale, effect_error);
+
+	halo_dc_probe_part_end(32, probe_t);
+	return probe_r;
+}
+#define weapon_effect_new weapon_effect_new_untimed
+#endif
 static long weapon_effect_new(
 	long weapon_index,
 	long effect_index,
@@ -2169,6 +2129,9 @@ static long weapon_effect_new(
 
 	return result;
 }
+#ifdef HALO_DC_PROBE_N150
+#undef weapon_effect_new
+#endif
 
 // TODO: finish
 static void weapon_reset(
@@ -2370,6 +2333,20 @@ static void projectile_distribute(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_N150
+/* port: PROBE (phase N150): trigger_create_projectiles's time and calls, inclusive (dc_bench.c's hitch, slot 31) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void trigger_create_projectiles_untimed(long weapon_index, short trigger_index);
+static void trigger_create_projectiles(long weapon_index, short trigger_index)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(31);
+
+	trigger_create_projectiles_untimed(weapon_index, trigger_index);
+	halo_dc_probe_part_end(31, probe_t);
+}
+#define trigger_create_projectiles trigger_create_projectiles_untimed
+#endif
 static void trigger_create_projectiles(
 	long weapon_index,
 	short trigger_index)
@@ -2587,7 +2564,24 @@ static void trigger_create_projectiles(
 
 	return;
 }
+#ifdef HALO_DC_PROBE_N150
+#undef trigger_create_projectiles
+#endif
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): weapon_trigger_fire's time, inclusive (dc_bench.c's hitch, slot 0) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void weapon_trigger_fire_untimed(long weapon_index, short trigger_index);
+static void weapon_trigger_fire(long weapon_index, short trigger_index)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(0);
+
+	weapon_trigger_fire_untimed(weapon_index, trigger_index);
+	halo_dc_probe_part_end(0, probe_t);
+}
+#define weapon_trigger_fire weapon_trigger_fire_untimed
+#endif
 static void weapon_trigger_fire(
 	long weapon_index,
 	short trigger_index)
@@ -2859,6 +2853,9 @@ static void weapon_trigger_fire(
 
 	return;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef weapon_trigger_fire
+#endif
 
 static void weapon_trigger_begin_firing(
 	long weapon_index,

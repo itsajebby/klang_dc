@@ -45,7 +45,13 @@ symbols in this file:
 #define GAME_STATE_BASE_ADDRESS HALO_PORT_GAME_STATE_BASE_ADDRESS
 #define GAME_STATE_SIZE HALO_PORT_GAME_STATE_SIZE
 #define GAME_STATE_VERIFY_SIZE HALO_PORT_GAME_STATE_CPU_SIZE
+#ifdef HALO_PORT_TAG_CACHE_BASE_ADDRESS
+/* port: the Dreamcast's, which its converted maps are linked to
+(halo_port_capacity.h) */
+#define TAG_CACHE_BASE_ADDRESS HALO_PORT_TAG_CACHE_BASE_ADDRESS
+#else
 #define TAG_CACHE_BASE_ADDRESS 0x803A6000
+#endif
 /* port: the native builds' larger texture cache (halo_port_capacity.h) */
 #define TEXTURE_CACHE_SIZE HALO_PORT_TEXTURE_CACHE_SIZE
 /* port: and their larger sound cache (halo_port_capacity.h) */
@@ -82,11 +88,34 @@ void physical_memory_allocate(
 #line 50 "c:\\halo\\SOURCE\\cache\\physical_memory_map.c"
 	match_assert(__FILE__, __LINE__, (unsigned long)physical_memory_map_globals.tag_cache_base_address==TAG_CACHE_BASE_ADDRESS);
 
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast's texture cache is in the PVR's video memory
+	(dreamcast/src/dc_pvr.c), which the main memory the game needs is not:
+	the Xbox texels the PVR's are converted from (dc_xbox_pvr.c) */
+	{
+		extern void *halo_dc_video_memory_allocate(unsigned long size);
+
+		physical_memory_map_globals.texture_cache_base_address = halo_dc_video_memory_allocate(TEXTURE_CACHE_SIZE);
+	}
+#else
 	physical_memory_map_globals.texture_cache_base_address = XPhysicalAlloc(TEXTURE_CACHE_SIZE, -1, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+#endif
 #line 55 "c:\\halo\\SOURCE\\cache\\physical_memory_map.c"
 	match_assert(__FILE__, __LINE__, physical_memory_map_globals.texture_cache_base_address);
 
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast's sound cache is in the AICA's sound RAM
+	(dreamcast/src/dc_aica_sound.c), whose converted blobs play from there:
+	256 KB of main memory freed, and room for a larger cache
+	(an internal note, "The campaign's heap") */
+	{
+		extern void *dc_aica_sound_cache_allocate(unsigned long size);
+
+		physical_memory_map_globals.sound_cache_base_address = dc_aica_sound_cache_allocate(SOUND_CACHE_SIZE);
+	}
+#else
 	physical_memory_map_globals.sound_cache_base_address = XPhysicalAlloc(SOUND_CACHE_SIZE, -1, 0, PAGE_READWRITE);
+#endif
 #line 58 "c:\\halo\\SOURCE\\cache\\physical_memory_map.c"
 	match_assert(__FILE__, __LINE__, physical_memory_map_globals.sound_cache_base_address);
 
@@ -128,9 +157,27 @@ void physical_memory_free(
 	if (physical_memory_map_globals.tag_cache_base_address)
 		XPhysicalFree(physical_memory_map_globals.tag_cache_base_address);
 	if (physical_memory_map_globals.texture_cache_base_address)
+	{
+#ifdef HALO_DREAMCAST
+		/* port: (video memory, above) */
+		extern void halo_dc_video_memory_free(void *memory);
+
+		halo_dc_video_memory_free(physical_memory_map_globals.texture_cache_base_address);
+#else
 		XPhysicalFree(physical_memory_map_globals.texture_cache_base_address);
+#endif
+	}
 	if (physical_memory_map_globals.sound_cache_base_address)
+	{
+#ifdef HALO_DREAMCAST
+		/* port: (sound RAM, above) */
+		extern void dc_aica_sound_cache_free(void *base);
+
+		dc_aica_sound_cache_free(physical_memory_map_globals.sound_cache_base_address);
+#else
 		XPhysicalFree(physical_memory_map_globals.sound_cache_base_address);
+#endif
+	}
 
 	return;
 }

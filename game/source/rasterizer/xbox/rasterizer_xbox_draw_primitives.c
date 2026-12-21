@@ -242,13 +242,32 @@ symbols in this file:
  */
 #include <xtl.h>
 #include "rasterizer_xbox.h"
+#ifdef HALO_DREAMCAST
+/* port: the native rasterizer paths, tried before the device's
+(dreamcast/src/dc_xbox_native.c, an internal note) */
+#include "dc_xbox_native.h"
+#include "dc_bench.h" /* port: (phase GP: DC_GLASS_PANE_WHOLE_BUILT) */
+#endif
 
 /* ---------- constants */
 
 enum
 {
 	RASTERIZER_MAXIMUM_PRIMITIVES_PER_DRAW_COMMAND = 10000,
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast's debug drawing is small (rasterizer_debug.c: 64
+	primitives of each kind, at most 3 vertices each); 2048 kept 32 KB of a
+	16 MB console's heap for it */
+#ifdef HALO_DC_POOL_SHRINK
+	/* port: (phase PS) none: nothing in a multiplayer program asks for a debug vertex (MX's probe: a peak of 0; a
+	request is refused and the debug draw skips, rasterizer_debug.c) */
+	RASTERIZER_MAXIMUM_DYNAMIC_DEBUG_VERTICES = 0,
+#else
+	RASTERIZER_MAXIMUM_DYNAMIC_DEBUG_VERTICES = 1024,
+#endif
+#else
 	RASTERIZER_MAXIMUM_DYNAMIC_DEBUG_VERTICES = 24576,
+#endif
 };
 
 enum
@@ -356,6 +375,12 @@ static D3DPRIMITIVETYPE const d3d_primitive_type_table[NUMBER_OF_TRIANGLE_BUFFER
 
 static struct dynamic_vertices_globals dynamic_vertices = {0};
 static struct dynamic_triangles_globals dynamic_triangles = {0};
+#ifdef HALO_DREAMCAST
+/* port: each buffer's writer when its triangles are written as they are
+drawn (rasterizer_dynamic_triangles_fill_later), beside the Xbox's struct */
+static void (*dynamic_triangle_fills[RASTERIZER_MAXIMUM_DYNAMIC_TRIANGLE_BUFFERS])(short *triangles,
+	long first_triangle_index, long triangle_count);
+#endif
 static D3DVertexBuffer *aux_dynamic_unlit_vb = NULL;
 static boolean dynamic_triangles_overflow_warning = FALSE;
 static boolean dynamic_vertices_overflow_warning = FALSE;
@@ -473,6 +498,12 @@ boolean rasterizer_dynamic_geometry_initialize(
 		group->total_vertex_count = count;
 	}
 
+	/* port: the Xbox wrote every other frame's particles to a second buffer,
+	while its GPU read the frame before from the first. The Dreamcast's
+	device has drawn a frame's vertices before the draw call returns: one
+	buffer serves, and the second's 96 KB stay in the heap
+	(dynamic_vertex_group_get_d3d_vertex_buffer) */
+#ifndef HALO_DREAMCAST
 	if (success)
 	{
 		result = IDirect3DDevice8_CreateVertexBuffer(
@@ -503,6 +534,7 @@ boolean rasterizer_dynamic_geometry_initialize(
 			aux_dynamic_unlit_vb = NULL;
 		}
 	}
+#endif
 
 	if (!success)
 	{
@@ -642,8 +674,19 @@ long _rasterizer_dynamic_triangles_new(
 				&dynamic_triangles.buffers[dynamic_triangle_buffer_index];
 			dynamic_triangle_buffer->triangle_start_index = dynamic_triangles.triangle_count;
 			dynamic_triangle_buffer->triangle_count = count;
+#ifdef HALO_DREAMCAST
+			dynamic_triangle_fills[dynamic_triangle_buffer_index] = NULL; /* port: (rasterizer_dynamic_triangles_fill_later) */
+#endif
 			dynamic_triangles.triangle_count += count;
 			dynamic_triangles.buffer_count++;
+#ifdef HALO_DC_PROBE_MX_HEAP
+			{
+				extern long halo_dc_probe_mx_triangles_peak; /* port: (phase MX's heap census, a probe) */
+
+				if (dynamic_triangles.triangle_count > halo_dc_probe_mx_triangles_peak)
+					halo_dc_probe_mx_triangles_peak = dynamic_triangles.triangle_count;
+			}
+#endif
 
 			if (rasterizer_debug_options.statistics_mode==_rasterizer_stats_geometry)
 			{
@@ -651,10 +694,20 @@ long _rasterizer_dynamic_triangles_new(
 				rasterizer_frame_statistics.dynamic_triangle_buffer_count++;
 			}
 		}
-		else if (!dynamic_triangles_overflow_warning)
+		else
 		{
-			error(_error_silent, "### ERROR too many dynamic triangles requested from rasterizer");
-			dynamic_triangles_overflow_warning = TRUE;
+#ifdef HALO_DC_PROBE_MX_HEAP
+			{
+				extern long halo_dc_probe_mx_refused[4]; /* port: (phase PS's check, a probe: the pools' refusals) */
+
+				halo_dc_probe_mx_refused[1]++;
+			}
+#endif
+			if (!dynamic_triangles_overflow_warning)
+			{
+				error(_error_silent, "### ERROR too many dynamic triangles requested from rasterizer");
+				dynamic_triangles_overflow_warning = TRUE;
+			}
 		}
 	}
 
@@ -704,6 +757,14 @@ short *_rasterizer_dynamic_triangles_lock(
 		dynamic_triangles.first_lock = FALSE;
 
 		triangles = dynamic_triangle_buffer->triangles;
+#ifdef HALO_DREAMCAST
+		/* port: a buffer written as it is drawn, written whole when it is read */
+		if (dynamic_triangle_fills[dynamic_triangle_buffer_index])
+		{
+			dynamic_triangle_fills[dynamic_triangle_buffer_index](triangles, 0, dynamic_triangle_buffer->triangle_count);
+			dynamic_triangle_fills[dynamic_triangle_buffer_index] = NULL;
+		}
+#endif
 	}
 	else
 	{
@@ -712,6 +773,79 @@ short *_rasterizer_dynamic_triangles_lock(
 
 	return triangles;
 }
+
+#ifdef HALO_DREAMCAST
+/* port: the buffer's triangles are written by fill, a range as it is drawn
+(by the three draws below, before they set the index buffer) or all at a
+lock, not when it is made. The structure's visible surfaces (structure_render.c)
+are a buffer of thousands of triangles of which the native path, drawing
+the converter's meshlets from the visibility bits, reads none: only the
+draws that still go through the device read their own ranges */
+void rasterizer_dynamic_triangles_fill_later(
+	long dynamic_triangle_buffer_index,
+	void (*fill)(short *triangles, long first_triangle_index, long triangle_count))
+{
+	if (dynamic_triangle_buffer_index >= 0 && dynamic_triangle_buffer_index < dynamic_triangles.buffer_count)
+		dynamic_triangle_fills[dynamic_triangle_buffer_index] = fill;
+}
+
+/* (a range of a buffer written later, before a draw reads it) */
+static void dynamic_triangles_fill_range(
+	struct dynamic_triangle_buffer *dynamic_triangle_buffer,
+	long first_triangle_index,
+	long triangle_count)
+{
+	BYTE *triangles;
+	void (*fill)(short *, long, long) = dynamic_triangle_fills[dynamic_triangle_buffer - dynamic_triangles.buffers];
+
+	if (!fill || triangle_count <= 0)
+		return;
+	IDirect3DIndexBuffer8_Lock(
+		dynamic_triangles.d3d_index_buffer,
+		sizeof(struct rasterizer_triangle)*(dynamic_triangle_buffer->triangle_start_index + first_triangle_index),
+		sizeof(struct rasterizer_triangle)*triangle_count,
+		&triangles,
+		0);
+	fill((short *)triangles, first_triangle_index, triangle_count);
+	IDirect3DIndexBuffer8_Unlock(dynamic_triangles.d3d_index_buffer);
+}
+
+/* port: (N67's T0) a range of a buffer's triangles for a test before its
+draw's set-up (rasterizer_xbox_draw_primitives.h): its fill run first, as
+the draw itself runs it (the triangles are the same; the draw writes them
+again) */
+short const *rasterizer_dynamic_triangles_range(
+	long dynamic_triangle_buffer_index,
+	long first_triangle_index,
+	long triangle_count,
+	long *index_buffer_triangle)
+{
+	struct dynamic_triangle_buffer *dynamic_triangle_buffer;
+	BYTE *triangles = NULL;
+
+	if (dynamic_triangle_buffer_index < 0 || dynamic_triangle_buffer_index >= dynamic_triangles.buffer_count ||
+		!dynamic_triangles.d3d_index_buffer)
+	{
+		return NULL;
+	}
+	dynamic_triangle_buffer = &dynamic_triangles.buffers[dynamic_triangle_buffer_index];
+	if (first_triangle_index < 0 || triangle_count <= 0 ||
+		triangle_count > dynamic_triangle_buffer->triangle_count - first_triangle_index)
+	{
+		return NULL;
+	}
+	dynamic_triangles_fill_range(dynamic_triangle_buffer, first_triangle_index, triangle_count);
+	*index_buffer_triangle = dynamic_triangle_buffer->triangle_start_index + first_triangle_index;
+	IDirect3DIndexBuffer8_Lock(
+		dynamic_triangles.d3d_index_buffer,
+		sizeof(struct rasterizer_triangle)*(dynamic_triangle_buffer->triangle_start_index + first_triangle_index),
+		sizeof(struct rasterizer_triangle)*triangle_count,
+		&triangles,
+		D3DLOCK_READONLY);
+	IDirect3DIndexBuffer8_Unlock(dynamic_triangles.d3d_index_buffer);
+	return (short const *)triangles;
+}
+#endif
 
 void _rasterizer_dynamic_triangles_unlock(
 	long dynamic_triangle_buffer_index)
@@ -794,6 +928,15 @@ long _rasterizer_dynamic_vertices_new(
 			dynamic_vertex_buffer->vertex_count = count;
 			group->vertex_count += count;
 			dynamic_vertices.buffer_count++;
+#ifdef HALO_DC_PROBE_MX_HEAP
+			/* port: (phase MX's heap census, a probe: each dynamic vertex group's and the triangles' peak) */
+			{
+				extern long halo_dc_probe_mx_vertices_peak[12];
+
+				if (type < 12 && group->vertex_count > halo_dc_probe_mx_vertices_peak[type])
+					halo_dc_probe_mx_vertices_peak[type] = group->vertex_count;
+			}
+#endif
 
 			if (rasterizer_debug_options.statistics_mode==_rasterizer_stats_geometry)
 			{
@@ -801,10 +944,20 @@ long _rasterizer_dynamic_vertices_new(
 				rasterizer_frame_statistics.dynamic_vertex_buffer_count++;
 			}
 		}
-		else if (!dynamic_vertices_overflow_warning)
+		else
 		{
-			error(_error_silent, "### ERROR too many dynamic vertices requested from rasterizer");
-			dynamic_vertices_overflow_warning = TRUE;
+#ifdef HALO_DC_PROBE_MX_HEAP
+			{
+				extern long halo_dc_probe_mx_refused[4]; /* port: (phase PS's check, a probe: the pools' refusals) */
+
+				halo_dc_probe_mx_refused[2]++;
+			}
+#endif
+			if (!dynamic_vertices_overflow_warning)
+			{
+				error(_error_silent, "### ERROR too many dynamic vertices requested from rasterizer");
+				dynamic_vertices_overflow_warning = TRUE;
+			}
 		}
 	}
 
@@ -1087,6 +1240,17 @@ void rasterizer_draw_dynamic_vertices(
 				"IDirect3DDevice8_SetStreamSource(global_d3d_device, 0, d3d_vertex_buffer, vertex_size)");
 		}
 
+#ifdef HALO_DREAMCAST
+		/* port: a particle's quads natively (dc_xbox_native.c's
+		dc_native_sprites_draw) */
+		if (vertices_per_primitive == NUMBER_OF_VERTICES_PER_QUADRILATERAL &&
+			dc_native_sprites_draw(d3d_vertex_buffer, vertex_size,
+				first_primitive_index*vertices_per_primitive + dynamic_vertex_buffer->vertex_start_index,
+				local_primitive_count*vertices_per_primitive))
+		{
+		}
+		else
+#endif
 		if (IDirect3DDevice8_DrawPrimitive(
 			global_d3d_device,
 			d3d_primitive_type,
@@ -1216,6 +1380,9 @@ void rasterizer_draw_dynamic_triangles_dynamic_vertices(
 				"IDirect3DDevice8_SetStreamSource(global_d3d_device, 0, d3d_vertex_buffer, vertex_size)");
 		}
 
+#ifdef HALO_DREAMCAST
+		dynamic_triangles_fill_range(dynamic_triangle_buffer, first_triangle_index, local_triangle_count); /* port: */
+#endif
 		if (IDirect3DDevice8_SetIndices(
 			global_d3d_device,
 			dynamic_triangles.d3d_index_buffer,
@@ -1231,6 +1398,17 @@ void rasterizer_draw_dynamic_triangles_dynamic_vertices(
 				"IDirect3DDevice8_SetIndices(global_d3d_device, dynamic_triangles.d3d_index_buffer, dynamic_vertex_buffer->vertex_start_index)");
 		}
 
+#ifdef HALO_DREAMCAST
+		/* port: an effect shader's triangles natively (dc_xbox_native.c's
+		material type effect strip) */
+		if (dc_native_effect_triangles_draw(d3d_vertex_buffer, vertex_size, dynamic_vertex_buffer->vertex_start_index,
+				dynamic_vertex_buffer->vertex_count, dynamic_triangles.d3d_index_buffer,
+				NUMBER_OF_VERTICES_PER_TRIANGLE*(first_triangle_index + dynamic_triangle_buffer->triangle_start_index),
+				local_triangle_count))
+		{
+		}
+		else
+#endif
 		if (IDirect3DDevice8_DrawIndexedPrimitive(
 			global_d3d_device,
 			D3DPT_TRIANGLELIST,
@@ -1353,6 +1531,9 @@ void rasterizer_draw_dynamic_triangles_static_vertices(
 				"IDirect3DDevice8_SetStreamSource(global_d3d_device, 0, (IDirect3DVertexBuffer8*)vertex_buffer->hardware_format, vertex_size)");
 		}
 
+#ifdef HALO_DREAMCAST
+		dynamic_triangles_fill_range(dynamic_triangle_buffer, first_triangle_index, local_triangle_count); /* port: */
+#endif
 		if (IDirect3DDevice8_SetIndices(
 			global_d3d_device,
 			dynamic_triangles.d3d_index_buffer,
@@ -1368,6 +1549,16 @@ void rasterizer_draw_dynamic_triangles_static_vertices(
 				"IDirect3DDevice8_SetIndices(global_d3d_device, dynamic_triangles.d3d_index_buffer, 0)");
 		}
 
+#ifdef HALO_DREAMCAST
+		/* port: a transparent shader's surfaces of the structure natively
+		(dc_xbox_native.c's transparent material types) */
+		if (dc_native_transparent_triangles_draw(dynamic_triangles.d3d_index_buffer,
+				NUMBER_OF_VERTICES_PER_TRIANGLE*(first_triangle_index + dynamic_triangle_buffer->triangle_start_index),
+				local_triangle_count, vertex_buffer))
+		{
+		}
+		else
+#endif
 		if (IDirect3DDevice8_DrawIndexedPrimitive(
 			global_d3d_device,
 			D3DPT_TRIANGLELIST,
@@ -1397,6 +1588,88 @@ void rasterizer_draw_dynamic_triangles_static_vertices(
 
 	return;
 }
+
+#if defined(HALO_DREAMCAST) && defined(DC_GLASS_PANE_WHOLE_BUILT)
+/* port: (phase GP, build.py --glass-pane-whole) a structure glass pane's draw straight to its native draw:
+rasterizer_draw_dynamic_triangles_static_vertices' checks and index fill for one draw command's triangles, the
+device's stream and index binds (which the native draw does not read) made only where the native draw declines it,
+then the device's draw as there. FALSE: none of it (more than one command's triangles): the caller draws the pane so */
+boolean rasterizer_draw_dynamic_triangles_native(
+	long dynamic_triangle_buffer_index,
+	long first_triangle_index,
+	long triangle_count,
+	struct vertex_buffer const *vertex_buffer)
+{
+	struct dynamic_triangle_buffer *dynamic_triangle_buffer;
+
+	if (triangle_count > RASTERIZER_MAXIMUM_PRIMITIVES_PER_DRAW_COMMAND)
+		return FALSE;
+	rasterizer_model_part_skinning(vertex_buffer);
+	if (triangle_count <= 0 || dynamic_triangle_buffer_index == NONE || !vertex_buffer || !vertex_buffer->hardware_format ||
+		dynamic_triangle_buffer_index < 0 || dynamic_triangle_buffer_index >= dynamic_triangles.buffer_count ||
+		!dynamic_triangles.d3d_index_buffer)
+	{
+		return TRUE;
+	}
+	dynamic_triangle_buffer = &dynamic_triangles.buffers[dynamic_triangle_buffer_index];
+	if (!draw_primitives_vertex_buffer_valid(vertex_buffer) ||
+		!draw_primitives_dynamic_triangle_count_valid(dynamic_triangle_buffer, first_triangle_index, &triangle_count) ||
+		triangle_count <= 0)
+	{
+		return TRUE;
+	}
+	dynamic_triangles_fill_range(dynamic_triangle_buffer, first_triangle_index, triangle_count);
+	if (dc_native_transparent_triangles_draw(dynamic_triangles.d3d_index_buffer,
+			NUMBER_OF_VERTICES_PER_TRIANGLE*(first_triangle_index + dynamic_triangle_buffer->triangle_start_index),
+			triangle_count, vertex_buffer))
+	{
+		return TRUE;
+	}
+	if (IDirect3DDevice8_SetStreamSource(global_d3d_device, 0, (IDirect3DVertexBuffer8 *)vertex_buffer->hardware_format,
+			rasterizer_geometry_get_vertex_size(vertex_buffer->type)) < 0 ||
+		IDirect3DDevice8_SetIndices(global_d3d_device, dynamic_triangles.d3d_index_buffer, 0) < 0 ||
+		IDirect3DDevice8_DrawIndexedPrimitive(global_d3d_device, D3DPT_TRIANGLELIST, 0, vertex_buffer->count,
+			NUMBER_OF_VERTICES_PER_TRIANGLE*(first_triangle_index + dynamic_triangle_buffer->triangle_start_index),
+			triangle_count) < 0)
+	{
+		error(_error_silent, "### ERROR rasterizer_draw_dynamic_triangles_static_vertices failed");
+	}
+	return TRUE;
+}
+#endif
+
+#if defined(HALO_DREAMCAST) && defined(DC_GLASS_FLAT_BUILT)
+/* port: (phase GT's A1, build.py --glass-flat) a structure glass pane's triangles as one flat colour: the index fill of
+rasterizer_draw_dynamic_triangles_native, then dc_native_glass_flat_draw. FALSE: not drawn (more than one command's triangles,
+its shader's colour not yet noted, or across the near plane): the caller draws it the long way */
+boolean rasterizer_draw_dynamic_triangles_flat(
+	long dynamic_triangle_buffer_index,
+	long first_triangle_index,
+	long triangle_count,
+	struct vertex_buffer const *vertex_buffer,
+	void const *shader)
+{
+	struct dynamic_triangle_buffer *dynamic_triangle_buffer;
+
+	if (triangle_count <= 0 || triangle_count > RASTERIZER_MAXIMUM_PRIMITIVES_PER_DRAW_COMMAND ||
+		dynamic_triangle_buffer_index < 0 || dynamic_triangle_buffer_index >= dynamic_triangles.buffer_count ||
+		!vertex_buffer || !vertex_buffer->hardware_format || !dynamic_triangles.d3d_index_buffer)
+	{
+		return FALSE;
+	}
+	dynamic_triangle_buffer = &dynamic_triangles.buffers[dynamic_triangle_buffer_index];
+	if (!draw_primitives_vertex_buffer_valid(vertex_buffer) ||
+		!draw_primitives_dynamic_triangle_count_valid(dynamic_triangle_buffer, first_triangle_index, &triangle_count) ||
+		triangle_count <= 0)
+	{
+		return FALSE;
+	}
+	dynamic_triangles_fill_range(dynamic_triangle_buffer, first_triangle_index, triangle_count);
+	return dc_native_glass_flat_draw(dynamic_triangles.d3d_index_buffer,
+		NUMBER_OF_VERTICES_PER_TRIANGLE*(first_triangle_index + dynamic_triangle_buffer->triangle_start_index),
+		triangle_count, vertex_buffer, shader) != 0;
+}
+#endif
 
 void rasterizer_draw_dynamic_triangles_static_vertices2(
 	long dynamic_triangle_buffer_index,
@@ -1514,6 +1787,9 @@ void rasterizer_draw_dynamic_triangles_static_vertices2(
 				"IDirect3DDevice8_SetStreamSource(global_d3d_device, 1, (IDirect3DVertexBuffer8*)vertex_buffer1->hardware_format, vertex_size1)");
 		}
 
+#ifdef HALO_DREAMCAST
+		dynamic_triangles_fill_range(dynamic_triangle_buffer, first_triangle_index, local_triangle_count); /* port: */
+#endif
 		if (IDirect3DDevice8_SetIndices(
 			global_d3d_device,
 			dynamic_triangles.d3d_index_buffer,
@@ -1529,6 +1805,16 @@ void rasterizer_draw_dynamic_triangles_static_vertices2(
 				"IDirect3DDevice8_SetIndices(global_d3d_device, dynamic_triangles.d3d_index_buffer, 0)");
 		}
 
+#ifdef HALO_DREAMCAST
+		/* port: a pass of the structure's that its material type leaves out
+		(specular, diffuse lights, glass's diffuse: dc_xbox_native.c) */
+		if (dc_native_transparent_triangles_draw(dynamic_triangles.d3d_index_buffer,
+				NUMBER_OF_VERTICES_PER_TRIANGLE*(first_triangle_index + dynamic_triangle_buffer->triangle_start_index),
+				local_triangle_count, vertex_buffer0))
+		{
+		}
+		else
+#endif
 		if (IDirect3DDevice8_DrawIndexedPrimitive(
 			global_d3d_device,
 			D3DPT_TRIANGLELIST,
@@ -1740,6 +2026,12 @@ void rasterizer_draw_static_triangles_static_vertices(
 		global_d3d_device);
 	/* port: a part of a model of many nodes, its own nodes' matrices (rasterizer_xbox.c) */
 	rasterizer_model_part_skinning(vertex_buffer);
+#ifdef HALO_DREAMCAST
+	/* port: the native path first (a transparent shader's model geometry,
+	dreamcast/src/dc_xbox_native.c); FALSE is a draw for the device */
+	if (dc_native_transparent_draw(triangle_buffer, first_triangle_index, triangle_count, vertex_buffer))
+		return;
+#endif
 
 	while (triangle_count>0)
 	{
@@ -2013,7 +2305,9 @@ static D3DVertexBuffer *dynamic_vertex_group_get_d3d_vertex_buffer(
 		504,
 		group);
 
-	if (group==&dynamic_vertices.groups[_rasterizer_vertex_type_dynamic_unlit] &&
+	/* port: (no second buffer on the Dreamcast: rasterizer_dynamic_geometry_initialize) */
+	if (aux_dynamic_unlit_vb &&
+		group==&dynamic_vertices.groups[_rasterizer_vertex_type_dynamic_unlit] &&
 		TEST_FLAG(rasterizer_globals.fps_accumulation_frame_index, 0))
 	{
 		d3d_vertex_buffer = aux_dynamic_unlit_vb;

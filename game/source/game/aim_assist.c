@@ -44,6 +44,9 @@ symbols in this file:
 
 #include "cseries.h"
 #include "game/aim_assist.h"
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h" /* port: (phase AO: DC_AIM_ORDER_BUILT) */
+#endif
 
 #include "camera/director.h"
 #include "camera/observer.h"
@@ -399,6 +402,52 @@ boolean autoaim_compute_target(
 	return result;
 }
 
+#ifdef DC_AIM_ORDER_BUILT
+/* port: (phase AO, N124's find; build.py --aim-order, --aim-players) the crosshair name's tests
+(game_engine.c find_closest_player_index) taken apart: autoaim_compute_target's own arithmetic in its order, the
+target point's angle under the name's 0.1308 radians first, then (in the second) the line of sight */
+static boolean autoaim_name_angle(
+	long object_index,
+	real_point3d const *position,
+	real_vector3d const *direction,
+	real_point3d *target_position)
+{
+	real_vector3d target_direction;
+	real target_distance;
+	real target_angle;
+
+	object_compute_autoaim_target(object_index, position, direction, target_position);
+	vector_from_points3d(position, target_position, &target_direction);
+	target_distance= normalize3d(&target_direction);
+	if (target_distance==0.f)
+		return FALSE;
+	target_angle= arccosine(PIN(dot_product3d(direction, &target_direction), -1.f, 1.f));
+	return fabs(target_angle) < 0.13083334267139435;
+}
+
+boolean autoaim_compute_target_name_angle(
+	long object_index,
+	real_point3d const *position,
+	real_vector3d const *direction)
+{
+	real_point3d target_position;
+
+	return autoaim_name_angle(object_index, position, direction, &target_position);
+}
+
+boolean autoaim_compute_target_name_check(
+	long object_index,
+	real_point3d const *position,
+	real_vector3d const *direction,
+	long unit_index)
+{
+	real_point3d target_position;
+
+	return autoaim_name_angle(object_index, position, direction, &target_position) &&
+		aim_assist_clear_line_of_sight(position, &target_position, unit_index, object_index);
+}
+#endif
+
 static short find_aim_assist_targets_recursive(
 	struct aim_assist_parameters const *parameters,
 	long object_index,
@@ -416,7 +465,11 @@ static short find_aim_assist_targets_recursive(
 
 	do
 	{
+#if defined(HALO_DC_TOUCH_PEEK)
+		struct object_datum *object= (struct object_datum *)object_header_get(object_index)->datum; /* port: (N107) reads */
+#else
 		struct object_datum *object= object_get(object_index);
+#endif
 
 		if (TEST_FLAG(_object_mask_unit, object->object.type) &&
 			!TEST_FLAG(object->object.flags, _object_invisible_bit) &&
@@ -539,6 +592,21 @@ boolean aim_assist(
 	return FALSE;
 }
 
+#ifdef HALO_DC_PROBE_N150_FIRE
+/* port: PROBE (phase N150): player_aim_projectile's time and calls, inclusive (dc_bench.c's hitch, slot 33) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+long player_aim_projectile_untimed(long player_index, real_point3d const *position, real_vector3d *direction);
+long player_aim_projectile(long player_index, real_point3d const *position, real_vector3d *direction)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(33);
+	long probe_r = player_aim_projectile_untimed(player_index, position, direction);
+
+	halo_dc_probe_part_end(33, probe_t);
+	return probe_r;
+}
+#define player_aim_projectile player_aim_projectile_untimed
+#endif
 long player_aim_projectile(
 	long player_index,
 	real_point3d const *position,
@@ -636,6 +704,9 @@ long player_aim_projectile(
 
 	return target_object_index;
 }
+#ifdef HALO_DC_PROBE_N150_FIRE
+#undef player_aim_projectile
+#endif
 
 long local_player_aim_assist(
 	short local_player_index,

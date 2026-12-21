@@ -137,6 +137,7 @@ symbols in this file:
 
 #include "units/unit_definitions.h"
 #include "units/units.h"
+#include "halo_parse.h" /* port: the scanf family out of the console's image */
 
 /* network_game_globals.c's */
 boolean network_game_distributed_client(void);
@@ -426,6 +427,25 @@ static void director_set_camera(
 	return;
 }
 
+/* a line of count numbers, left as they were where it has fewer */
+static void director_read_floats(
+	FILE *file,
+	float *values,
+	int count)
+{
+	char line[128];
+	char const *text = line;
+	int index;
+
+	if (fgets(line, sizeof(line), file))
+	{
+		for (index = 0; index < count && halo_parse_float(&text, values + index); index++)
+			;
+	}
+
+	return;
+}
+
 void director_load_camera(
 	void)
 {
@@ -443,10 +463,11 @@ void director_load_camera(
 		struct flying_camera *camera =
 			(struct flying_camera *)director->camera_data;
 
-		fscanf(file, "%f %f %f\n", &position.x, &position.y, &position.z);
-		fscanf(file, "%f %f %f\n", &forward.i, &forward.j, &forward.k);
-		fscanf(file, "%f %f %f\n", &stored_up.i, &stored_up.j, &stored_up.k);
-		fscanf(file, "%f\n", &field_of_view);
+		/* port: a line each, read by halo_parse.h (the scanf family is 26 KB of the console's image) */
+		director_read_floats(file, &position.x, 3);
+		director_read_floats(file, &forward.i, 3);
+		director_read_floats(file, &stored_up.i, 3);
+		director_read_floats(file, &field_of_view, 1);
 		fclose(file);
 
 		flying_camera_new_from_point_and_vector(camera, &position, &forward);

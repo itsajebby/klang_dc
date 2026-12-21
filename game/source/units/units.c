@@ -644,6 +644,7 @@ symbols in this file:
 /* ---------- headers */
 
 #include "cseries.h"
+#include "dc_tick_wins.h" /* port: (phase OB-TICK's V) */
 #include "units.h"
 
 #include "bipeds.h"
@@ -695,6 +696,7 @@ symbols in this file:
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
 #include "coop_scripts.h" /* port: port/linux/game/coop_scripts.c */
 #include "coop_enemies.h" /* port: port/linux/game/coop_enemies.c */
+#include "dc_resting.h" /* port: (phase N39) */
 
 /* port: the control and animation impulses the host's actors give their
 units go to the clients' copies (port/linux/game/network_actors.c) */
@@ -2740,6 +2742,33 @@ static void unit_drop_inventory_weapons(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_N150
+/* port: PROBE (phase N150): unit_died's time and calls, inclusive (dc_bench.c's hitch, slot 19) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+void unit_died_untimed(long unit_index, boolean feigned);
+void unit_died(long unit_index, boolean feigned)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(19);
+
+	unit_died_untimed(unit_index, feigned);
+	halo_dc_probe_part_end(19, probe_t);
+}
+#define unit_died unit_died_untimed
+#endif
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+/* port: PROBE (phase N166, dc_bench.h's kinds): unit_died's time charged to its purpose, inclusive */
+#include "dc_bench.h"
+void unit_died_n166(long unit_index, boolean feigned);
+void unit_died(long unit_index, boolean feigned)
+{
+	int n166_kind = dc_kind_enter(DC_KIND_P_DEATH);
+
+	unit_died_n166(unit_index, feigned);
+	dc_kind_leave(n166_kind);
+}
+#define unit_died unit_died_n166
+#endif
 void unit_died(
 	long unit_index,
 	boolean feigned)
@@ -2849,6 +2878,12 @@ void unit_died(
 
 	return;
 }
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+#undef unit_died
+#endif
+#ifdef HALO_DC_PROBE_N150
+#undef unit_died
+#endif
 
 static void unit_drop_grenades(
 	long unit_index)
@@ -4971,6 +5006,20 @@ void unit_scripting_exit_vehicle(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_N150_FIRE
+/* port: PROBE (phase N150): unit_adjust_projectile_ray's time and calls, inclusive (dc_bench.c's hitch, slot 34) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+void unit_adjust_projectile_ray_untimed(long unit_index, real_point3d *origin, real_vector3d *direction, real *velocity, boolean adjust_origin, boolean use_aiming_vector);
+void unit_adjust_projectile_ray(long unit_index, real_point3d *origin, real_vector3d *direction, real *velocity, boolean adjust_origin, boolean use_aiming_vector)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(34);
+
+	unit_adjust_projectile_ray_untimed(unit_index, origin, direction, velocity, adjust_origin, use_aiming_vector);
+	halo_dc_probe_part_end(34, probe_t);
+}
+#define unit_adjust_projectile_ray unit_adjust_projectile_ray_untimed
+#endif
 void unit_adjust_projectile_ray(
 	long unit_index,
 	real_point3d *origin,
@@ -5010,6 +5059,9 @@ void unit_adjust_projectile_ray(
 
 	return;
 }
+#ifdef HALO_DC_PROBE_N150_FIRE
+#undef unit_adjust_projectile_ray
+#endif
 
 void unit_render_debug(
 	long unit_index)
@@ -7808,8 +7860,18 @@ static void unit_refresh_illumination(
 	long unit_index)
 {
 	struct unit_datum *unit = unit_get(unit_index);
-	struct unit_datum *parent_unit = unit_try_and_get(unit->object.parent_object_index);
+	struct unit_datum *parent_unit;
 
+#ifdef DC_UNIT_ILLUMINATION_BUILT
+	/* port: (phase N39, find 2) nothing reads the two illuminations but the
+	debug print above (the AI that did is not in the port): left at their last
+	values unless that print is on */
+	if (DC_UNIT_ILLUMINATION_SKIP && !debug_unit_illumination)
+	{
+		return;
+	}
+#endif
+	parent_unit = unit_try_and_get(unit->object.parent_object_index);
 	if (parent_unit==NULL)
 	{
 		real_rgb_color color;
@@ -8469,27 +8531,11 @@ boolean unit_add_weapon_to_inventory(
 				break;
 
 			case _unit_add_weapon_starting:
-				/* port: a second weapon, into the empty slot of a one-weapon
-				loadout, is the one in hand. While the trigger was down this
-				left the choice on the weapon already held, and the next
-				action put that choice back, so the new one stayed holstered. */
+				/* port: the Xbox's code (D1: a new weapon is readied unless the trigger is held; an internal note) */
+				if (!TEST_FLAG(unit->unit.control_flags, _unit_control_weapon_primary_trigger_bit))
 				{
-					boolean holding_another = FALSE;
-					short slot;
-
-					for (slot = 0; slot < MAXIMUM_WEAPONS_PER_UNIT; slot++)
-					{
-						if (slot != inventory_index &&
-							unit->unit.weapon_object_indices[slot] != NONE)
-						{
-							holding_another = TRUE;
-						}
-					}
-					if (holding_another ||
-						!TEST_FLAG(unit->unit.control_flags, _unit_control_weapon_primary_trigger_bit))
-					{
-						player_control_set_desired_weapon(unit_index, inventory_index);
-					}
+					/* port: the Xbox's code (D1: a new weapon is readied unless the trigger is held; an internal note) */
+					player_control_set_desired_weapon(unit_index, inventory_index);
 				}
 
 			case _unit_add_weapon_replace:
@@ -11819,18 +11865,66 @@ void unit_control(
 	return;
 }
 
+#ifdef DC_UNIT_VECTORS_BUILT
+/* port: (phase N39, small-wins' row 6) the six vectors unit_vectors_are_valid
+last found valid, by the unit's absolute index: the answer is a function of
+them (a vector's validity is its numbers), so the same numbers are valid
+again. A unit's update asks about 14 times, the vectors changing a few times
+between */
+#define UNIT_VECTORS_MEMO 16
+static struct unit_vectors_memo
+{
+	boolean valid;
+	long unit_index;
+	real_vector3d desired_facing, desired_aiming, desired_looking, forward, up, aiming, looking;
+} unit_vectors_memo[UNIT_VECTORS_MEMO];
+
+#define UNIT_VECTOR_SAME(a, b) ((a).i == (b).i && (a).j == (b).j && (a).k == (b).k)
+#endif
+
 static boolean unit_vectors_are_valid(
 	long unit_index)
 {
 	struct unit_datum *unit = unit_get(unit_index);
+	boolean result;
 
-	boolean result = valid_real_normal3d(&unit->unit.desired_facing_vector) &&
+#ifdef DC_UNIT_VECTORS_BUILT
+	struct unit_vectors_memo *memo = &unit_vectors_memo[DATUM_INDEX_TO_ABSOLUTE_INDEX(unit_index) & (UNIT_VECTORS_MEMO - 1)];
+
+	if (DC_UNIT_VECTORS_CACHE &&
+		memo->valid && memo->unit_index == unit_index &&
+		UNIT_VECTOR_SAME(memo->desired_facing, unit->unit.desired_facing_vector) &&
+		UNIT_VECTOR_SAME(memo->desired_aiming, unit->unit.desired_aiming_vector) &&
+		UNIT_VECTOR_SAME(memo->desired_looking, unit->unit.desired_looking_vector) &&
+		UNIT_VECTOR_SAME(memo->forward, unit->object.forward) &&
+		UNIT_VECTOR_SAME(memo->up, unit->object.up) &&
+		UNIT_VECTOR_SAME(memo->aiming, unit->unit.aiming_vector) &&
+		UNIT_VECTOR_SAME(memo->looking, unit->unit.looking_vector))
+	{
+		return TRUE;
+	}
+#endif
+	result = valid_real_normal3d(&unit->unit.desired_facing_vector) &&
 		valid_real_normal3d(&unit->unit.desired_aiming_vector) &&
 		valid_real_normal3d(&unit->unit.desired_looking_vector) &&
 		valid_real_vector3d_axes2(&unit->object.forward, &unit->object.up) &&
 		valid_real_normal3d(&unit->unit.aiming_vector) &&
 		valid_real_normal3d(&unit->unit.looking_vector);
 
+#ifdef DC_UNIT_VECTORS_BUILT
+	if (DC_UNIT_VECTORS_CACHE && result)
+	{
+		memo->valid = TRUE;
+		memo->unit_index = unit_index;
+		memo->desired_facing = unit->unit.desired_facing_vector;
+		memo->desired_aiming = unit->unit.desired_aiming_vector;
+		memo->desired_looking = unit->unit.desired_looking_vector;
+		memo->forward = unit->object.forward;
+		memo->up = unit->object.up;
+		memo->aiming = unit->unit.aiming_vector;
+		memo->looking = unit->unit.looking_vector;
+	}
+#endif
 	return result;
 }
 
@@ -12210,6 +12304,12 @@ static void unit_verify_vectors(
 	char const *debugstring)
 {
 	char buffer[512];
+
+#ifdef DC_TICK_V_BUILT
+	/* port: (phase OB-TICK's V, build.py --verify-vectors-out; N211) the check and its report out as the assertions are (D232) */
+	if (DC_TICK_V())
+		return;
+#endif
 
 	if (!unit_vectors_are_valid(unit_index))
 	{

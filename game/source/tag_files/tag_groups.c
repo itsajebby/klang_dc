@@ -17,7 +17,14 @@ enum
 {
 	/* port: the most bytes of the empty data (tag_empty_data): more than
 	any tag's root or any block's element */
+#ifdef HALO_DREAMCAST
+	/* port: 8 KB on the Dreamcast, which reads converted Xbox maps only:
+	the largest Xbox tag root, the scenario's, is 0x5B0 bytes (64 KB of its
+	memory before); a larger request gets NULL, as before */
+	TAG_EMPTY_DATA_SIZE = 0x2000,
+#else
 	TAG_EMPTY_DATA_SIZE = 0x10000,
+#endif
 };
 
 /* ---------- globals */

@@ -12,6 +12,15 @@ header included in hcex build.
 
 /* ---------- macros */
 
+/* port: the Dreamcast keeps no checkpoint file (the project log: checkpoints are off) outside the campaign disc: the Xbox's
+z:\savegame.bin is the game state, 3.3 MB, which on 16 MB the multiplayer menus' own saved-game checks (the main menu's
+Continue, the level list) made whenever a profile made on the VMU was active: the heap had no room for it after a game,
+and the playtest of 2026-11-13 halted on the way back from a Carnage Report (game_state_open_persistent_storage). With
+this set, nothing creates it and nothing opens a missing one */
+#if defined(HALO_DREAMCAST) && !defined(HALO_DC_DISC_CAMPAIGN)
+#define HALO_DC_NO_CHECKPOINT_FILE 1
+#endif
+
 /* ---------- structures */
 
 struct game_state_header

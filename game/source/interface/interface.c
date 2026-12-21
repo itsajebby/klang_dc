@@ -105,6 +105,9 @@ symbols in this file:
 #include "units/unit_definitions.h"
 #include "units/units.h"
 #include "map_share.h" /* port: port/linux/game/map_share.c */
+#ifdef HALO_DREAMCAST
+#include "dc_hud_half.h" /* port: (phase HA) */
+#endif
 
 /* ---------- constants */
 
@@ -123,7 +126,13 @@ enum
 
 enum
 {
+#ifdef HALO_DC_NO_PROFILE
+	/* port: the three tables hold 3, 1 and 14 values, 524 bytes each: the
+	graph's 64 took 33,536 bytes (and the draw's buffers 128 KB of stack) */
+	MAXIMUM_PROFILE_VALUES = 16,
+#else
 	MAXIMUM_PROFILE_VALUES = 64,
+#endif
 
 	NUMBER_OF_PROFILE_GAME_VALUES = 3,
 	NUMBER_OF_PROFILE_FRAME_VALUES = 1,
@@ -217,6 +226,9 @@ static void render_debug_profile_stall_tick(
 	real scale);
 /* ---------- globals */
 
+/* port: (phase REL, build.py --release-cut) a release build has no profile display or graph (the profile is a stand-in): its three
+value tables, 8 KB of .data, and the code that draws them are left out */
+#ifndef HALO_DC_RELEASE_CUT
 short profile_game_value_count = NUMBER_OF_PROFILE_GAME_VALUES;
 struct profile_value profile_game_values[MAXIMUM_PROFILE_VALUES] =
 {
@@ -249,6 +261,7 @@ struct profile_value profile_graph_values[MAXIMUM_PROFILE_VALUES] =
 	{ "pushbuffer", "pushbuffer", &global_real_argb_darkgreen, NONE, NONE, FALSE, TRUE },
 	{ "dt", "dt", &global_real_argb_grey, NONE, NONE, FALSE, TRUE },
 };
+#endif
 
 /* ---------- public code */
 
@@ -717,8 +730,58 @@ void interface_draw_screen(
 		rasterizer_screen_effect(NULL);
 	}
 
+#ifdef HALO_DC_HUD_HALF_RATE_ANY
+	/* port: (phase HA, build.py --hud-half-rate; dc_hud_half.h) at 4 views (2 too with --hud-half-rate-2v) a view's
+	HUD code runs on alternate frames; on the others what it drew last is sent again (dc_hud_half_begin) and only its
+	lasting writes are made, its draws dropped (hud.c, rasterizer_text.c) */
+#ifdef HALO_DC_PROBE_HA_TIMES
+	{
+		/* PROBE (phase HA): where a view's HUD region's time goes, by mode (off, run, replay): the kept draws' send
+		(in begin), hud_draw_screen, game_engine_post_rasterize, end; said every 600 frames */
+		extern unsigned long long dc_bench_now(void);
+		static unsigned long long sums[3][4];
+		static unsigned long counts[3], told_frame;
+		unsigned long long t0 = dc_bench_now(), t1, t2, t3, t4;
+		int mode = dc_hud_half_begin(render.local_player_index, (unsigned long)render.frame_index,
+			local_player_count());
+
+		t1 = dc_bench_now();
+		hud_draw_screen();
+		t2 = dc_bench_now();
+		game_engine_post_rasterize();
+		t3 = dc_bench_now();
+		dc_hud_half_end();
+		t4 = dc_bench_now();
+		sums[mode][0] += t1 - t0;
+		sums[mode][1] += t2 - t1;
+		sums[mode][2] += t3 - t2;
+		sums[mode][3] += t4 - t3;
+		counts[mode]++;
+		if (render.frame_index % 600 == 0 && told_frame != (unsigned long)render.frame_index &&
+			render.local_player_index == 3)
+		{
+			int k;
+
+			told_frame = (unsigned long)render.frame_index;
+			for (k = 0; k < 3; k++)
+				if (counts[k])
+					printf("halo: ha times: mode %d views %lu us a view: begin %.1f hud %.1f post %.1f end %.1f\n", k,
+						counts[k], (double)sums[k][0] / counts[k], (double)sums[k][1] / counts[k],
+						(double)sums[k][2] / counts[k], (double)sums[k][3] / counts[k]);
+			csmemset(sums, 0, sizeof(sums));
+			csmemset(counts, 0, sizeof(counts));
+		}
+	}
+#else
+	dc_hud_half_begin(render.local_player_index, (unsigned long)render.frame_index, local_player_count());
 	hud_draw_screen();
 	game_engine_post_rasterize();
+	dc_hud_half_end();
+#endif
+#else
+	hud_draw_screen();
+	game_engine_post_rasterize();
+#endif
 
 	return;
 }
@@ -770,6 +833,7 @@ void interface_draw_bitmap_modulated_p32(
 	return;
 }
 
+#ifndef HALO_DC_RELEASE_CUT
 void profile_graph_toggle(
 	char const *graph_name)
 {
@@ -1214,6 +1278,10 @@ static void render_debug_profile(
 
 	return;
 }
+#else
+void profile_graph_toggle(char const *graph_name) {}
+static void render_debug_profile(void) {}
+#endif
 
 static void interface_splitscreen_render(
 	void)

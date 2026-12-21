@@ -271,6 +271,24 @@ void wind_update(
 	return;
 }
 
+/* port: (build.py --flag-hoist: N62's option 3, the flag's cost) the wind
+definition a weather palette entry names, kept for the bsp it was found in
+(a point's wind is asked for each point of a cloth); forgotten with the map */
+#if defined(HALO_DC_FLAG_HOIST_AB)
+#include "dc_bench.h"
+#define WIND_KEPT (DC_AB4(DC_AB4_FLAG_HOIST) != 0)
+#elif defined(HALO_DC_FLAG_HOIST)
+#define WIND_KEPT 1
+#endif
+#ifdef WIND_KEPT
+static struct
+{
+	void const *bsp;
+	short weather_palette_index;
+	struct wind_definition *definition;
+} wind_kept;
+#endif
+
 void scenario_get_current_from_weather_palette(
 	real_point3d const *position,
 	real_vector3d *current,
@@ -284,6 +302,41 @@ void scenario_get_current_from_weather_palette(
 		state = &wind_globals.wind_states[weather_palette_index];
 		if (state->valid)
 		{
+#ifdef WIND_KEPT
+			struct wind_definition *definition;
+
+			if (WIND_KEPT && wind_kept.bsp == (void const *)global_structure_bsp_get() &&
+				wind_kept.weather_palette_index == weather_palette_index && wind_kept.definition)
+			{
+				definition = wind_kept.definition;
+#ifdef HALO_DC_FLAG_HOIST_CHECK
+				{
+					static unsigned long checked, wrong;
+					struct wind_definition *fresh = wind_definition_get(TAG_BLOCK_GET_ELEMENT(
+						&global_structure_bsp_get()->weather_palette, weather_palette_index,
+						struct structure_weather_palette_entry)->wind.index);
+
+					if (fresh != definition && wrong++ < 8)
+						printf("halo: flag hoist check: a kept wind definition differs\n");
+					if (++checked % 100000 == 0)
+						printf("halo: flag hoist check: %lu winds compared, %lu different\n", checked, wrong);
+				}
+#endif
+			}
+			else
+			{
+				struct structure_weather_palette_entry *weather_palette =
+					TAG_BLOCK_GET_ELEMENT(
+						&global_structure_bsp_get()->weather_palette,
+						weather_palette_index,
+						struct structure_weather_palette_entry);
+
+				definition = wind_definition_get(weather_palette->wind.index);
+				wind_kept.bsp = global_structure_bsp_get();
+				wind_kept.weather_palette_index = weather_palette_index;
+				wind_kept.definition = definition;
+			}
+#else
 			struct structure_weather_palette_entry *weather_palette =
 				TAG_BLOCK_GET_ELEMENT(
 					&global_structure_bsp_get()->weather_palette,
@@ -291,6 +344,7 @@ void scenario_get_current_from_weather_palette(
 					struct structure_weather_palette_entry);
 			struct wind_definition *definition =
 				wind_definition_get(weather_palette->wind.index);
+#endif
 			real local_variation_weight =
 				TEST_FLAG(flags, _scenario_current_simple_bit)
 					? 0.f
@@ -330,6 +384,46 @@ void scenario_get_current_from_weather_palette(
 	return;
 }
 
+/* port: (build.py --flag-update-kernel) the per-entry half of
+scenario_get_current_from_weather_palette and wind_variance_get: the same
+expressions, in the same order */
+void scenario_current_from_weather_palette_prepare(
+	long flags,
+	short weather_palette_index,
+	struct wind_current_prepared *prepared)
+{
+	struct wind_state *state;
+	struct wind_definition *definition;
+	real const axis_scale[3] = { 0.1f, 0.2f, 0.07f };
+	real local_variation_weight;
+	long axis_index;
+
+	csmemset(prepared, 0, sizeof(*prepared));
+	if (!VALID_INDEX(weather_palette_index, wind_globals.count))
+		return;
+	state = &wind_globals.wind_states[weather_palette_index];
+	if (!state->valid)
+		return;
+	definition = wind_definition_get(TAG_BLOCK_GET_ELEMENT(
+		&global_structure_bsp_get()->weather_palette,
+		weather_palette_index,
+		struct structure_weather_palette_entry)->wind.index);
+	local_variation_weight = TEST_FLAG(flags, _scenario_current_simple_bit) ? 0.f :
+		definition->local_variation_weight;
+	for (axis_index = 0; axis_index < 3; axis_index++)
+	{
+		prepared->key[axis_index] = axis_scale[axis_index] * wind_globals.time * definition->local_variation_rate;
+	}
+	prepared->magnitude = definition->local_variation_weight * state->velocity * (1.f / 3.f);
+	prepared->base.i = state->velocity3d.i * (1.f - local_variation_weight);
+	prepared->base.j = state->velocity3d.j * (1.f - local_variation_weight);
+	prepared->base.k = state->velocity3d.k * (1.f - local_variation_weight);
+	prepared->damped = TEST_FLAG(flags, _scenario_current_damped_bit) != 0;
+	prepared->damp = 1.f - definition->damping;
+	prepared->variance = (real_vector3d const (*)[64])wind_globals.variance;
+	prepared->varies = TRUE;
+}
+
 void wind_initialize_for_new_map(
 	void)
 {
@@ -339,6 +433,9 @@ void wind_initialize_for_new_map(
 		65,
 		!wind_globals.initialized);
 	memset(&wind_globals, 0, sizeof(wind_globals));
+#ifdef WIND_KEPT
+	memset(&wind_kept, 0, sizeof(wind_kept)); /* port: (--flag-hoist) */
+#endif
 	wind_globals.initialized = TRUE;
 	wind_variance_initialize();
 

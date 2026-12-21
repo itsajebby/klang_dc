@@ -1410,7 +1410,12 @@ long create_enumerated_saved_game_file(
 					case _saved_game_file_type_player_profile:
 						_snprintf(file.path, MAXIMUM_FILENAME_LENGTH, "%s%s", save_game_directory, "blam.sav");
 						checksum_data_size = PLAYER_PROFILE_CHECKSUM_DATA_SIZE;
+#ifndef HALO_DC_NO_CHECKPOINT_FILE
 						game_state_create_persistent_storage(save_game_directory);
+#else
+						/* port: no checkpoint file outside the campaign disc: no 3.3 MB
+						savegame.bin for a new profile (on 16 MB, out of memory; game_state.h) */
+#endif
 						break;
 
 					case _saved_game_file_type_game_variant:

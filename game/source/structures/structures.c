@@ -88,9 +88,11 @@ enum
 
 /* ---------- macros */
 
+/* port: a material's vertex read through its GEOM block when the trim made
+one (dc_xbox_native.c, FORMAT.md "GEOM"), else where the map has it */
+void const *dc_geometry_environment_vertex(struct structure_material const *material, long index);
 #define structure_material_get_vertex(material, vertex_index) \
-	((struct environment_vertex_compressed const *) \
-		(material)->compressed_vertex_data.address + (vertex_index))
+	((struct environment_vertex_compressed const *)dc_geometry_environment_vertex((material), (vertex_index)))
 
 /* ---------- structures */
 
@@ -835,6 +837,9 @@ short structure_clusters_in_cone(
 	return cluster_count;
 }
 
+#ifdef HALO_DC_PROBE_N151_COUNT
+__attribute__((noinline))
+#endif
 boolean structure_test_vector(
 	real_point3d const *p,
 	real_vector3d const *v,
@@ -848,6 +853,12 @@ boolean structure_test_vector(
 	boolean found = FALSE;
 	boolean done;
 	struct collision_result collision;
+#ifdef HALO_DC_PROBE_N151_COUNT
+	/* port: PROBE (phase N151, collisions.c's census): the rays counted by this function's caller */
+	unsigned long n151_hint_enter(unsigned long site);
+	void n151_hint_leave(unsigned long was);
+	unsigned long n151_was = n151_hint_enter((unsigned long)__builtin_return_address(0));
+#endif
 
 	match_assert(
 		"c:\\halo\\SOURCE\\structures\\structures.c",
@@ -930,6 +941,9 @@ boolean structure_test_vector(
 		--global_current_collision_user_depth;
 	}
 	while (!done);
+#ifdef HALO_DC_PROBE_N151_COUNT
+	n151_hint_leave(n151_was);
+#endif
 
 	return found;
 }

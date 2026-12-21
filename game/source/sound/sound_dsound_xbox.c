@@ -19,6 +19,10 @@ SOUND_DSOUND_XBOX.C
 
 #include <xtl.h>
 
+#ifdef HALO_DREAMCAST
+#include "dc_sound_fixes.h" /* port: phase SND: N145's C' (SND_C_BUILT) */
+#endif
+
 /* ---------- constants */
 
 enum
@@ -2663,6 +2667,14 @@ static boolean dsound_channel_queue_packet(
 						sound_cache_sound_hardware_lock(sound);
 
 						queued= TRUE;
+#if defined(SND_C_BUILT) || defined(HALO_DC_PROBE_N145_COUNT)
+						{
+							/* port: phase SND's C' (N145): whether the completion callback can queue more of it */
+							extern void dsound_sdl_stream_set_more(IDirectSoundStream *stream, BOOL more);
+
+							dsound_sdl_stream_set_more(channel->stream, channel->playing_permutation != NULL);
+						}
+#endif
 					}
 					else
 					{

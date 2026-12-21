@@ -141,6 +141,9 @@ symbols in this file:
 
 #define real_local_random real_local_random_inline
 #include "cseries/cseries.h"
+#ifdef HALO_DC_PROBE_DBP
+#include <stdio.h>
+#endif
 #include "cseries/errors.h"
 #include "bitmaps/bitmaps.h"
 #include "cseries/profile.h"
@@ -149,6 +152,9 @@ symbols in this file:
 #include "effects/decals.h"
 #include "effects/effect_definitions.h"
 #include "effects/effects.h"
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+#include "dc_bench.h" /* PROBE (phase N166's kinds) */
+#endif
 #include "effects/particle_system_definitions.h"
 #include "effects/particle_systems.h"
 #include "effects/particles.h"
@@ -185,6 +191,7 @@ enum effect_flags
 	_effect_invisible_bit,
 	_effect_delete_on_stop_bit,
 	_effect_nonviolent_bit,
+	_effect_no_decals_bit, /* port: (phase BH) a material effect's decals are not made (below) */
 	NUMBER_OF_EFFECT_FLAGS
 };
 
@@ -492,6 +499,25 @@ static void impulse_effect_initialize(
 	struct effect_vector_field const *impulse_field);
 
 // effect_generate_part: the part definition and the location instance are passed in registers
+/* port: phase BH (build.py --impact-decals-cut, off until its console A/B; the user, 2026-12-06: "No bullet holes, keep
+blood"; tier 3, PLAN.md section 3's decals' row). At 3 and 4 views the decals of an impact are not made (the decal part
+skipped: its create and its draw both). What is kept is blood, which the effects make in one place only: a hit on a body,
+by the material the hit lands on (material_effects.c: a character's material, the global material enum's grunt .. monitor,
+the elite's shield and the hunter's: the same rule at every map). So: (1) a material effect made by a hit on any other
+material (rock, dirt, metal, glass, a wall's or a vehicle's) makes no decal (effect_new_no_decals, set around its
+creation, kept on the effect for its later events), unless its decal's shader darkens by a plain multiply (the user,
+2026-12-06, "Keep dark spot": the metal impact's second part, the blood splat small; the bullet holes are double
+multiply: the decal's own field, no name); (2) a decal of the burn type (the scorch of an explosion) is not
+made. The map's placed decals do not come this way (structure_runtime_decals.c); 1 and 2 views draw as before */
+#if defined(HALO_DC_IMPACT_DECALS_CUT) || defined(HALO_DC_PROBE_SW1)
+#include "dc_bench.h"
+boolean effect_new_no_decals = FALSE;
+#ifdef HALO_DC_PROBE_SW1
+extern boolean decal_new_impact; /* (decals.c) */
+#endif
+#define IMPACT_DECALS_CUT_ON (DC_SW1(DC_SW1_IMPACT_DECALS) && local_player_count() >= DC_N171_VIEWS(DC_N171_BH, 3))
+#endif
+
 static void effect_generate_part(
 	struct effect_datum const *effect,
 	struct effect_part_definition const *part_definition,
@@ -694,6 +720,31 @@ void effect_delete(
 	return;
 }
 
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N166)
+/* port: PROBE (phase WH; phase N166's kinds too): effect_new_attached_from_markers's time, inclusive (dc_bench.c's hitch, slot 4) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static long effect_new_attached_from_markers_untimed(long definition_index, long owner_object_index, long object_index, short node_index, short marker_count, char const **marker_names, real_point3d const *marker_points, real_vector3d const *marker_forwards, real scale_a, real scale_b, real_rgb_color const *color, struct effect_vector_field const *impulse_field);
+long effect_new_attached_from_markers(long definition_index, long owner_object_index, long object_index, short node_index, short marker_count, char const **marker_names, real_point3d const *marker_points, real_vector3d const *marker_forwards, real scale_a, real scale_b, real_rgb_color const *color, struct effect_vector_field const *impulse_field)
+{
+#ifdef HALO_DC_PROBE_N166
+	int n166_kind = dc_kind_enter_tag(DC_KIND_P_EFFECT_BIRTH, definition_index);
+#endif
+#ifdef HALO_DC_PROBE_HITCH
+	unsigned long long probe_t = halo_dc_probe_part_begin(4);
+#endif
+	long probe_r = effect_new_attached_from_markers_untimed(definition_index, owner_object_index, object_index, node_index, marker_count, marker_names, marker_points, marker_forwards, scale_a, scale_b, color, impulse_field);
+
+#ifdef HALO_DC_PROBE_HITCH
+	halo_dc_probe_part_end(4, probe_t);
+#endif
+#ifdef HALO_DC_PROBE_N166
+	dc_kind_leave(n166_kind);
+#endif
+	return probe_r;
+}
+#define effect_new_attached_from_markers effect_new_attached_from_markers_untimed
+#endif
 long effect_new_attached_from_markers(
 	long definition_index,
 	long owner_object_index,
@@ -746,6 +797,9 @@ long effect_new_attached_from_markers(
 		impulse_effect_initialize(effect, scale_a, scale_b, color, impulse_field);
 
 		effect->object_index = object_index;
+#ifdef IMPACT_DECALS_CUT_BUILT
+		SET_FLAG(effect->header.flags, _effect_no_decals_bit, effect_new_no_decals);
+#endif
 
 		if (effects_corpse_nonviolent &&
 			effects_object_is_corpse(effect->object_index))
@@ -788,7 +842,35 @@ long effect_new_attached_from_markers(
 
 	return effect_index;
 }
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N166)
+#undef effect_new_attached_from_markers
+#endif
 
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N166)
+/* port: PROBE (phase WH; phase N166's kinds too): effect_new_unattached_from_markers's time, inclusive (dc_bench.c's hitch, slot 4) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static long effect_new_unattached_from_markers_untimed(long definition_index, long owner_object_index, real_vector3d const *translational_velocity, short marker_count, char const **marker_names, real_point3d const *marker_points, real_vector3d const *marker_forwards, real scale_a, real scale_b, real_rgb_color const *color, struct effect_vector_field const *impulse_field, boolean can_be_deterministic);
+long effect_new_unattached_from_markers(long definition_index, long owner_object_index, real_vector3d const *translational_velocity, short marker_count, char const **marker_names, real_point3d const *marker_points, real_vector3d const *marker_forwards, real scale_a, real scale_b, real_rgb_color const *color, struct effect_vector_field const *impulse_field, boolean can_be_deterministic)
+{
+#ifdef HALO_DC_PROBE_N166
+	int n166_kind = dc_kind_enter_tag(DC_KIND_P_EFFECT_BIRTH, definition_index);
+#endif
+#ifdef HALO_DC_PROBE_HITCH
+	unsigned long long probe_t = halo_dc_probe_part_begin(4);
+#endif
+	long probe_r = effect_new_unattached_from_markers_untimed(definition_index, owner_object_index, translational_velocity, marker_count, marker_names, marker_points, marker_forwards, scale_a, scale_b, color, impulse_field, can_be_deterministic);
+
+#ifdef HALO_DC_PROBE_HITCH
+	halo_dc_probe_part_end(4, probe_t);
+#endif
+#ifdef HALO_DC_PROBE_N166
+	dc_kind_leave(n166_kind);
+#endif
+	return probe_r;
+}
+#define effect_new_unattached_from_markers effect_new_unattached_from_markers_untimed
+#endif
 long effect_new_unattached_from_markers(
 	long definition_index,
 	long owner_object_index,
@@ -844,6 +926,9 @@ long effect_new_unattached_from_markers(
 		impulse_effect_initialize(effect, scale_a, scale_b, color, impulse_field);
 
 		effect->object_index = NONE;
+#ifdef IMPACT_DECALS_CUT_BUILT
+		SET_FLAG(effect->header.flags, _effect_no_decals_bit, effect_new_no_decals);
+#endif
 
 		marker_list.count = marker_count;
 		marker_list.names = marker_names;
@@ -870,7 +955,35 @@ long effect_new_unattached_from_markers(
 
 	return effect_index;
 }
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N166)
+#undef effect_new_unattached_from_markers
+#endif
 
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N166)
+/* port: PROBE (phase WH; phase N166's kinds too): effect_new_from_object's time, inclusive (dc_bench.c's hitch, slot 4) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static long effect_new_from_object_untimed(long definition_index, long owner_object_index, long object_index, short force_local_player_index, real scale_a, real scale_b, real_rgb_color const *color, struct effect_vector_field const *impulse_field);
+long effect_new_from_object(long definition_index, long owner_object_index, long object_index, short force_local_player_index, real scale_a, real scale_b, real_rgb_color const *color, struct effect_vector_field const *impulse_field)
+{
+#ifdef HALO_DC_PROBE_N166
+	int n166_kind = dc_kind_enter_tag(DC_KIND_P_EFFECT_BIRTH, definition_index);
+#endif
+#ifdef HALO_DC_PROBE_HITCH
+	unsigned long long probe_t = halo_dc_probe_part_begin(4);
+#endif
+	long probe_r = effect_new_from_object_untimed(definition_index, owner_object_index, object_index, force_local_player_index, scale_a, scale_b, color, impulse_field);
+
+#ifdef HALO_DC_PROBE_HITCH
+	halo_dc_probe_part_end(4, probe_t);
+#endif
+#ifdef HALO_DC_PROBE_N166
+	dc_kind_leave(n166_kind);
+#endif
+	return probe_r;
+}
+#define effect_new_from_object effect_new_from_object_untimed
+#endif
 long effect_new_from_object(
 	long definition_index,
 	long owner_object_index,
@@ -947,6 +1060,9 @@ long effect_new_from_object(
 
 	return effect_index;
 }
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N166)
+#undef effect_new_from_object
+#endif
 
 long effect_new_looping(
 	long definition_index,
@@ -1724,6 +1840,42 @@ static void effect_generate_part(
 				part_definition->radius_modifier_lower_bound,
 				part_definition->radius_modifier_upper_bound);
 
+#ifdef HALO_DC_PROBE_DBP
+			{
+				static int said;
+
+				if (said++ < 300)
+					printf("halo: dbp: effect %s decal %s at %.2f %.2f %.2f velocity %.2f %.2f %.2f\n",
+						tag_get_name(effect->definition_index), tag_get_name(part_definition->reference.index),
+						world_point->x, world_point->y, world_point->z, velocity.i, velocity.j, velocity.k);
+			}
+#endif
+#ifdef IMPACT_DECALS_CUT_BUILT
+			{
+				/* (after the random numbers above, so that the stream the other effects draw from is the same) */
+				/* (the user, 2026-12-06 "Keep dark spot": a decal that darkens by a plain multiply (the metal impact's second part, the
+				blood splat small) is kept; the bullet holes and the burns are double multiply or burn: cut. The decal's own shader, no name) */
+				boolean impact =
+					(TEST_FLAG(effect->header.flags, _effect_no_decals_bit) &&
+					!(part_definition->reference.index != NONE &&
+					decal_definition_blend_get(part_definition->reference.index) == 1)) ||
+					(part_definition->reference.index != NONE &&
+					decal_definition_type_get(part_definition->reference.index) == _decal_type_burn);
+
+				if (impact && IMPACT_DECALS_CUT_ON)
+					break;
+#ifdef HALO_DC_PROBE_SW1
+				decal_new_impact = impact; /* (BH's probe: the decal it makes is marked, decals.c) */
+#endif
+			}
+#endif
+#ifdef HALO_DC_PROBE_BH
+			{
+				extern long halo_dc_bh_effect;
+
+				halo_dc_bh_effect = effect->definition_index;
+			}
+#endif
 			decal_new(
 				part_definition->reference.index,
 				world_point,
@@ -1732,6 +1884,9 @@ static void effect_generate_part(
 				FALSE,
 				NONE,
 				NULL);
+#if defined(IMPACT_DECALS_CUT_BUILT) && defined(HALO_DC_PROBE_SW1)
+			decal_new_impact = FALSE;
+#endif
 			break;
 		}
 
@@ -1914,6 +2069,17 @@ static void effect_generate_particles(
 		event_fraction = effect->event_time / effect->event_duration;
 	else
 		event_fraction = 1.0f;
+
+#ifdef HALO_DC_PROBE_N147
+	/* port: PROBE (phase N147, an internal note): the
+	effects' particles not born (their births, update and draws left out), to
+	size the update side on the console against a paired base run. Particles
+	are not game state: the fight's hashes stay the base's */
+	effect->last_event_fraction = event_fraction;
+	(void)last_event_fraction;
+	(void)particle_index;
+	return;
+#endif
 
 	/* port: no more particles than the effect counts (the map's count) */
 	for (particle_index = 0;
@@ -2162,6 +2328,16 @@ static void effect_generate_particles(
 						particles->camera_mode == _effect_camera_mode_third_person_only;
 					data.dont_draw_third_person =
 						particles->camera_mode == _effect_camera_mode_first_person_only;
+#if defined(HALO_DC_PARTICLE_QUARTER) || defined(HALO_DC_GT_AB)
+					/* port: (phase GT's C) a weapon's effect (its firing's muzzle flash, any view's): by its object's kind */
+					{
+						struct object_datum const *dc_source = effect->object_index != NONE ?
+							object_try_and_peek(effect->object_index) : NULL;
+
+						data.dc_weapon = data.attached_to_local_player ||
+							(dc_source && dc_source->object.type == _object_type_weapon);
+					}
+#endif
 
 					particle_new(&data);
 				}
@@ -2191,9 +2367,10 @@ static void effect_update(
 
 	if (effect->object_index != NONE)
 	{
-		struct object_datum *object =
-			object_try_and_get(effect->object_index);
-		struct object_datum *parent;
+		/* port: (phase W) read: the object is got with its mark only where an attachment is written below */
+		struct object_datum const *object =
+			object_try_and_peek(effect->object_index);
+		struct object_datum const *parent;
 		long parent_object_index;
 
 		if (!object)
@@ -2204,7 +2381,7 @@ static void effect_update(
 		}
 
 		parent_object_index = object_get_ultimate_parent(effect->object_index);
-		parent = object_get(parent_object_index);
+		parent = object_peek(parent_object_index);
 		if (TEST_FLAG(parent->object.flags, _object_connected_to_map_bit))
 		{
 			effect->location = parent->object.location;
@@ -2242,8 +2419,8 @@ static void effect_update(
 						if (object->object.attachment_indices[attachment_index] ==
 							effect_index)
 						{
-							object->object.attachment_indices[attachment_index] =
-								NONE;
+							object_get(effect->object_index)->object.attachment_indices[attachment_index] =
+								NONE; /* port: (phase W) through the getter: it writes */
 							break;
 						}
 					}

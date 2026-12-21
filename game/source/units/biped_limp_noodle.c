@@ -43,6 +43,11 @@ symbols in this file:
 #include "units/biped_definitions.h"
 #include "units/biped_limp_noodle.h"
 #include "units/bipeds.h"
+#if defined(HALO_DC_CORPSE_RAY_KEEP) || defined(HALO_DC_CORPSE_RAY_KEEP_AB) || defined(HALO_DC_CORPSE_RAY_KEEP_CHECK)
+#include <stdio.h>
+#include <string.h>
+#include "dc_bench.h"
+#endif
 
 /* ---------- constants */
 
@@ -278,6 +283,16 @@ static void biped_limp_noodle_move_relax_and_constrain_positions(
 	real_vector3d velocity;
 	struct collision_plane collision_planes[10];
 	long iteration;
+#if DC_CORPSE_RAY_KEEP_BUILT
+	/* port: phase LM (build.py --corpse-ray-keep, N151's candidate; tier 1, exact): a node's bone ray that missed is not
+	cast again in this call while its origin and segment are bit for bit the same. Nothing the ray tests moves inside the
+	call (the structure, the breakable surfaces' flags, the scenery and machines; the corpse is the ignored object), so it
+	misses again, and a miss leaves nothing read. --corpse-ray-keep-check casts it anyway and counts the times it would
+	not have missed; --corpse-ray-keep-ab sets it by the A/B window */
+	boolean lm_keep = DC_CORPSE_RAY_KEEP;
+	real lm_ray[MAXIMUM_NODES_PER_ANIMATION][6];
+	unsigned long lm_missed[BIT_VECTOR_SIZE_IN_LONGS(MAXIMUM_NODES_PER_ANIMATION)];
+#endif
 
 	match_assert(
 		"c:\\halo\\SOURCE\\units\\biped_limp_noodle.c",
@@ -316,6 +331,10 @@ static void biped_limp_noodle_move_relax_and_constrain_positions(
 		biped_index,
 		&features);
 	csmemset(moved_node_flags, 0, sizeof(moved_node_flags));
+#if DC_CORPSE_RAY_KEEP_BUILT
+	if (lm_keep)
+		csmemset(lm_missed, 0, sizeof(lm_missed));
+#endif
 
 	for (iteration = 0; iteration < 4; iteration++)
 	{
@@ -383,7 +402,51 @@ static void biped_limp_noodle_move_relax_and_constrain_positions(
 					vector_from_points3d(parent_position, position, &segment);
 					point_from_line3d(parent_position, &segment, -0.015f, &ray_origin);
 					scale_vector3d(&segment, 1.03f, &segment);
+#if DC_CORPSE_RAY_KEEP_BUILT
+					boolean lm_hit;
+					boolean lm_same = lm_keep && BIT_VECTOR_TEST_FLAG(lm_missed, node_index) &&
+						!memcmp(lm_ray[node_index], &ray_origin, sizeof(ray_origin)) &&
+						!memcmp(lm_ray[node_index] + 3, &segment, sizeof(segment));
 
+#ifdef HALO_DC_CORPSE_RAY_KEEP_CHECK
+					{
+						static unsigned long lm_casts, lm_kept, lm_differ;
+
+						lm_hit = collision_test_vector(
+							_collision_test_for_bipeds_dead_flags |
+								FLAG(_collision_test_ignore_invisible_surfaces_bit),
+							&ray_origin,
+							&segment,
+							biped_index,
+							&collision);
+						lm_casts++;
+						lm_kept += lm_same;
+						if (lm_same && lm_hit && lm_differ++ < 8)
+							printf("halo: corpse ray keep: DIFFERENCE node %d hits where its kept ray missed\n", (int)node_index);
+						if (!(lm_casts % 5000))
+							printf("halo: corpse ray keep: %lu bone rays, %lu would be kept, %lu differ\n", lm_casts, lm_kept,
+								lm_differ);
+					}
+#else
+					lm_hit = !lm_same && collision_test_vector(
+						_collision_test_for_bipeds_dead_flags |
+							FLAG(_collision_test_ignore_invisible_surfaces_bit),
+						&ray_origin,
+						&segment,
+						biped_index,
+						&collision);
+#endif
+					if (lm_keep)
+					{
+						if (!lm_hit && !lm_same)
+						{
+							memcpy(lm_ray[node_index], &ray_origin, sizeof(ray_origin));
+							memcpy(lm_ray[node_index] + 3, &segment, sizeof(segment));
+						}
+						BIT_VECTOR_SET_FLAG(lm_missed, node_index, !lm_hit);
+					}
+					if (lm_hit)
+#else
 					if (collision_test_vector(
 						_collision_test_for_bipeds_dead_flags |
 							FLAG(_collision_test_ignore_invisible_surfaces_bit),
@@ -391,6 +454,7 @@ static void biped_limp_noodle_move_relax_and_constrain_positions(
 						&segment,
 						biped_index,
 						&collision))
+#endif
 					{
 						boolean embedded[2];
 						real push_distance[2];
@@ -694,6 +758,21 @@ static void biped_limp_noodle_adjust_orientations(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_N150
+/* port: PROBE (phase N150): biped_limp_noodle_relax_nodes_onto_environment's time and calls, inclusive (dc_bench.c's hitch, slot 18) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+boolean biped_limp_noodle_relax_nodes_onto_environment_untimed(long biped_index);
+boolean biped_limp_noodle_relax_nodes_onto_environment(long biped_index)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(18);
+	boolean probe_r = biped_limp_noodle_relax_nodes_onto_environment_untimed(biped_index);
+
+	halo_dc_probe_part_end(18, probe_t);
+	return probe_r;
+}
+#define biped_limp_noodle_relax_nodes_onto_environment biped_limp_noodle_relax_nodes_onto_environment_untimed
+#endif
 boolean biped_limp_noodle_relax_nodes_onto_environment(
 	long biped_index)
 {
@@ -740,6 +819,9 @@ boolean biped_limp_noodle_relax_nodes_onto_environment(
 
 	return relaxation_complete;
 }
+#ifdef HALO_DC_PROBE_N150
+#undef biped_limp_noodle_relax_nodes_onto_environment
+#endif
 
 /* port: TRUE when the graph's nodes fit last_positions, node_queue and the
 biped's node matrices, and every link names one of them (a map's counts and

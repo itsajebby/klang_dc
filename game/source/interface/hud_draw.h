@@ -8,6 +8,8 @@ Narrow cross-translation-unit interface owned by HUD_DRAW.C.
 #define __HUD_DRAW_H
 #pragma once
 
+/* port: force-included before its units' own includes (an overlaid header) */
+#include "cseries.h"
 #include "math/integer_math.h"
 #include "math/real_math.h"
 
@@ -15,7 +17,10 @@ Narrow cross-translation-unit interface owned by HUD_DRAW.C.
 
 enum
 {
-	STACK_BUFFER_LENGTH = 0x80,
+	/* port: Dreamcast, 4 (Xbox: 0x80). Each guarded HUD function fills its
+	sentinel and checks it on the way out, many times a frame: 512 bytes
+	each took about 2% of bloodgulch's frame */
+	STACK_BUFFER_LENGTH = 4,
 	STACK_BUFFER_FILL = 0x62626262,
 };
 
@@ -41,6 +46,47 @@ and ends with this check of both its return address and its fill pattern. */
 	match_vassert(file, line, return_eip==get_return_eip(), "corrupt return address!"); \
 	match_vassert(file, line, corrupt_index==NONE, csprintf(temporary, "corrupt stack at %d!", corrupt_index)); \
 }
+
+/* port: a bitmap the native HUD draws from its atlas (on unless build.py --no-native-hud,
+dreamcast/src/dc_native_hud.c) needs no texture of its own: the HUD's
+residency checks ask the atlas first */
+#ifdef HALO_DC_NATIVE_HUD
+struct bitmap_data;
+unsigned char dc_native_hud_has(struct bitmap_data const *bitmap);
+#define hud_bitmap_resident(bitmap) \
+	(dc_native_hud_has(bitmap) || _texture_cache_bitmap_get_hardware_format((struct bitmap_data *)(bitmap), FALSE, TRUE))
+/* port: a panel's quads kept while its inputs are the same (phase N6's 3c,
+build.py --hud-panels; dreamcast/src/dc_native_hud.c): TRUE from begin, its
+kept quads are drawn and its draws are skipped or make nothing
+(dc_native_hud_suppressed, at each primitive's top) until end */
+unsigned char dc_native_hud_panel_begin(void const *panel, unsigned long key);
+void dc_native_hud_panel_end(void);
+unsigned char dc_native_hud_suppressed(void);
+unsigned long dc_native_hud_hash(unsigned long key, void const *data, unsigned long size);
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+/* port: a region of the HUD kept whole while a snapshot of the raw inputs its code reads is the same (phase NH-W,
+build.py --hud-retained-wide; dreamcast/src/dc_native_hud.c). wide_begin TRUE: the kept runs are drawn by wide_draw
+(0 and 1, the sensor's contacts between them where wide_sensor says) and the code is skipped; FALSE: the code runs and
+wide_end keeps what it made when it left its state (the snapshot's first STATE_WORDS words, given again) as found. A
+read of the game's time (a flash, an animation) is counted, and the capture is not kept */
+extern unsigned long dc_native_hud_time_reads;
+#define HUD_TIME_READ() (dc_native_hud_time_reads++)
+unsigned char dc_native_hud_wide_enabled(unsigned region);
+unsigned char dc_native_hud_wide_begin(unsigned region, unsigned long const *snap, unsigned words, unsigned state_words);
+void dc_native_hud_wide_draw(unsigned part);
+unsigned char dc_native_hud_wide_sensor(short *x, short *y);
+void dc_native_hud_wide_split(short x, short y);
+void dc_native_hud_wide_resume(void);
+void dc_native_hud_wide_end(unsigned long const *after);
+enum { HUD_WIDE_WEAPON = 0, HUD_WIDE_UNIT = 1 };
+#else
+#define HUD_TIME_READ() ((void)0)
+#endif
+#else
+#define HUD_TIME_READ() ((void)0)
+#define hud_bitmap_resident(bitmap) \
+	_texture_cache_bitmap_get_hardware_format((struct bitmap_data *)(bitmap), FALSE, TRUE)
+#endif
 
 /* ---------- structures */
 

@@ -196,6 +196,26 @@ enum
 #define object_get(index)			((struct object_datum*)object_get_and_verify_type(index, _object_mask_all))
 #define object_try_and_get(index)	((struct object_datum*)object_try_and_get_and_verify_type(index, _object_mask_all))
 
+/* port: (phase W, build.py --touch-marks; N107's design) every getter above, and the iterator, marks the object
+touched (dc_object_touched, objects.c): a resting object nothing touched since its record is skipped without the
+digest of its block (dc_resting.c). A reader audited as writing nothing in the object's block (or only the
+collision tests' visit mark, which is not state) looks the object up with object_peek instead, without the mark;
+the const holds it to that. Without --touch-marks (or the probe's --touch-peek) these are the getters */
+#if defined(HALO_DC_TOUCH_PEEK)
+#define object_peek(index)			((struct object_datum const *)object_header_get(index)->datum)
+#define object_try_and_peek(index)	object_datum_of_header(object_header_try_and_get(index))
+#else
+#define object_peek(index)			((struct object_datum const *)object_get(index))
+#define object_try_and_peek(index)	((struct object_datum const *)object_try_and_get(index))
+#endif
+#if defined(HALO_DC_TOUCH_MARKS)
+#define DC_OBJECT_TOUCH_SLOTS 512 /* (an object's slot is its absolute index modulo this: two objects may share one) */
+extern unsigned char dc_object_touched[DC_OBJECT_TOUCH_SLOTS];
+#define DC_OBJECT_TOUCH(index) (dc_object_touched[(unsigned long)(index) & (DC_OBJECT_TOUCH_SLOTS - 1)] = 1)
+#else
+#define DC_OBJECT_TOUCH(index) ((void)0)
+#endif
+
 /* the inline assertions below report January's __FILE__ for this header, and January spelled it
    two ways: its string census has "..\objects\objects.h" defined by action_vehicle (and
    referenced by render_objects) and "c:\halo\source\objects\objects.h" defined by
@@ -224,6 +244,15 @@ struct object_header_datum
 	short data_size;
 	struct object_datum *datum;
 };
+
+#if defined(HALO_DC_TOUCH_PEEK)
+/* port: (phase W) object_try_and_peek's: the datum of a header, or none */
+static __inline struct object_datum const *object_datum_of_header(
+	struct object_header_datum const *header)
+{
+	return header ? header->datum : NULL;
+}
+#endif
 
 struct location
 {
@@ -375,6 +404,17 @@ void *object_try_and_get_and_verify_type(long object_index, unsigned long valid_
 void *object_get_and_verify_type(long object_index, unsigned long valid_type_flags);
 void object_iterator_new(struct object_iterator *iterator, unsigned long type_flags, byte flags);
 void *object_iterator_next(struct object_iterator *iterator);
+#if defined(HALO_DC_TOUCH_PEEK) || defined(HALO_DC_ENGINE_ITEM_PEEK) || defined(HALO_DC_TICK_AB)
+void *object_iterator_next_peek(struct object_iterator *iterator); /* port: (N107; phase OB-TICK's GE-L, --engine-item-peek) */
+#endif
+
+/* port: (N67 K1, build.py --item-index) the item objects' header slots, in order, kept as they are made and
+deleted: the per-tick item scan (game_engine_update_weapons) reads them where the iterator walked every
+header. NULL: not kept (the list could not hold them: the walk is made) */
+#if defined(HALO_DC_ITEM_INDEX) || defined(HALO_DC_ITEM_INDEX_AB)
+#define ITEM_INDEX_BUILT 1
+short const *object_item_slots(long *count);
+#endif
 long object_get_ultimate_parent(long object_index);
 void object_add_scenario_permutation(long object_index, struct scenario_object_permutation *permutation);
 void object_set_object_index_for_name_index(short name_index, long object_index);
@@ -443,6 +483,14 @@ void objects_scripting_set_scale(long object_index, real scale, short interpolat
 void object_delete(long object_index);
 void object_reconnect_to_map(long object_index, struct location const *location);
 real_matrix4x3 *object_get_node_matrix(long object_index, short node_index);
+/* port: (phase W) object_get_node_matrix for a reader: the object looked up without the touch mark */
+#if defined(HALO_DC_TOUCH_PEEK)
+real_matrix4x3 const *object_peek_node_matrix(long object_index, short node_index);
+real_matrix4x3 const *object_peek_node_matrices(long object_index);
+#else
+#define object_peek_node_matrix(index, node) ((real_matrix4x3 const *)object_get_node_matrix((index), (node)))
+#define object_peek_node_matrices(index) ((real_matrix4x3 const *)object_get_node_matrices(index))
+#endif
 short object_get_marker_by_name(long object_index, char const *name, struct object_marker *markers, short maximum_marker_count);
 void object_align_marker_to_matrix(struct object_datum *object, struct object_marker const *child_marker, real_matrix4x3 const *destination_matrix);
 void object_detach(long child_object_index);
@@ -510,7 +558,7 @@ __inline void object_get_bounding_sphere(
 	real_point3d *center,
 	real *radius)
 {
-	struct object_datum *object = object_get(object_index);
+	struct object_datum const *object = object_peek(object_index); /* port: (phase W) reads */
 
 	match_assert(OBJECTS_H_FILE, 535, center);
 	match_assert(OBJECTS_H_FILE, 536, radius);
@@ -526,19 +574,14 @@ __inline void object_get_render_bounding_sphere(
 	real_point3d *center,
 	real *radius)
 {
-	struct object_datum *object = object_get(object_index);
+	struct object_datum const *object = object_peek(object_index); /* port: (N107, phase W) reads */
 
 	match_assert(OBJECTS_H_FILE, 551, center);
 	match_assert(OBJECTS_H_FILE, 552, radius);
 
 	*center = object->object.bounding_sphere_center;
 	*radius = object_definition_get(object->definition_index)->object.render_bounding_radius;
-	/* port: (grown with an object scaled up, as its bounding sphere is in
-	object_compute_node_matrices; one scaled down keeps the larger sphere) */
-	if (object->object.scale > 1.f)
-	{
-		*radius *= object->object.scale;
-	}
+	/* port: the Xbox's code (D12: the Xbox's render radius; an internal note) */
 
 	return;
 }

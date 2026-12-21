@@ -1,0 +1,30 @@
+diff --git a/src/iso_builder.cpp b/src/iso_builder.cpp
+index a1f2d67..0514d9f 100644
+--- a/src/iso_builder.cpp
++++ b/src/iso_builder.cpp
+@@ -83,11 +83,25 @@ static void apply_source_date_epoch(IsoWriteOpts* opts) {
+     iso_write_opts_set_default_timestamp(opts, *epoch);
+ }
+ 
++/* port: marker the build checks for (make_payload.py, the workflows) */
++extern "C" const char klang_px_fixed[] = "klang-px-fixed-1";
++
+ IsoWriteOpts* create_iso_write_opts(const IPBin& ip_bin, size_t ms_block, bool joliet) {
+     IsoWriteOpts* opts = NULL;
+     iso_write_opts_new(&opts, 0);
+     iso_write_opts_set_joliet(opts, joliet ? 1 : 0);
+     iso_write_opts_set_rockridge(opts, 1);
++    /* port: the Rock Ridge fields come from the host's files (modes, owner, group, directory order), so the same
++     * tree gave a different image on each OS. Fixed instead: files 0444, directories 0555, owner and group 0 for
++     * every node, and PX without a file serial number (RRIP 1.10), which followed the host's directory order. */
++    iso_write_opts_set_replace_mode(opts, 2, 2, 2, 2);
++    iso_write_opts_set_default_dir_mode(opts, 0555);
++    iso_write_opts_set_default_file_mode(opts, 0444);
++    iso_write_opts_set_default_uid(opts, 0);
++    iso_write_opts_set_default_gid(opts, 0);
++    iso_write_opts_set_hardlinks(opts, 0);
++    iso_write_opts_set_rrip_version_1_10(opts, 1);
++    iso_write_opts_set_rrip_1_10_px_ino(opts, 0);
+     iso_write_opts_set_system_area(opts, (char*) &ip_bin, 0, 0);
+     iso_write_opts_set_ms_block(opts, ms_block);
+     /* ISO Level 2: permits filenames up to 31 characters in the primary ISO9660 tree

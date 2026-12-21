@@ -306,6 +306,10 @@ void aiming_screen_apply(
 	real pitch,
 	struct real_orientation *node_orientations);
 
+/* port: (phase PN, model_animations.c; with DC_POSE_NATIVE_BUILT) FALSE: not taken */
+boolean animation_graph_node_matrices_lean(long animation_graph_index, real_matrix4x3 *node_matrices,
+	struct real_orientation const *node_orientations, real_point3d const *origin, real_vector3d const *forward,
+	real_vector3d const *up);
 void interpolate_node_orientations(
 	short node_count,
 	struct real_orientation *original_node_orientations,

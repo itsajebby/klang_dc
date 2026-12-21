@@ -76,6 +76,12 @@ symbols in this file:
 #include "networking/network_server_manager.h"
 #include "saved games/game_state.h"
 #include "profile_sections.h" /* port: port/linux/include/profile_sections.h */
+/* port: the bench's budget lines (dreamcast/include/dc_bench.h) */
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h"
+#else
+#define DC_BENCH_LINE(line, ...) do { __VA_ARGS__; } while (0)
+#endif
 /* port/linux/game/network_distributed.c's */
 void network_distributed_tick(void);
 
@@ -440,6 +446,24 @@ void game_time_update(
 			game_time_globals->leftover_dt = game_time - ticks_elapsed_real/ticks_per_second;
 			if (game_time_globals->leftover_dt < 0.f)
 				game_time_globals->leftover_dt = 0.f;
+#if !defined(HALO_DREAMCAST) || defined(HALO_DC_NETWORK) || defined(HALO_DC_NETWORK_MP) || \
+	defined(HALO_DC_MENU_START) /* port: the menus' split screen host too (phase MSS) */
+			/* port: a host runs no more ticks in a frame than its own client's
+			ring takes (player_queues_new.c, update_client_ring_room: past it the
+			updates were dropped and its time stopped for good); the rest of the
+			frame's ticks, up to the second above, carry to the next frames, so
+			its clock keeps the time its clients' do */
+			if (game_connection() == _game_connection_network_server)
+			{
+				long room = update_client_ring_room();
+
+				if (ticks_elapsed > room)
+				{
+					game_time_globals->leftover_dt += (real)(ticks_elapsed - room)/ticks_per_second;
+					ticks_elapsed = room;
+				}
+			}
+#endif
 			match_assert("c:\\halo\\SOURCE\\game\\game_time.c", 306,
 				game_time_globals->leftover_dt>=0.f && game_time_globals->leftover_dt<100.f);
 
@@ -470,6 +494,22 @@ void game_time_update(
 				}
 				else
 					maximum_possible_server_time = update_client_get_maximum_possible_server_time();
+#ifdef HALO_DC_NET_TICK_LOG
+				/* port: PROBE (build.py --net-tick-log, never a disc's): the host's clock, a line a second and at
+				every frame of more ticks than the client's ring holds (player_queues_new.c) */
+				{
+					extern void update_queues_debug_print(void); /* player_queues_new.c */
+					static unsigned long frames;
+
+					if (!(++frames % 30) || ticks_elapsed > 15)
+					{
+						printf("halo: net-tick: frame %lu connection %d ticks %ld local %ld server %ld possible %ld held %d\n",
+							frames, (int)game_connection(), (long)ticks_elapsed, (long)game_time_globals->local_time,
+							(long)game_time_globals->server_time, (long)maximum_possible_server_time, (int)game_time_held());
+						update_queues_debug_print();
+					}
+				}
+#endif
 				if (maximum_possible_server_time > game_time_globals->server_time)
 				{
 					long final_server_time = MIN(maximum_possible_server_time, final_local_time);
@@ -478,12 +518,17 @@ void game_time_update(
 
 					for (update_index = 0; update_index < server_updates; update_index++)
 					{
+						/* port: a tick, the bench's tick line (one a tick) */
+						DC_BENCH_LINE(DC_BENCH_LINE_TICK,
 						game_tick();
 						profile_scope(game_time_render_interpolation_tick_section, render_interpolation_tick();)
 						game_time_globals->server_time++;
 						game_time_globals->local_time++;
 						/* the distributed netcode's per-tick state */
-						profile_scope(game_time_network_distributed_tick_section, network_distributed_tick();)
+						profile_scope(game_time_network_distributed_tick_section, network_distributed_tick();));
+#ifdef HALO_DREAMCAST
+						dc_bench_tick();
+#endif
 					}
 				}
 

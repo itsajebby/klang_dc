@@ -109,6 +109,7 @@ symbols in this file:
 #include "text/draw_string.h"
 #include "coop_spectate.h" /* port: port/linux/game/coop_spectate.c */
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+#include "hud_draw.h" /* port: (hud_bitmap_resident) */
 #include "text/font_group.h"
 #include "text/text_group.h"
 #include "units/unit_definitions.h"
@@ -899,6 +900,73 @@ void hud_autosave(
 	return;
 }
 
+#ifdef HALO_DC_NATIVE_HUD
+/* port: (dreamcast/src/dc_native_hud.c) */
+boolean dc_native_hud_draw(void const *meter_parameters, struct bitmap_data const *bitmap, point2d const *point,
+	real_rectangle2d const *clip, real_rectangle2d const *bounds, real_vector2d const *xy_scale, real theta,
+	pixel32 color, real reticle_scale);
+void dc_native_hud_flush(void);
+#endif
+#ifdef HALO_DC_PROBE_NH
+/* port: PROBE (phase NH: dreamcast/src/dc_native_hud.c) */
+boolean dc_native_hud_probe_ready(short view);
+void dc_native_hud_probe_mark(void);
+void dc_native_hud_probe_capture(short view);
+void dc_native_hud_probe_replay(short view);
+#endif
+
+/* port: a unit's head position for the rendered frame. The 4 views of a
+4-player frame ask 12 times for 4 units' (the names, the friendly
+indicators, the nav points): a marker lookup by name and a matrix multiply
+each (0.17 ms of the HUD at 4 views). A tick moves a unit's nodes, and
+render.frame_index changes with every rendered frame and never in a tick,
+so within a frame a unit's head is where it was first asked
+(build.py --hud-head-memo) */
+#if defined(HALO_DC_HUD_HEAD_MEMO) || defined(HALO_DC_SMALL_KERNELS_AB)
+#include "dc_bench.h"
+#endif
+#ifdef HALO_DC_PROBE_NH
+#include "dc_bench.h"
+#endif
+#ifdef HALO_DREAMCAST
+#include "dc_hud_half.h" /* port: (phase HA) */
+#endif
+
+void hud_unit_head_position(
+	long unit_index,
+	real_point3d *head_position)
+{
+#if defined(HALO_DC_HUD_HEAD_MEMO) || defined(HALO_DC_SMALL_KERNELS_AB)
+#if defined(HALO_DC_SMALL_KERNELS_AB)
+	if (DC_AB2(DC_AB2_HUD_HEAD_MEMO) && unit_index != NONE)
+#else
+	if (unit_index != NONE)
+#endif
+	{
+		static struct
+		{
+			boolean valid;
+			long frame_index, unit_index;
+			real_point3d position;
+		} kept[8];
+		long slot = (unit_index & 0xFFFF) & 7;
+
+		if (kept[slot].valid && kept[slot].frame_index == render.frame_index && kept[slot].unit_index == unit_index)
+		{
+			*head_position = kept[slot].position;
+			return;
+		}
+		unit_get_head_position(unit_index, head_position);
+		kept[slot].valid = TRUE;
+		kept[slot].frame_index = render.frame_index;
+		kept[slot].unit_index = unit_index;
+		kept[slot].position = *head_position;
+		return;
+	}
+#endif
+	unit_get_head_position(unit_index, head_position);
+}
+
 static void hud_draw_friendly_indicator(
 	long player_index)
 {
@@ -912,7 +980,7 @@ static void hud_draw_friendly_indicator(
 	real depth_factor;
 	real fade;
 
-	unit_get_head_position(
+	hud_unit_head_position(
 		player->unit_index,
 		&head_position);
 	head_position.z += 0.30000001f;
@@ -930,7 +998,7 @@ static void hud_draw_friendly_indicator(
 			interface_get_tag_index(_interface_bitmap_multiplayer_hud),
 			0,
 			0);
-		if (_texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE))
+		if (hud_bitmap_resident(bitmap)) /* port: (hud_draw.h) */
 		{
 			position.x =
 				(short)fast_ftol(screen_position.x) - render.camera.viewport_bounds.x0;
@@ -944,6 +1012,21 @@ static void hud_draw_friendly_indicator(
 			clip.x1 = 1.0f;
 			clip.y0 = (1.0f - fade) * 0.5f;
 			clip.y1 = 1.0f;
+#ifdef HALO_DC_NATIVE_HUD
+			/* port: from the native HUD's atlas, placed as interface_draw_bitmap
+			places it (its registration point at the head) */
+			{
+				real_rectangle2d bounds;
+				real_vector2d unit_scale = { 1.0f, 1.0f };
+
+				bounds.x0 = bitmap->width * clip.x0 - bitmap->registration_point.x;
+				bounds.x1 = bitmap->width * clip.x1 - bitmap->registration_point.x;
+				bounds.y0 = bitmap->height * clip.y0 - bitmap->registration_point.y;
+				bounds.y1 = bitmap->height * clip.y1 - bitmap->registration_point.y;
+				if (dc_native_hud_draw(NULL, bitmap, &position, &clip, &bounds, &unit_scale, 0.0f, 0xFFFFFFFF, 1.0f))
+					return;
+			}
+#endif
 			interface_draw_bitmap(
 				bitmap,
 				&position,
@@ -1147,7 +1230,7 @@ static void hud_draw_player_name(
 
 	if (font_index == NONE)
 		return;
-	unit_get_head_position(player->unit_index, &head_position);
+	hud_unit_head_position(player->unit_index, &head_position);
 	distance = distance3d(&render.camera.position, &head_position);
 	if (!ally && distance >= enemy_range)
 		return;
@@ -1397,26 +1480,64 @@ static void temporary_hud_draw(
 	return;
 }
 
+/* port: PROBE (phase N's ladder of sacrifice, build.py --phase-n-ladder-ab):
+a split view's HUD without its motion sensor, nav points and names */
+#ifdef HALO_DC_PHASE_N_LADDER_AB
+extern int dc_native_hud_lean; /* dreamcast/src/dc_xbox_native.c */
+#define hud_lean() (dc_native_hud_lean != 0)
+#else
+#define hud_lean() FALSE
+#endif
+#ifdef HALO_DC_PHASE_N_FLOOR_AB
+#include "dc_bench.h" /* port: (DC_AB, the engine floor's probe) */
+#endif
+
 void hud_draw_screen(
 	void)
 {
 	long player_index = local_player_get_player_index(render.local_player_index);
 	director_perspective perspective = director_get_perspective(render.local_player_index);
 
+#ifdef HALO_DC_PHASE_N_FLOOR_AB
+	/* port: PROBE (phase N's engine floor, build.py --phase-n-floor-ab): no HUD */
+	if (DC_AB(DC_AB_NO_HUD))
+		return;
+#endif
+
 	rasterizer_hud_begin();
 	if (player_index != NONE)
 	{
 		struct player_datum *player = player_get(player_index);
+#ifdef HALO_DC_PROBE_NH
+		/* port: PROBE (phase NH, dc_bench.h's DC_NH_PANELS): the team markers, weapon panel and unit panel not run by
+		the game, their quads of the view's last baseline frame sent in their place (dc_native_hud.c) */
+		boolean nh_skip = DC_NH(DC_NH_PANELS) && dc_native_hud_probe_ready(render.local_player_index);
+
+		if (!nh_skip)
+			dc_native_hud_probe_mark();
+#else
+		enum { nh_skip = FALSE };
+#endif
+#ifdef HALO_DC_HUD_HALF_RATE_ANY
+		/* port: (phase HA, dc_hud_half.h) a frame the view's last HUD is sent again: the parts that only draw are not
+		run; what writes state that outlives the frame runs (its draws dropped) */
+		boolean half_replay = dc_hud_half_replaying != 0;
+#else
+		enum { half_replay = FALSE };
+#endif
 
 		if ((!game_engine_running() || game_engine_display_team_indicators()) &&
-			!cinematic_in_progress())
+			!cinematic_in_progress() && !nh_skip && !half_replay)
 		{
 			hud_draw_players();
 		}
 
 		/* port: players' names above their heads, in multiplayer and network co-op */
-		if ((game_engine_running() || network_coop_active()) && !cinematic_in_progress())
+		if ((game_engine_running() || network_coop_active()) && !cinematic_in_progress() && !hud_lean() &&
+			!half_replay)
+		{
 			hud_draw_player_names();
+		}
 		/* port: who a dead network co-op player is watching */
 		if (player->unit_index == NONE && coop_spectating() && !cinematic_in_progress())
 			coop_spectate_draw(render.local_player_index);
@@ -1436,12 +1557,30 @@ void hud_draw_screen(
 				perspective != _director_perspective_scripted &&
 				player->unit_index != NONE)
 			{
-				hud_render_weapon_interface(player);
+				if (!nh_skip && !half_replay)
+					hud_render_weapon_interface(player);
 				hud_show_action_response(player_index);
 				hud_play_unit_sounds(player, hud_scripted_globals->show_hud);
+#ifdef HALO_DC_PROBE_NH
+				if (nh_skip)
+					dc_native_hud_probe_replay(render.local_player_index);
+				else
+				{
+					hud_render_unit_interface(player);
+					dc_native_hud_probe_capture(render.local_player_index);
+				}
+#elif defined(HALO_DC_HUD_HALF_RATE_ANY)
+				if (half_replay)
+					hud_unit_interface_lasting(player); /* port: (phase HA) the unit panel's lasting writes */
+				else
+					hud_render_unit_interface(player);
+#else
 				hud_render_unit_interface(player);
-				hud_render_nav_points(render.local_player_index);
-				hud_render_damage_indicators(render.local_player_index);
+#endif
+				if (!hud_lean() && !half_replay)
+					hud_render_nav_points(render.local_player_index);
+				if (!half_replay)
+					hud_render_damage_indicators(render.local_player_index);
 			}
 			else
 			{
@@ -1454,9 +1593,16 @@ void hud_draw_screen(
 			hud_play_unit_sounds(player, FALSE);
 		}
 
+#ifdef HALO_DC_NATIVE_HUD
+		/* port: the native HUD's quads so far sent before the messages' text */
+		dc_native_hud_flush();
+#endif
 		hud_messaging_update(render.local_player_index);
 	}
 
+#ifdef HALO_DC_NATIVE_HUD
+	dc_native_hud_flush(); /* port: (and at the view's end) */
+#endif
 	rasterizer_hud_end();
 	if (temporary_hud)
 	{

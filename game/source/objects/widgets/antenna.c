@@ -49,6 +49,22 @@ symbols in this file:
 
 /* ---------- macros */
 
+/* port: (small-wins step 12, build.py --antenna-math; N30 row 7: a 4-view
+frame updates 10 chains of 41,700 cycles each) a chain's update with each
+spring's power taken from a table (the same spring and delta make the same
+power every update, 6 vertices of each chain) and the segment's turn from its
+vector: the angle between up and the segment is the arccosine of
+dot / (|up| |segment|), and the sine and cosine of it are those quotients, so
+the arccosine, the sine and the cosine are not taken */
+#if defined(HALO_DC_SMALL_WINS_3_AB)
+#include "dc_bench.h"
+#define antenna_math() (DC_AB3(DC_AB3_ANTENNA_MATH) != 0)
+#elif defined(HALO_DC_ANTENNA_MATH)
+#define antenna_math() TRUE
+#else
+#define antenna_math() FALSE
+#endif
+
 /* ---------- structures */
 
 /* A chain's shape after each of the last two ticks, relative to the point
@@ -275,6 +291,24 @@ void antenna_render(
 	antenna = antenna_get(antenna_index);
 	definition = antenna_definition_get(antenna->definition_index);
 
+#ifdef HALO_DC_FAR_ANTENNA_CUT
+	/* port: (phase VL's FV1, --far-antenna-cut) not drawn where its object is under 40 px in this view (render_objects.c
+	sets the size): a pixel wide there. Its chain stops updating after five ticks undrawn, as any undrawn antenna's does,
+	and catches up below when drawn again */
+	{
+		extern real halo_dc_far_antenna_pixels;
+#ifdef HALO_DC_PROBE_VL
+		extern unsigned int dc_vl_flags;
+#endif
+
+#ifdef HALO_DC_PROBE_VL
+		if ((dc_vl_flags & 2u) && halo_dc_far_antenna_pixels < 40.0f)
+#else
+		if (halo_dc_far_antenna_pixels < 40.0f)
+#endif
+			return;
+	}
+#endif
 	if (!antenna->disabled)
 	{
 		antenna->object_index = object_index;
@@ -347,11 +381,15 @@ static void antenna_update_attachment(
 	delta.i = attachment_point->x - antenna->last_attachment_location.x;
 	delta.j = attachment_point->y - antenna->last_attachment_location.y;
 	delta.k = attachment_point->z - antenna->last_attachment_location.z;
-	/* port: the movement compared as it is (it was truncated to whole units
-	first, so it took two units of movement to move the vertices along) */
-	if (fabsf(delta.i) > 1.0f ||
-		fabsf(delta.j) > 1.0f ||
-		fabsf(delta.k) > 1.0f)
+	/* port: the Xbox's code (D11: the Xbox's whole-unit movement threshold; an internal note) */
+	/*
+	 * BUG (original): integer truncation makes this an effective two-unit
+	 * threshold. A non-matching correctness fix would compare fabs(delta.i),
+	 * fabs(delta.j), and fabs(delta.k) directly against 1.0f.
+	 */
+	if ((real)abs((long)delta.i) > 1.0f ||
+		(real)abs((long)delta.j) > 1.0f ||
+		(real)abs((long)delta.k) > 1.0f)
 	{
 		short vertex_index;
 
@@ -534,6 +572,38 @@ static void antenna_render_proper(
 	return;
 }
 
+#if defined(HALO_DC_ANTENNA_MATH) || defined(HALO_DC_SMALL_WINS_3_AB)
+/* (the power of a spring by the update's delta, kept: the key is the two
+floats' bits) */
+static real antenna_spring_power(
+	real spring,
+	real delta)
+{
+	static struct
+	{
+		unsigned long spring_bits;
+		unsigned long delta_bits;
+		real power;
+		boolean valid;
+	} cache[64];
+	unsigned long spring_bits, delta_bits, slot;
+
+	spring_bits = delta_bits = 0;
+	memcpy(&spring_bits, &spring, sizeof(spring));
+	memcpy(&delta_bits, &delta, sizeof(delta));
+	slot = (spring_bits * 2654435761UL ^ delta_bits * 40503UL) >> 8 & 63;
+	if (!cache[slot].valid || cache[slot].spring_bits != spring_bits || cache[slot].delta_bits != delta_bits)
+	{
+		cache[slot].spring_bits = spring_bits;
+		cache[slot].delta_bits = delta_bits;
+		cache[slot].power = (real)pow(spring, delta * TICKS_PER_SECOND);
+		cache[slot].valid = TRUE;
+	}
+
+	return cache[slot].power;
+}
+#endif
+
 static void antenna_update(
 	struct antenna_datum *antenna,
 	struct antenna_definition *definition,
@@ -576,12 +646,20 @@ static void antenna_update(
 			as far as a tick's worth would. */
 			if (spring > 0.0f)
 			{
+#if defined(HALO_DC_ANTENNA_MATH) || defined(HALO_DC_SMALL_WINS_3_AB)
+				if (antenna_math())
+					spring = antenna_spring_power(spring, delta);
+				else
+#endif
 				spring = (real)pow(spring, delta * TICKS_PER_SECOND);
 			}
 			real_point3d position;
 			real_vector3d segment;
 			real_vector3d up_axis;
 			real_vector3d perpendicular;
+#if defined(HALO_DC_ANTENNA_MATH) || defined(HALO_DC_SMALL_WINS_3_AB)
+			real perpendicular_length;
+#endif
 
 			vertex->sprite_index++;
 			if (vertex_index == 0)
@@ -628,12 +706,37 @@ static void antenna_update(
 			up_axis.j = 0.0f;
 			up_axis.k = 1.0f;
 			cross_product3d(&up_axis, &segment, &perpendicular);
+#if defined(HALO_DC_ANTENNA_MATH) || defined(HALO_DC_SMALL_WINS_3_AB)
+			perpendicular_length = normalize3d(&perpendicular);
+			if (perpendicular_length == 0.0f)
+#else
 			if (normalize3d(&perpendicular) == 0.0f)
+#endif
 				perpendicular = *global_left3d;
 
 			{
 				real_vector3d sprite_vector = definition_vertex->vector_to_next;
 
+#if defined(HALO_DC_ANTENNA_MATH) || defined(HALO_DC_SMALL_WINS_3_AB)
+				if (antenna_math())
+				{
+					/* (up is 0 0 1: the dot product is the segment's k, and the cross product's length, which
+					normalize3d returned, is the segment's length by the angle's sine) */
+					real segment_length = (real)sqrt(
+						segment.i * segment.i + segment.j * segment.j + segment.k * segment.k);
+					real angle_sine = 0.0f, angle_cosine = 1.0f;
+
+					if (segment_length != 0.0f)
+					{
+						real scale = 1.0f / segment_length;
+
+						angle_sine = perpendicular_length * scale;
+						angle_cosine = segment.k * scale;
+					}
+					rotate_vector_about_axis(&sprite_vector, &perpendicular, angle_sine, angle_cosine);
+				}
+				else
+#endif
 				{
 					real angle = angle_between_vectors3d(&up_axis, &segment);
 

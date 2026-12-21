@@ -130,6 +130,15 @@ static void write_to_debug_file(
 	FILE *file = debug_file;
 	char prefix[32];
 
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast's d:\\ is the disc, which takes no file, and a file
+	in its RAM disk would grow for ever: the log goes to the serial console */
+	(void)file;
+	(void)prefix;
+	(void)date;
+	fputs(string, stderr);
+	return;
+#endif
 	if (!file)
 	{
 		FILE *opened = fopen("d:\\debug.txt", "a+b");

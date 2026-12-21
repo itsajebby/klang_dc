@@ -86,6 +86,9 @@ symbols in this file:
 #include "tag_files/tag_groups.h"
 #include "units/unit_definitions.h"
 #include "units/units.h"
+#ifdef HALO_DREAMCAST
+#include "dc_hud_half.h" /* port: (phase HA) */
+#endif
 
 /* ---------- constants */
 
@@ -721,11 +724,7 @@ void hud_render_damage_indicators(
 					&bitmap,
 					&clip);
 
-				if (bitmap &&
-					_texture_cache_bitmap_get_hardware_format(
-						(struct bitmap_data *)bitmap,
-						FALSE,
-						TRUE))
+				if (bitmap && hud_bitmap_resident(bitmap)) /* port: (hud_draw.h) */
 				{
 					point2d corner;
 
@@ -782,12 +781,54 @@ void hud_update_unit(
 
 /* ---------- public code */
 
+#ifdef HALO_DC_PHASE_N_LADDER_AB
+extern int dc_native_hud_lean; /* port: dreamcast/src/dc_xbox_native.c */
+#endif
+
+#ifdef HALO_DC_HUD_HALF_RATE_ANY
+/* port: (phase HA, build.py --hud-half-rate; dc_hud_half.h) on a frame the view's last HUD is sent again, what
+hud_render_unit_interface writes that outlives the frame: the unit the panel last showed (and its state made new for a
+new one), which hud_play_unit_sounds reads; the last body vitality its health meter leaves, which the damage sounds
+read (the last unit the panel's loop draws is the player's own, when it has a HUD: otherwise the panel runs, its draws
+dropped); the motion sensor's history, when the view's last run drew it. Its flash times are the panel's draws' own */
+void hud_unit_interface_lasting(
+	struct player_datum *player)
+{
+	if (player->local_player_index == render.local_player_index &&
+		player->unit_index != NONE)
+	{
+		struct unit_datum *unit = unit_get(player->unit_index);
+		struct unit_definition const *unit_definition = unit_definition_get(unit->definition_index);
+		short local_player_index = player->local_player_index;
+		struct unit_hud_state *hud_state = get_hud_state(local_player_index);
+
+		if (unit_definition_get_active_hud_index(unit_definition, local_player_count() > 1) == NONE)
+		{
+			hud_render_unit_interface(player);
+			return;
+		}
+		if (hud_state->last_unit_index == NONE)
+			initialize_hud_state(get_hud_state(player->local_player_index));
+		hud_state->last_unit_index = player->unit_index;
+		if (!TEST_FLAG(unit_hud_globals->script_flags, _hud_panel_health_dont_show_bit))
+			hud_state->last_body_vitality = unit->object.body_vitality;
+		if (dc_hud_half_sensor_wanted(local_player_index))
+			motion_sensor_update_view(local_player_index);
+	}
+
+	return;
+}
+#endif
+
 void hud_render_unit_interface(
 	struct player_datum *player)
 {
 	static long overcharge_count = 4;
 	long return_eip = get_return_eip();
 	long stack_buffer[STACK_BUFFER_LENGTH];
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+	boolean wide_open = FALSE;
+#endif
 
 	csmemset(stack_buffer, 0x62, sizeof(stack_buffer));
 	match_assert(
@@ -797,6 +838,74 @@ void hud_render_unit_interface(
 
 	unit_hud_shield_meter_mapper_tick();
 	unit_hud_outline_mapper_tick();
+
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+	/* port: phase NH-W (build.py --hud-retained-wide; dc_native_hud.c's wide_begin): the unit's panel kept whole while
+	every raw input its code reads is the same: the shield, the health, the sensor's statics and the flashlight's panel
+	as the runs of quads the code made, the sensor's contacts drawn live between them. The snapshot's first words are the
+	HUD state the code writes, which a kept capture left as found. A unit with a parent (a vehicle's seat) is the code */
+	if (player->local_player_index == render.local_player_index && player->unit_index != NONE &&
+		game_engine_running() && unit_get(player->unit_index)->object.parent_object_index == NONE &&
+		dc_native_hud_wide_enabled(HUD_WIDE_UNIT))
+	{
+		struct unit_datum *wide_unit = unit_get(player->unit_index);
+		struct unit_hud_state const *wide_state = get_hud_state(player->local_player_index);
+		long wide_player_index = local_player_get_player_index(player->local_player_index);
+		unsigned long words[40];
+		unsigned count = 0, state_words;
+		boolean sensor_on = !TEST_FLAG(unit_hud_globals->script_flags, _hud_panel_motion_sensor_dont_show_bit) &&
+			game_engine_hud_draw_motion_sensor(wide_player_index);
+		short corner_x, corner_y;
+
+		words[count++] = *(unsigned long const *)&wide_state->last_shield_vitality;
+		words[count++] = *(unsigned long const *)&wide_state->last_body_vitality;
+		words[count++] = *(unsigned long const *)&wide_state->fade_time;
+		words[count++] = (unsigned long)wide_state->last_shield_flash_time;
+		words[count++] = (unsigned long)wide_state->last_health_flash_time;
+		words[count++] = (unsigned long)wide_state->last_motion_sensor_flash_time;
+		words[count++] = (unsigned long)wide_state->last_unit_index;
+		words[count++] = (unsigned long)wide_state->auxilary_active_type_flags |
+			((unsigned long)(unsigned short)wide_state->auxilary_flash_time[0] << 16);
+		state_words = count;
+		words[count++] = (unsigned long)player->unit_index;
+		words[count++] = (unsigned long)wide_unit->definition_index;
+		words[count++] = (unsigned long)(local_player_count() > 1) |
+			((unsigned long)(game_engine_has_shield(wide_player_index) != FALSE) << 1) |
+			((unsigned long)(game_engine_has_teams() != FALSE) << 2) |
+			((unsigned long)sensor_on << 3);
+		words[count++] = (unsigned long)unit_hud_globals->script_flags;
+		words[count++] = wide_unit->object.damage_flags &
+			(FLAG(_object_dead_bit) | FLAG(_object_shield_depleted_bit));
+		words[count++] = *(unsigned long const *)&wide_unit->object.shield_vitality;
+		words[count++] = *(unsigned long const *)&wide_unit->object.body_vitality;
+		words[count++] = *(unsigned long const *)&wide_unit->object.base_change_colors[0].red;
+		words[count++] = *(unsigned long const *)&wide_unit->object.base_change_colors[0].green;
+		words[count++] = *(unsigned long const *)&wide_unit->object.base_change_colors[0].blue;
+		words[count++] = (unsigned long)(wide_unit->unit.integrated_light_power == 1.0f) |
+			((unsigned long)(!TEST_FLAG(wide_unit->unit.flags, _unit_integrated_light_on_bit) &&
+				wide_unit->unit.integrated_light_battery < 0.2f &&
+				TEST_FLAG(wide_unit->unit.control_flags, _unit_control_integrated_light_bit)) << 1);
+		words[count++] = *(unsigned long const *)&wide_unit->unit.integrated_light_battery;
+		if (dc_native_hud_wide_begin(HUD_WIDE_UNIT, words, count, state_words))
+		{
+			dc_native_hud_wide_draw(0);
+			if (dc_native_hud_wide_sensor(&corner_x, &corner_y))
+			{
+				point2d corner;
+
+				corner.x = corner_x;
+				corner.y = corner_y;
+				motion_sensor_draw_screen(
+					player->local_player_index,
+					local_player_count() > 1,
+					&corner);
+			}
+			dc_native_hud_wide_draw(1);
+			goto wide_done;
+		}
+		wide_open = TRUE;
+	}
+#endif
 
 	if (player->local_player_index == render.local_player_index &&
 		player->unit_index != NONE)
@@ -894,6 +1003,37 @@ void hud_render_unit_interface(
 			{
 				struct unit_hud_interface_definition *hud_definition =
 					unit_hud_interface_definition_get(unit_hud_indices[unit_count]);
+#ifdef HALO_DC_NATIVE_HUD
+				/* port: the background's, shield's and health's quads as last
+				drawn from the same vitalities and flags, kept by the native HUD
+				(phase N6's 3c, build.py --hud-panels; hud_draw.h): their calls
+				below make nothing, the states they keep still kept. Not while
+				either flashes (its colours follow the game's time) */
+				{
+					boolean flashing =
+						hud_unit->object.shield_vitality < 0.25f ||
+						TEST_FLAG(hud_unit->object.damage_flags, _object_shield_depleted_bit) ||
+						TEST_FLAG(unit_hud_globals->script_flags, _hud_panel_shield_blink_bit) ||
+						TEST_FLAG(unit_hud_globals->script_flags, _hud_panel_health_blink_bit);
+					real reference_shield_vitality = unit_count == 0 ?
+						hud_state->last_shield_vitality :
+						hud_unit->object.shield_vitality;
+					boolean has_shield = game_engine_has_shield(player_index);
+					short player_count = local_player_count();
+					unsigned long key = dc_native_hud_hash(2166136261UL, &unit_indices[unit_count], sizeof(long));
+
+					key = dc_native_hud_hash(key, &hud_unit->object.damage_flags, sizeof(hud_unit->object.damage_flags));
+					key = dc_native_hud_hash(key, &hud_unit->object.shield_vitality, sizeof(real));
+					key = dc_native_hud_hash(key, &hud_unit->object.body_vitality, sizeof(real));
+					key = dc_native_hud_hash(key, &reference_shield_vitality, sizeof(real));
+					key = dc_native_hud_hash(key, &hud_state->fade_time, sizeof(hud_state->fade_time));
+					key = dc_native_hud_hash(key, &unit_hud_globals->script_flags, sizeof(unit_hud_globals->script_flags));
+					key = dc_native_hud_hash(key, &has_shield, sizeof(has_shield));
+					key = dc_native_hud_hash(key, &player_count, sizeof(player_count));
+					if (!flashing)
+						dc_native_hud_panel_begin(hud_definition, key);
+				}
+#endif
 
 				if (hud_definition->background.interface_bitmap.index != NONE)
 				{
@@ -1126,7 +1266,15 @@ void hud_render_unit_interface(
 					hud_state->last_body_vitality = hud_unit->object.body_vitality;
 				}
 
+#ifdef HALO_DC_NATIVE_HUD
+				dc_native_hud_panel_end(); /* port: (above) */
+#endif
 				if (unit_count == 0 &&
+#ifdef HALO_DC_PHASE_N_LADDER_AB
+					/* port: PROBE (phase N's ladder, build.py --phase-n-ladder-ab):
+					no motion sensor in a lean split view */
+					!dc_native_hud_lean &&
+#endif
 					!TEST_FLAG(
 						unit_hud_globals->script_flags,
 						_hud_panel_motion_sensor_dont_show_bit) &&
@@ -1185,10 +1333,16 @@ void hud_render_unit_interface(
 						local_player_count() > 1,
 						0.0f,
 						&corner);
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+					dc_native_hud_wide_split(corner.x, corner.y); /* port: NH-W (above): the contacts are live */
+#endif
 					motion_sensor_draw_screen(
 						local_player_index,
 						local_player_count() > 1,
 						&corner);
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+					dc_native_hud_wide_resume();
+#endif
 				}
 
 				{
@@ -1367,6 +1521,25 @@ void hud_render_unit_interface(
 		}
 	}
 
+#ifdef HALO_DC_HUD_RETAINED_WIDE_ANY
+	if (wide_open)
+	{
+		struct unit_hud_state const *wide_state = get_hud_state(player->local_player_index);
+		unsigned long words[8];
+
+		words[0] = *(unsigned long const *)&wide_state->last_shield_vitality;
+		words[1] = *(unsigned long const *)&wide_state->last_body_vitality;
+		words[2] = *(unsigned long const *)&wide_state->fade_time;
+		words[3] = (unsigned long)wide_state->last_shield_flash_time;
+		words[4] = (unsigned long)wide_state->last_health_flash_time;
+		words[5] = (unsigned long)wide_state->last_motion_sensor_flash_time;
+		words[6] = (unsigned long)wide_state->last_unit_index;
+		words[7] = (unsigned long)wide_state->auxilary_active_type_flags |
+			((unsigned long)(unsigned short)wide_state->auxilary_flash_time[0] << 16);
+		dc_native_hud_wide_end(words);
+	}
+wide_done: /* port: (above) */
+#endif
 	match_assert_stack_frame("c:\\halo\\SOURCE\\interface\\hud_unit.c", 0x3C9);
 
 	return;

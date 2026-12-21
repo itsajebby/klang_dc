@@ -67,6 +67,10 @@ symbols in this file:
 #include "rasterizer/rasterizer_console_vars.h"
 #include <xtl.h>
 #include "rasterizer/xbox/rasterizer_xbox_pixel_shader.h"
+#ifdef HALO_DREAMCAST
+/* port: the native paths' material types (dreamcast/src/dc_xbox_native.c) */
+#include "dc_xbox_native.h"
+#endif
 
 /* ---------- constants */
 
@@ -173,6 +177,12 @@ void rasterizer_text_flush(
 	if (!vertex_count)
 		return;
 	text_batch_character_count = 0;
+#ifdef HALO_DREAMCAST
+	/* port: text is the native path's material type, text
+	(dreamcast/src/dc_xbox_native.c); its map, blending and tint are set */
+	if (dc_native_text_draw(text_batch_vertices, vertex_count))
+		return;
+#endif
 	IDirect3DDevice8_Begin(global_d3d_device, D3DPT_QUADLIST);
 	for (vertex_index = 0; vertex_index < vertex_count; vertex_index++)
 	{
@@ -463,6 +473,11 @@ void rasterizer_text_draw_character(
 				rasterizer_text_flush();
 			return;
 		}
+#ifdef HALO_DREAMCAST
+		/* port: (a glyph outside a string: the native path's, as a batch's) */
+		if (dc_native_text_draw(vertices, 4))
+			return;
+#endif
 		success = IDirect3DDevice8_Begin(
 			global_d3d_device,
 			D3DPT_TRIANGLEFAN) >= 0;

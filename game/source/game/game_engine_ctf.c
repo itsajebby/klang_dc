@@ -1673,3 +1673,19 @@ boolean game_engine_ctf_read_network_state(
 	}
 	return TRUE;
 }
+
+/* port: PROBE (build.py --test-flag-look, the flag's cost): where a team's
+flag is, for dc_game_test.c's placement */
+#ifdef HALO_DC_TEST_FLAG_LOOK
+boolean ctf_engine_test_flag(
+	short team_index,
+	real_point3d *at)
+{
+	long weapon_index = ctf_globals.weapon_indices[team_index];
+
+	if (weapon_index == NONE)
+		return FALSE;
+	object_get_origin(weapon_index, at);
+	return TRUE;
+}
+#endif

@@ -101,6 +101,11 @@ symbols in this file:
 #include "text/text_group.h"
 #include "text/unicode.h"
 #include "units/units.h"
+#if defined(HALO_DC_KING_BATCH) || defined(HALO_DC_KING_BATCH_AB) || defined(HALO_DC_KING_FENCE_NATIVE) || \
+	defined(HALO_DC_KING_FENCE_NATIVE_AB) || defined(HALO_DC_KING_FENCE_NATIVE_CHECK) || \
+	defined(HALO_DC_KING_FENCE_NATIVE_PARITY)
+#include "dc_bench.h"
+#endif
 
 /* ---------- constants */
 
@@ -175,6 +180,44 @@ static boolean player_inside_hill(
 	long player_index);
 static void king_calculate_hill_state(
 	void);
+/* port: (build.py --king-batch) */
+static boolean king_batch_on(
+	void);
+static void king_boundary_draw(
+	struct model_vertex_uncompressed (*quads)[NUMBER_OF_VERTICES_PER_QUADRILATERAL],
+	long quad_count,
+	long shader_index,
+	real u_scale);
+static real king_boundary_make(
+	struct model_vertex_uncompressed (*quads)[NUMBER_OF_VERTICES_PER_QUADRILATERAL],
+	long hill_point_count);
+static void king_boundary_sort(
+	struct model_vertex_uncompressed (*quads)[NUMBER_OF_VERTICES_PER_QUADRILATERAL],
+	long quad_count,
+	short *order);
+static void king_quads_centroid(
+	struct model_vertex_uncompressed const *verts,
+	short const *order,
+	long quad_count,
+	real_point3d *centroid);
+static void render_dynamic_quads_submit(
+	long triangle_buffer_index,
+	long vertex_buffer_index,
+	long triangle_count,
+	long shader_index,
+	real_point3d const *centroid,
+	struct render_lighting const *lighting,
+	struct render_animation const *animation,
+	real u_scale,
+	real v_scale);
+static void render_dynamic_quads(
+	struct model_vertex_uncompressed *verts,
+	long quad_count,
+	long shader_index,
+	struct render_lighting const *lighting,
+	struct render_animation const *animation,
+	real u_scale,
+	real v_scale);
 
 /* ---------- globals */
 
@@ -235,13 +278,119 @@ static void king_engine_pregame_post_rasterize(
 	return;
 }
 
-static void king_engine_post_rasterize(
+/* port: (build.py --king-batch, phase N6's follow-on for N31) the hill's
+boundary is one render_dynamic_quad an edge, each its own transparent group
+with its own shader set-up and draw, per view. Batched, the edges go in one
+submit, in the order the groups' sort gave them: farthest first by the
+group's z_sort, -forward . (centroid - camera), each edge's centroid made as
+render_dynamic_quad makes it. What the batch does not keep is another
+transparent group sorted between two edges (one inside the hill's ring): it
+now draws before or after all of them, by the hill's centre. Off by default;
+the console A/B's bit is DC_AB3_KING_BATCH */
+#ifdef HALO_DC_TEST_KING_LOOK
+/* port: DIAGNOSTIC (build.py --test-king-look, dc_game_test.c): the hill's
+centre (its points' mean) and its farthest point's distance from it */
+boolean king_engine_test_hill(
+	real_point3d *centre,
+	real *reach)
+{
+	long point_index;
+
+	if (king_globals.hill_point_count <= 0)
+		return FALSE;
+	centre->x = centre->y = centre->z = 0.0f;
+	for (point_index = 0; point_index < king_globals.hill_point_count; point_index++)
+	{
+		centre->x += king_globals.hill_points[point_index].x;
+		centre->y += king_globals.hill_points[point_index].y;
+		centre->z += king_globals.hill_points[point_index].z;
+	}
+	centre->x /= (real)king_globals.hill_point_count;
+	centre->y /= (real)king_globals.hill_point_count;
+	centre->z /= (real)king_globals.hill_point_count;
+	*reach = 0.0f;
+	for (point_index = 0; point_index < king_globals.hill_point_count; point_index++)
+		*reach = MAX(*reach, distance3d(centre, &king_globals.hill_points[point_index]));
+	return TRUE;
+}
+#endif
+
+static boolean king_batch_on(
 	void)
 {
-	struct game_globals *game_globals;
-	struct game_globals_multiplayer_information *multiplayer_information;
-	long hill_point_count;
-	long shader_index;
+#if defined(HALO_DC_KING_BATCH_AB)
+	return DC_AB3(DC_AB3_KING_BATCH) ? TRUE : FALSE;
+#elif defined(HALO_DC_KING_BATCH)
+	return TRUE;
+#else
+	return FALSE;
+#endif
+}
+
+/* port: (build.py --king-batch) the edges' order as the sort ordered them:
+farthest first by z_sort, -forward . (centroid - camera), an insertion, equal
+ones keeping the edges' order; order[k] the k-th drawn edge's index */
+static void king_boundary_sort(
+	struct model_vertex_uncompressed (*quads)[NUMBER_OF_VERTICES_PER_QUADRILATERAL],
+	long quad_count,
+	short *order)
+{
+	real z_sorts[MAXIMUM_HILL_POINTS];
+	long quad_index;
+
+	for (quad_index = 0; quad_index < quad_count; quad_index++)
+	{
+		struct model_vertex_uncompressed const *quad = quads[quad_index];
+		real_point3d centroid;
+		real_vector3d relative_centroid;
+		real z_sort;
+		long slot;
+
+		centroid.x = (quad[0].position.x + quad[1].position.x + quad[2].position.x + quad[3].position.x)*0.25f;
+		centroid.y = (quad[0].position.y + quad[1].position.y + quad[2].position.y + quad[3].position.y)*0.25f;
+		centroid.z = (quad[0].position.z + quad[1].position.z + quad[2].position.z + quad[3].position.z)*0.25f;
+		vector_from_points3d(&global_window_parameters.camera.position, &centroid, &relative_centroid);
+		z_sort = -dot_product3d(&global_window_parameters.camera.forward, &relative_centroid);
+		/* (an insertion, ascending z_sort as the sort's; equal ones keep the
+		edges' order) */
+		for (slot = quad_index; slot > 0 && z_sorts[slot - 1] > z_sort; slot--)
+		{
+			z_sorts[slot] = z_sorts[slot - 1];
+			order[slot] = order[slot - 1];
+		}
+		z_sorts[slot] = z_sort;
+		order[slot] = (short)quad_index;
+	}
+
+	return;
+}
+
+static void king_boundary_draw(
+	struct model_vertex_uncompressed (*quads)[NUMBER_OF_VERTICES_PER_QUADRILATERAL],
+	long quad_count,
+	long shader_index,
+	real u_scale)
+{
+	struct model_vertex_uncompressed ordered[MAXIMUM_HILL_POINTS][NUMBER_OF_VERTICES_PER_QUADRILATERAL];
+	short order[MAXIMUM_HILL_POINTS];
+	long quad_index;
+
+	king_boundary_sort(quads, quad_count, order);
+	for (quad_index = 0; quad_index < quad_count; quad_index++)
+		csmemcpy(ordered[quad_index], quads[order[quad_index]], sizeof(ordered[quad_index]));
+
+	render_dynamic_quads(ordered[0], quad_count, shader_index, NULL, NULL, u_scale, 1.0f);
+
+	return;
+}
+
+/* port: (build.py --king-batch, --king-fence-native) the hill's edges' quads, one a point: the vertices
+king_engine_post_rasterize made an edge at a time, the same expressions; the texture's u scale, which the
+group's shader reads, is returned */
+static real king_boundary_make(
+	struct model_vertex_uncompressed (*quads)[NUMBER_OF_VERTICES_PER_QUADRILATERAL],
+	long hill_point_count)
+{
 	long point_index;
 	real hill_perimeter;
 	real accumulated_distance;
@@ -249,15 +398,7 @@ static void king_engine_post_rasterize(
 	real texels_per_unit;
 	real previous_u;
 
-	global_scenario_get();
-	game_globals = scenario_get_game_globals();
-	multiplayer_information = TAG_BLOCK_GET_ELEMENT(
-		&game_globals->multiplayer_information,
-		0,
-		struct game_globals_multiplayer_information);
 	hill_perimeter = 0.0f;
-	shader_index = multiplayer_information->hill_shader.index;
-	hill_point_count = king_globals.hill_point_count;
 
 	for (point_index = 0; point_index < king_globals.hill_point_count; point_index++)
 	{
@@ -274,7 +415,7 @@ static void king_engine_post_rasterize(
 
 	for (point_index = 0; point_index < hill_point_count; point_index++)
 	{
-		struct model_vertex_uncompressed vertices[NUMBER_OF_VERTICES_PER_QUADRILATERAL];
+		struct model_vertex_uncompressed *vertices = quads[point_index];
 		real_vector3d sides[2];
 		real_vector3d normal;
 		real edge_length = distance3d(
@@ -284,7 +425,7 @@ static void king_engine_post_rasterize(
 		real edge_end_u = (edge_length + accumulated_distance)*texels_per_unit;
 
 		accumulated_distance = edge_length + accumulated_distance;
-		csmemset(vertices, 0, sizeof(vertices));
+		csmemset(vertices, 0, sizeof(quads[point_index]));
 		vertices[1].position = king_globals.hill_points[point_index];
 		vertices[1].position.z += 0.8f;
 		vertices[0].position = king_globals.hill_points[point_index];
@@ -307,14 +448,247 @@ static void king_engine_post_rasterize(
 		vertices[3].texcoord.x = edge_end_u*inverse_segment_count;
 		vertices[3].texcoord.y = 1.0f;
 		previous_u = edge_end_u;
+	}
 
-		render_dynamic_quad(
-			vertices,
-			shader_index,
-			NULL,
-			NULL,
-			1.0f/inverse_segment_count,
-			1.0f);
+	return 1.0f/inverse_segment_count;
+}
+
+#ifdef DC_KING_FENCE_NATIVE_BUILT
+/* port: (build.py --king-fence-native, phase R1; an internal note) the hill's fence a
+view, without what it costs for nothing. Made once a hill (its points, not each view): the edges' quads, their
+vertices compressed, the compressed copy a view's buffer is filled from (rasterizer_geometry_compress_vertices
+was 190 of the fence's 590 Flycast us a view: 24 vertices, three vectors packed each, with its asserts). Each
+view: the edges in the sort's order (king_boundary_sort), the group's centroid from all of them as the batch
+makes it (the group's place among the frame's transparent groups is the same), but only the edges the view's
+frustum can see go in its buffers: an edge whose four corners are all beyond one side plane, or all nearer than
+the near plane, draws no pixel (the game's own point flags, render_frustum_build_point_flags, and a margin).
+Pixels are the same; the transparent path's vertices, colours and sends are of the edges in view only */
+enum
+{
+	KING_FENCE_MARGIN_MILLIMETRES = 5 /* the planes' margin in 1/1000 world unit */
+};
+
+static struct
+{
+	boolean made;
+	long point_count, shader_index;
+	real_point3d points[MAXIMUM_HILL_POINTS];
+	real u_scale;
+	struct model_vertex_uncompressed quads[MAXIMUM_HILL_POINTS][NUMBER_OF_VERTICES_PER_QUADRILATERAL];
+	struct model_vertex_compressed compressed[MAXIMUM_HILL_POINTS][NUMBER_OF_VERTICES_PER_QUADRILATERAL];
+#ifdef HALO_DC_KING_FENCE_NATIVE_CHECK
+	unsigned long views, quads_seen, quads_culled, views_empty, differ, told, remade;
+#endif
+} king_fence;
+
+/* TRUE: the quad's four corners are beyond one of the view's side planes, or all nearer than its near plane,
+by the margin: it covers no pixel of the view */
+static boolean king_fence_quad_hidden(
+	struct model_vertex_uncompressed const *quad)
+{
+	struct render_frustum const *frustum = &global_window_parameters.frustum;
+	real margin = (real)KING_FENCE_MARGIN_MILLIMETRES*0.001f;
+	long plane_index;
+
+	for (plane_index = 0; plane_index < 5; plane_index++)
+	{
+		/* (planes 0-3 the sides, 4 the near; a positive distance is outside) */
+		real_plane3d const *plane = &frustum->world_planes[plane_index];
+		long corner;
+
+		for (corner = 0; corner < NUMBER_OF_VERTICES_PER_QUADRILATERAL; corner++)
+		{
+			if (!(plane3d_distance_to_point(plane, &quad[corner].position) > margin))
+				break;
+		}
+		if (corner == NUMBER_OF_VERTICES_PER_QUADRILATERAL)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+static void king_fence_native_draw(
+	long shader_index)
+{
+	long hill_point_count = king_globals.hill_point_count;
+	short order[MAXIMUM_HILL_POINTS];
+	short visible[MAXIMUM_HILL_POINTS];
+	long quad_index, visible_count = 0;
+	long triangle_buffer_index;
+	long vertex_buffer_index;
+	real_point3d centroid;
+
+	if (hill_point_count <= 0 || hill_point_count > MAXIMUM_HILL_POINTS)
+		return;
+	if (!king_fence.made || king_fence.point_count != hill_point_count || king_fence.shader_index != shader_index ||
+		csmemcmp(king_fence.points, king_globals.hill_points, hill_point_count*sizeof(real_point3d)))
+	{
+		king_fence.u_scale = king_boundary_make(king_fence.quads, hill_point_count);
+		rasterizer_geometry_compress_vertices(
+			_rasterizer_vertex_type_model_uncompressed,
+			NUMBER_OF_VERTICES_PER_QUADRILATERAL*hill_point_count,
+			king_fence.compressed,
+			NUMBER_OF_VERTICES_PER_QUADRILATERAL*hill_point_count*sizeof(struct model_vertex_compressed),
+			king_fence.quads,
+			NUMBER_OF_VERTICES_PER_QUADRILATERAL*hill_point_count*sizeof(struct model_vertex_uncompressed));
+		csmemcpy(king_fence.points, king_globals.hill_points, hill_point_count*sizeof(real_point3d));
+		king_fence.point_count = hill_point_count;
+		king_fence.shader_index = shader_index;
+		king_fence.made = TRUE;
+#ifdef HALO_DC_KING_FENCE_NATIVE_CHECK
+		king_fence.remade++;
+#endif
+	}
+#ifdef HALO_DC_KING_FENCE_NATIVE_CHECK
+	{
+		/* (the check: today's vertices, made again from the hill's points, and their compressed copy, against the
+		kept ones; every view) */
+		struct model_vertex_uncompressed again[MAXIMUM_HILL_POINTS][NUMBER_OF_VERTICES_PER_QUADRILATERAL];
+		struct model_vertex_compressed packed[MAXIMUM_HILL_POINTS][NUMBER_OF_VERTICES_PER_QUADRILATERAL];
+		real again_scale = king_boundary_make(again, hill_point_count);
+		boolean same;
+
+		rasterizer_geometry_compress_vertices(
+			_rasterizer_vertex_type_model_uncompressed,
+			NUMBER_OF_VERTICES_PER_QUADRILATERAL*hill_point_count,
+			packed,
+			NUMBER_OF_VERTICES_PER_QUADRILATERAL*hill_point_count*sizeof(struct model_vertex_compressed),
+			again,
+			NUMBER_OF_VERTICES_PER_QUADRILATERAL*hill_point_count*sizeof(struct model_vertex_uncompressed));
+		same = again_scale == king_fence.u_scale &&
+			!csmemcmp(again, king_fence.quads, hill_point_count*sizeof(again[0])) &&
+			!csmemcmp(packed, king_fence.compressed, hill_point_count*sizeof(packed[0]));
+		if (!same)
+		{
+			king_fence.differ++;
+			if (king_fence.told++ < 8)
+				printf("halo: king fence native check: DIFFERENCE: the kept quads are not today's (%ld points)\n",
+					hill_point_count);
+		}
+	}
+#endif
+
+	king_boundary_sort(king_fence.quads, hill_point_count, order);
+	for (quad_index = 0; quad_index < hill_point_count; quad_index++)
+	{
+		if (!king_fence_quad_hidden(king_fence.quads[order[quad_index]]))
+			visible[visible_count++] = order[quad_index];
+	}
+#ifdef HALO_DC_KING_FENCE_NATIVE_CHECK
+	king_fence.views++;
+	king_fence.quads_seen += (unsigned long)hill_point_count;
+	king_fence.quads_culled += (unsigned long)(hill_point_count - visible_count);
+	if (!visible_count)
+		king_fence.views_empty++;
+	if (king_fence.views == 16 || !(king_fence.views & 127))
+		printf("halo: king fence native check: %lu views, %lu quads, %lu out of view, %lu views empty, %lu hills made, "
+			"%lu different\n", king_fence.views, king_fence.quads_seen, king_fence.quads_culled,
+			king_fence.views_empty, king_fence.remade, king_fence.differ);
+#endif
+
+	/* (the buffers as the batch asks for them, whole, whatever is in view: the dynamic triangle ring's next buffers
+	start where they did, which a picture depends on: a ring shifted by a number of bytes that is not a multiple of 32
+	changed 4,575 pixels of Damnation's frozen look in the beams and the weapon's outline, the fence's own edges
+	untouched (the R1 task's Result). Only the edges in view are filled and drawn) */
+	rasterizer_globals.current_lock_operation = _rasterizer_lock_koth;
+	triangle_buffer_index = rasterizer_dynamic_triangles_new(2*hill_point_count);
+	vertex_buffer_index = rasterizer_dynamic_vertices_new(
+		_rasterizer_vertex_type_model_compressed, NUMBER_OF_VERTICES_PER_QUADRILATERAL*hill_point_count);
+	if (visible_count && triangle_buffer_index != NONE && vertex_buffer_index != NONE)
+	{
+		struct model_vertex_compressed *vertices = rasterizer_dynamic_vertices_lock(vertex_buffer_index);
+		short *triangles = rasterizer_dynamic_triangles_lock(triangle_buffer_index);
+		long visible_index;
+
+		for (visible_index = 0; visible_index < visible_count; visible_index++)
+		{
+			short *quad_triangles = triangles + 6*visible_index;
+			short first = (short)(NUMBER_OF_VERTICES_PER_QUADRILATERAL*visible_index);
+
+			csmemcpy(
+				vertices + first,
+				king_fence.compressed[visible[visible_index]],
+				sizeof(king_fence.compressed[0]));
+			quad_triangles[0] = first;
+			quad_triangles[1] = first + 1;
+			quad_triangles[2] = first + 2;
+			quad_triangles[3] = first + 2;
+			quad_triangles[4] = first + 3;
+			quad_triangles[5] = first;
+		}
+		rasterizer_dynamic_triangles_unlock(triangle_buffer_index);
+		rasterizer_dynamic_vertices_unlock(vertex_buffer_index);
+
+		/* (the group's centroid from every edge, in the sort's order, as the batch makes it) */
+		king_quads_centroid(&king_fence.quads[0][0], order, hill_point_count, &centroid);
+		render_dynamic_quads_submit(
+			triangle_buffer_index, vertex_buffer_index, 2*visible_count, shader_index, &centroid, NULL, NULL,
+			king_fence.u_scale, 1.0f);
+		rasterizer_dynamic_triangles_delete(triangle_buffer_index);
+		rasterizer_dynamic_vertices_delete(vertex_buffer_index);
+	}
+	rasterizer_globals.current_lock_operation = _rasterizer_lock_none;
+
+	return;
+}
+#endif
+
+static void king_engine_post_rasterize(
+	void)
+{
+	struct game_globals *game_globals;
+	struct game_globals_multiplayer_information *multiplayer_information;
+	long hill_point_count;
+	long shader_index;
+	long point_index;
+	/* port: (build.py --king-batch) the edges' quads kept for one submit */
+	struct model_vertex_uncompressed batch_vertices[MAXIMUM_HILL_POINTS][NUMBER_OF_VERTICES_PER_QUADRILATERAL];
+	boolean batched = king_batch_on();
+	real u_scale;
+
+#ifdef HALO_DC_PROBE_NO_HILL
+	/* port: PROBE (N120): the hill's boundary not drawn, to size its share
+	of King's effects line */
+	return;
+#endif
+	global_scenario_get();
+	game_globals = scenario_get_game_globals();
+	multiplayer_information = TAG_BLOCK_GET_ELEMENT(
+		&game_globals->multiplayer_information,
+		0,
+		struct game_globals_multiplayer_information);
+	shader_index = multiplayer_information->hill_shader.index;
+	hill_point_count = king_globals.hill_point_count;
+
+#ifdef DC_KING_FENCE_NATIVE_BUILT
+	/* port: (build.py --king-fence-native) */
+	if (batched && DC_KING_FENCE_NATIVE)
+	{
+		king_fence_native_draw(shader_index);
+		return;
+	}
+#endif
+	u_scale = king_boundary_make(batch_vertices, hill_point_count);
+
+	if (batched)
+	{
+		/* port: (--king-batch) the boundary in one submit */
+		if (hill_point_count > 0)
+			king_boundary_draw(batch_vertices, hill_point_count, shader_index, u_scale);
+	}
+	else
+	{
+		for (point_index = 0; point_index < hill_point_count; point_index++)
+		{
+			render_dynamic_quad(
+				batch_vertices[point_index],
+				shader_index,
+				NULL,
+				NULL,
+				u_scale,
+				1.0f);
+		}
 	}
 
 	return;
@@ -641,107 +1015,187 @@ void render_dynamic_quad(
 	real u_scale,
 	real v_scale)
 {
+	/* port: (build.py --king-batch) the body is render_dynamic_quads', one
+	quad's the same as before */
+	render_dynamic_quads(verts, 1, shader_index, lighting, animation, u_scale, v_scale);
+
+	return;
+}
+
+/* port: (build.py --king-batch) the group's centroid for quad_count quads: the first quad's centre, the others'
+added, divided by the count (one quad's: its own, as before). order, when given, the quads' sequence (the sort's);
+NULL, as they lie (port: --king-fence-native: one function for the batch and the fence, the same arithmetic) */
+static void king_quads_centroid(
+	struct model_vertex_uncompressed const *verts,
+	short const *order,
+	long quad_count,
+	real_point3d *centroid)
+{
+	struct model_vertex_uncompressed const *first = verts + NUMBER_OF_VERTICES_PER_QUADRILATERAL*(order ? order[0] : 0);
+	long quad_index;
+
+	centroid->x = (first[0].position.x + first[1].position.x + first[2].position.x + first[3].position.x)*0.25f;
+	centroid->y = (first[0].position.y + first[1].position.y + first[2].position.y + first[3].position.y)*0.25f;
+	centroid->z = (first[0].position.z + first[1].position.z + first[2].position.z + first[3].position.z)*0.25f;
+	for (quad_index = 1; quad_index < quad_count; quad_index++)
+	{
+		struct model_vertex_uncompressed const *quad = verts +
+			NUMBER_OF_VERTICES_PER_QUADRILATERAL*(order ? order[quad_index] : quad_index);
+
+		centroid->x += (quad[0].position.x + quad[1].position.x + quad[2].position.x + quad[3].position.x)*0.25f;
+		centroid->y += (quad[0].position.y + quad[1].position.y + quad[2].position.y + quad[3].position.y)*0.25f;
+		centroid->z += (quad[0].position.z + quad[1].position.z + quad[2].position.z + quad[3].position.z)*0.25f;
+	}
+	if (quad_count > 1)
+	{
+		centroid->x /= (real)quad_count;
+		centroid->y /= (real)quad_count;
+		centroid->z /= (real)quad_count;
+	}
+
+	return;
+}
+
+/* port: (build.py --king-batch) render_dynamic_quad for quad_count quads in
+one submit: one dynamic buffer, one transparent group, one shader set-up and
+one draw. The group's centroid is the quads' centre (one quad's: its own, as
+before) */
+static void render_dynamic_quads(
+	struct model_vertex_uncompressed *verts,
+	long quad_count,
+	long shader_index,
+	struct render_lighting const *lighting,
+	struct render_animation const *animation,
+	real u_scale,
+	real v_scale)
+{
 	long triangle_buffer_index;
 	long vertex_buffer_index;
 
 	rasterizer_globals.current_lock_operation = _rasterizer_lock_koth;
-	triangle_buffer_index = rasterizer_dynamic_triangles_new(2);
-	vertex_buffer_index = rasterizer_dynamic_vertices_new(_rasterizer_vertex_type_model_compressed, 4);
+	triangle_buffer_index = rasterizer_dynamic_triangles_new(2*quad_count);
+	vertex_buffer_index = rasterizer_dynamic_vertices_new(_rasterizer_vertex_type_model_compressed, 4*quad_count);
 	if (triangle_buffer_index != NONE && vertex_buffer_index != NONE)
 	{
 		void *vertices = rasterizer_dynamic_vertices_lock(vertex_buffer_index);
 		short *triangles = rasterizer_dynamic_triangles_lock(triangle_buffer_index);
-		struct rasterizer_model_begin_parameters parameters;
 		real_point3d centroid;
-		struct shader *shader;
+		long quad_index;
 
 		rasterizer_geometry_compress_vertices(
 			_rasterizer_vertex_type_model_uncompressed,
-			4,
+			4*quad_count,
 			vertices,
-			4*sizeof(struct model_vertex_compressed),
+			4*quad_count*sizeof(struct model_vertex_compressed),
 			verts,
-			4*sizeof(struct model_vertex_uncompressed));
-		triangles[0] = 0;
-		triangles[1] = 1;
-		triangles[2] = 2;
-		triangles[3] = 2;
-		triangles[4] = 3;
-		triangles[5] = 0;
+			4*quad_count*sizeof(struct model_vertex_uncompressed));
+		for (quad_index = 0; quad_index < quad_count; quad_index++)
+		{
+			short *quad_triangles = triangles + 6*quad_index;
+			short first = (short)(4*quad_index);
+
+			quad_triangles[0] = first;
+			quad_triangles[1] = first + 1;
+			quad_triangles[2] = first + 2;
+			quad_triangles[3] = first + 2;
+			quad_triangles[4] = first + 3;
+			quad_triangles[5] = first;
+		}
 		rasterizer_dynamic_triangles_unlock(triangle_buffer_index);
 		rasterizer_dynamic_vertices_unlock(vertex_buffer_index);
 
-		shader = shader_definition_get(shader_index);
-		centroid.x = (verts[0].position.x + verts[1].position.x + verts[2].position.x + verts[3].position.x)*0.25f;
-		centroid.y = (verts[0].position.y + verts[1].position.y + verts[2].position.y + verts[3].position.y)*0.25f;
-		centroid.z = (verts[0].position.z + verts[1].position.z + verts[2].position.z + verts[3].position.z)*0.25f;
-
-		csmemset(&parameters, 0, sizeof(parameters));
-		parameters.unique_identifier = 1;
-		parameters.skinning.node_matrices = global_identity4x3;
-		parameters.skinning.node_matrix_count = 1;
-		if (lighting)
-		{
-			parameters.lighting = *lighting;
-		}
-		else
-		{
-			parameters.lighting.ambient_color = *global_real_rgb_white;
-			parameters.lighting.distant_light_count = 0;
-			parameters.lighting.point_light_count = 0;
-			parameters.lighting.reflection_tint_color = *global_real_argb_white;
-			parameters.lighting.shadow_vector.i = 0.0f;
-			parameters.lighting.shadow_vector.j = 1.0f;
-			parameters.lighting.shadow_vector.k = 0.0f;
-			parameters.lighting.shadow_color = *global_real_rgb_black;
-		}
-		if (animation)
-		{
-			parameters.animation = *animation;
-		}
-		else
-		{
-			parameters.animation.colors = global_default_animation_colors;
-			parameters.animation.values = global_default_animation_values;
-		}
-		parameters.centroid = centroid;
-		parameters.base_map_scale.i = u_scale;
-		parameters.base_map_scale.j = v_scale;
-
-		rasterizer_profile_enable(FALSE);
-		rasterizer_models_begin(FALSE);
-		rasterizer_model_begin(&parameters, TRUE);
-		if (shader_type_is_transparent(shader->base.type))
-		{
-			rasterizer_model_transparent_geometry_submit(
-				shader,
-				0,
-				NULL,
-				triangle_buffer_index,
-				2,
-				NULL,
-				vertex_buffer_index,
-				&centroid,
-				NULL);
-		}
-		else
-		{
-			rasterizer_model_draw(
-				shader,
-				0,
-				NULL,
-				triangle_buffer_index,
-				2,
-				NULL,
-				vertex_buffer_index);
-		}
-		rasterizer_model_end();
-		rasterizer_models_end();
-		rasterizer_profile_enable(TRUE);
+		king_quads_centroid(verts, NULL, quad_count, &centroid);
+		render_dynamic_quads_submit(
+			triangle_buffer_index, vertex_buffer_index, 2*quad_count, shader_index, &centroid, lighting, animation,
+			u_scale, v_scale);
 		rasterizer_dynamic_triangles_delete(triangle_buffer_index);
 		rasterizer_dynamic_vertices_delete(vertex_buffer_index);
 	}
 	rasterizer_globals.current_lock_operation = _rasterizer_lock_none;
+
+	return;
+}
+
+/* port: (build.py --king-batch, --king-fence-native) the group of the buffers' triangles: the shader's set-up
+parameters and the transparent submit (or the draw), as render_dynamic_quad made them */
+static void render_dynamic_quads_submit(
+	long triangle_buffer_index,
+	long vertex_buffer_index,
+	long triangle_count,
+	long shader_index,
+	real_point3d const *centroid,
+	struct render_lighting const *lighting,
+	struct render_animation const *animation,
+	real u_scale,
+	real v_scale)
+{
+	struct rasterizer_model_begin_parameters parameters;
+	struct shader *shader;
+
+	shader = shader_definition_get(shader_index);
+
+	csmemset(&parameters, 0, sizeof(parameters));
+	parameters.unique_identifier = 1;
+	parameters.skinning.node_matrices = global_identity4x3;
+	parameters.skinning.node_matrix_count = 1;
+	if (lighting)
+	{
+		parameters.lighting = *lighting;
+	}
+	else
+	{
+		parameters.lighting.ambient_color = *global_real_rgb_white;
+		parameters.lighting.distant_light_count = 0;
+		parameters.lighting.point_light_count = 0;
+		parameters.lighting.reflection_tint_color = *global_real_argb_white;
+		parameters.lighting.shadow_vector.i = 0.0f;
+		parameters.lighting.shadow_vector.j = 1.0f;
+		parameters.lighting.shadow_vector.k = 0.0f;
+		parameters.lighting.shadow_color = *global_real_rgb_black;
+	}
+	if (animation)
+	{
+		parameters.animation = *animation;
+	}
+	else
+	{
+		parameters.animation.colors = global_default_animation_colors;
+		parameters.animation.values = global_default_animation_values;
+	}
+	parameters.centroid = *centroid;
+	parameters.base_map_scale.i = u_scale;
+	parameters.base_map_scale.j = v_scale;
+
+	rasterizer_profile_enable(FALSE);
+	rasterizer_models_begin(FALSE);
+	rasterizer_model_begin(&parameters, TRUE);
+	if (shader_type_is_transparent(shader->base.type))
+	{
+		rasterizer_model_transparent_geometry_submit(
+			shader,
+			0,
+			NULL,
+			triangle_buffer_index,
+			triangle_count,
+			NULL,
+			vertex_buffer_index,
+			&parameters.centroid,
+			NULL);
+	}
+	else
+	{
+		rasterizer_model_draw(
+			shader,
+			0,
+			NULL,
+			triangle_buffer_index,
+			triangle_count,
+			NULL,
+			vertex_buffer_index);
+	}
+	rasterizer_model_end();
+	rasterizer_models_end();
+	rasterizer_profile_enable(TRUE);
 
 	return;
 }

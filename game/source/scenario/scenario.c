@@ -182,6 +182,7 @@ symbols in this file:
 #include "objects/objects.h"
 #include "physics/bsp3d.h"
 #include "physics/collision_usage.h"
+#include "physics/collision_bsp.h"
 #include "physics/collision_bsp_definitions.h"
 #include "saved games/game_state.h"
 #include "scenario_definitions.h"
@@ -373,6 +374,12 @@ void scenario_unload(
 	global_scenario = NULL;
 	global_structure_bsp = NULL;
 	global_collision_bsp = NULL;
+	collision_bsp_sphere_memo_flush(); /* port: (--sphere-memo) */
+#if defined(HALO_DC_STATIC_LIGHT_MEMO) || defined(HALO_DC_STATIC_LIGHT_MEMO_AB)
+	lights_static_memo_flush(); /* port: (N88 L1, --static-light-memo) */
+#endif
+	model_marker_memo_flush(); /* port: (--marker-memo) */
+	collision_bsp_sphere_walk_flush(); /* port: (--sphere-walk) */
 	global_bsp3d = NULL;
 	global_game_globals = NULL;
 
@@ -1141,6 +1148,12 @@ boolean scenario_switch_structure_bsp(
 				&global_structure_bsp->collision_bsp,
 				0,
 				struct collision_bsp);
+			collision_bsp_sphere_memo_flush(); /* port: (--sphere-memo) */
+#if defined(HALO_DC_STATIC_LIGHT_MEMO) || defined(HALO_DC_STATIC_LIGHT_MEMO_AB)
+			lights_static_memo_flush(); /* port: (N88 L1, --static-light-memo) */
+#endif
+			model_marker_memo_flush(); /* port: (--marker-memo) */
+			collision_bsp_sphere_walk_flush(); /* port: (--sphere-walk) */
 			global_bsp3d = (struct bsp3d *)TAG_BLOCK_GET_ELEMENT(
 				&global_structure_bsp->collision_bsp,
 				0,

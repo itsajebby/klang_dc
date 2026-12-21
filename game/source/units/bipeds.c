@@ -236,6 +236,7 @@ symbols in this file:
 #define REAL_MATH_EXTERNAL_POINT_FROM_LINE3D
 #define REAL_MATH_EXTERNAL_REAL_RANDOM_RANGE
 #include "cseries.h"
+#include "dc_tick_wins.h" /* port: (phase OB-TICK's V) */
 #include "ai/ai_communication.h"
 #include "ai/ai_debug.h"
 #include "ai/ai.h"
@@ -1614,6 +1615,12 @@ static void biped_verify_object_vectors(
 	long biped_index,
 	char const *state)
 {
+#ifdef DC_TICK_V_BUILT
+	/* port: (phase OB-TICK's V, build.py --verify-vectors-out; N211) the check's test and, failing, its message: out as the
+	assertions are (D232; the Xbox's release build kept neither), 36 calls a biped-tick. It writes nothing */
+	if (DC_TICK_V())
+		return;
+#endif
 	struct biped_datum *biped = biped_get(biped_index);
 
 	if (!valid_real_vector3d_axes2(&biped->object.forward, &biped->object.up))
@@ -1938,6 +1945,20 @@ static boolean biped_jump(
 	return jumped;
 }
 
+#ifdef HALO_DC_PROBE_N150
+/* port: PROBE (phase N150): biped_update_dead's time and calls, inclusive (dc_bench.c's hitch, slot 23) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void biped_update_dead_untimed(long biped_index, struct unit_animation_update_data *animation);
+static void biped_update_dead(long biped_index, struct unit_animation_update_data *animation)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(23);
+
+	biped_update_dead_untimed(biped_index, animation);
+	halo_dc_probe_part_end(23, probe_t);
+}
+#define biped_update_dead biped_update_dead_untimed
+#endif
 static void biped_update_dead(
 	long biped_index,
 	struct unit_animation_update_data *animation)
@@ -1980,6 +2001,9 @@ static void biped_update_dead(
 
 	return;
 }
+#ifdef HALO_DC_PROBE_N150
+#undef biped_update_dead
+#endif
 
 static void biped_make_footstep(
 	long biped_index,

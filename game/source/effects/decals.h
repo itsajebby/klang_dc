@@ -53,6 +53,13 @@ void decal_new_from_collision(
 	boolean permanent,
 	short forced_sequence_index,
 	struct decal_editor_geometry *editor_geometry);
+#if defined(HALO_DC_IMPACT_DECALS_CUT) || defined(HALO_DC_PROBE_SW1)
+/* port: phase BH: a decal definition's type (decal_type), for effects.c */
+short decal_definition_type_get(long decal_definition_index);
+/* port: phase BH: its shader's framebuffer blend function (0 alpha blend, 1 multiply, 2 double multiply, ...) */
+short decal_definition_blend_get(long decal_definition_index);
+#endif
+
 void decal_new(
 	long decal_definition_index,
 	real_point3d const *origin,

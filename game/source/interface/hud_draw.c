@@ -388,6 +388,35 @@ static void hud_calculate_bitmap_bounds(
 	real_rectangle2d const *clip,
 	real_rectangle2d *bounds,
 	boolean is_interface_bitmap);
+#ifdef HALO_DC_NATIVE_HUD
+/* port: (dreamcast/src/dc_native_hud.c) */
+boolean dc_native_hud_draw(void const *meter_parameters, struct bitmap_data const *bitmap, point2d const *point,
+	real_rectangle2d const *clip, real_rectangle2d const *bounds, real_vector2d const *xy_scale, real theta,
+	pixel32 color, real reticle_scale);
+boolean dc_native_hud_replay(void const *element, unsigned long key);
+void dc_native_hud_record_end(void);
+void dc_native_hud_flush(void);
+
+/* port: an element's inputs, for dc_native_hud_replay: what it draws is the
+same while they are */
+static unsigned long native_key(
+	unsigned long key,
+	unsigned long value)
+{
+	return (key ^ value) * 16777619UL;
+}
+
+static unsigned long native_key_real(
+	unsigned long key,
+	real value)
+{
+	union { real r; unsigned long u; } bits;
+
+	bits.r = value;
+	return native_key(key, bits.u);
+}
+#endif
+
 static void hud_draw_bitmap_internal(
 	void *meter_parameters,
 	struct bitmap_data const *bitmap,
@@ -627,6 +656,10 @@ static void hud_draw_multitexture_overlay(
 
 	csmemset(stack_buffer, 0x62, sizeof(stack_buffer));
 
+#ifdef HALO_DC_NATIVE_HUD
+	/* port: the game draws it itself, over the native HUD's quads so far */
+	dc_native_hud_flush();
+#endif
 	sin_theta = (real)sin(theta);
 	texture_offset[0].x = overlay->map_offset[0].i;
 	texture_offset[0].y = overlay->map_offset[0].j;
@@ -1134,6 +1167,7 @@ pixel32 get_flash_color(
 
 	csmemset(stack_buffer, 0x62, sizeof(stack_buffer));
 
+	HUD_TIME_READ(); /* port: (phase NH-W: a capture that read the game's time is not kept) */
 	flash_phase = (real)fmod(
 		(game_time_get() - reference_value) * (1.0f / TICKS_PER_SECOND),
 		hud_color->flash_period);
@@ -1239,6 +1273,10 @@ void hud_draw_weapon_overlays(
 
 	csmemset(stack_buffer, 0x62, sizeof(stack_buffer));
 
+#ifdef HALO_DC_NATIVE_HUD
+	if (dc_native_hud_suppressed()) /* port: (a replayed panel's: hud_draw.h) */
+		return;
+#endif
 	for (item_index = 0; item_index < overlays->items.count; item_index++)
 	{
 		struct weapon_hud_overlay_item const *item = TAG_BLOCK_GET_ELEMENT(
@@ -1291,6 +1329,7 @@ void hud_draw_weapon_overlays(
 				item->frame_rate > 0 &&
 				sequence && sequence->sprites.count > 0)
 			{
+				HUD_TIME_READ(); /* port: (phase NH-W) */
 				frame_index = (short)(((game_time_get() - reference_time) /
 					item->frame_rate / TICKS_PER_SECOND) % sequence->sprites.count);
 			}
@@ -1310,10 +1349,7 @@ void hud_draw_weapon_overlays(
 					&bitmap,
 					&clip);
 
-				if (bitmap && _texture_cache_bitmap_get_hardware_format(
-					(struct bitmap_data *)bitmap,
-					FALSE,
-					TRUE))
+				if (bitmap && hud_bitmap_resident(bitmap)) /* port: (hud_draw.h) */
 				{
 					hud_draw_bitmap_with_meter(
 						NULL,
@@ -1439,13 +1475,34 @@ void hud_draw_static_element(
 
 	csmemset(stack_buffer, 0x62, sizeof(stack_buffer));
 
+#ifdef HALO_DC_NATIVE_HUD
+	/* port: its quads as last drawn from the same colour and flags, kept by
+	the native HUD (dreamcast/src/dc_native_hud.c); not with overlays, which
+	the game draws itself */
+	if (dc_native_hud_suppressed()) /* port: (a replayed panel's: hud_draw.h) */
+		return;
+	if (!static_element->multitexture_overlays.count)
+	{
+		pixel32 native_color =
+			TEST_FLAG(draw_flags, _hud_draw_disabled_bit) ? static_element->colors.disabled_color :
+			TEST_FLAG(draw_flags, _hud_draw_flashing_bit) ?
+				get_flash_color(&static_element->colors, flash_reference_time) :
+			static_element->colors.color;
+		unsigned long key = native_key(native_key(native_key(2166136261UL, native_color), (unsigned short)draw_flags),
+			(unsigned long)absolute_placement);
+
+		if (dc_native_hud_replay(static_element, key))
+			return;
+	}
+#endif
+
 	bitmap_group = bitmap_group_get(
 		verify_tag_reference(&static_element->interface_bitmap));
 	bitmap = bitmap_group_get_bitmap_from_sequence(
 		static_element->interface_bitmap.index,
 		static_element->sequence_index,
 		0);
-	if (_texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE))
+	if (hud_bitmap_resident(bitmap)) /* port: (hud_draw.h) */
 	{
 		real_rectangle2d const *clip = get_sprite_clip_rect(
 			verify_tag_reference(&static_element->interface_bitmap),
@@ -1540,6 +1597,9 @@ void hud_draw_static_element(
 		}
 	}
 
+#ifdef HALO_DC_NATIVE_HUD
+	dc_native_hud_record_end(); /* port: (above) */
+#endif
 	match_assert_stack_frame("c:\\halo\\SOURCE\\interface\\hud_draw.c", 685);
 
 	return;
@@ -1563,6 +1623,13 @@ static void hud_draw_bitmap_internal(
 	struct dynamic_screen_vertex vertices[4];
 	struct rasterizer_dynamic_screen_geometry_parameters parameters;
 	short vertex_index;
+
+#ifdef HALO_DC_NATIVE_HUD
+	/* port: drawn from the native HUD's atlas (on unless build.py --no-native-hud,
+	dreamcast/src/dc_native_hud.c); a bitmap not in it, as before */
+	if (dc_native_hud_draw(meter_parameters, bitmap, point, clip, bounds, xy_scale, theta, color, reticle_scale))
+		return;
+#endif
 
 	csmemset(stack_buffer, 0x62, sizeof(stack_buffer));
 
@@ -1877,13 +1944,29 @@ void hud_draw_meter(
 
 	csmemset(stack_buffer, 0x62, sizeof(stack_buffer));
 
+#ifdef HALO_DC_NATIVE_HUD
+	/* port: its quads as last drawn from the same values, kept by the native
+	HUD (dreamcast/src/dc_native_hud.c) */
+	if (dc_native_hud_suppressed()) /* port: (a replayed panel's: hud_draw.h) */
+		return;
+	{
+		unsigned long key = native_key(native_key(native_key(2166136261UL, min_value), max_value),
+			(unsigned short)draw_flags);
+
+		key = native_key(native_key_real(native_key_real(key, reference_time), reference_value),
+			(unsigned long)absolute_placement);
+		if (dc_native_hud_replay(meter, key))
+			return;
+	}
+#endif
+
 	bitmap_group = bitmap_group_get(
 		verify_tag_reference(&meter->meter_bitmap));
 	bitmap = bitmap_group_get_bitmap_from_sequence(
 		meter->meter_bitmap.index,
 		meter->sequence_index,
 		0);
-	if (_texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE))
+	if (hud_bitmap_resident(bitmap)) /* port: (hud_draw.h) */
 	{
 		real_rectangle2d const *clip = get_sprite_clip_rect(
 			verify_tag_reference(&meter->meter_bitmap),
@@ -1977,6 +2060,9 @@ void hud_draw_meter(
 			FALSE);
 	}
 
+#ifdef HALO_DC_NATIVE_HUD
+	dc_native_hud_record_end(); /* port: (above) */
+#endif
 	match_assert_stack_frame("c:\\halo\\SOURCE\\interface\\hud_draw.c", 428);
 
 	return;
@@ -1997,6 +2083,30 @@ void hud_draw_numbers(
 	long hud_number_index;
 
 	csmemset(stack_buffer, 0x62, sizeof(stack_buffer));
+
+#ifdef HALO_DC_NATIVE_HUD
+	/* port: its quads as last drawn from the same value and colour, kept by
+	the native HUD (dreamcast/src/dc_native_hud.c) */
+	if (dc_native_hud_suppressed()) /* port: (a replayed panel's: hud_draw.h) */
+		return;
+	{
+		pixel32 native_color =
+			TEST_FLAG(draw_flags, _hud_draw_disabled_bit) ? numbers->colors.disabled_color :
+			TEST_FLAG(draw_flags, _hud_draw_flashing_bit) ? get_flash_color(&numbers->colors, flash_reference_time) :
+			numbers->colors.color;
+		unsigned long key = native_key(native_key(native_key(2166136261UL, (unsigned short)value),
+			(unsigned short)decimal_value), (unsigned short)draw_flags);
+
+		key = native_key(native_key(native_key_real(key, override_scale), native_color),
+			(unsigned long)absolute_placement);
+		/* port: (phase NAV) the number's place: a number whose offset moves (the nav point's readout, the
+		timer's three fields drawn from one element) is not replayed at the place it was made */
+		key = native_key(native_key(key, (unsigned short)numbers->placement.offset.x),
+			(unsigned short)numbers->placement.offset.y);
+		if (dc_native_hud_replay(numbers, key))
+			return;
+	}
+#endif
 
 	hud_number_index = interface_get_tag_index(_interface_hud_digits);
 	if (hud_number_index != NONE)
@@ -2048,7 +2158,7 @@ void hud_draw_numbers(
 			}
 		}
 
-		if (_texture_cache_bitmap_get_hardware_format(source_bitmap, FALSE, TRUE))
+		if (hud_bitmap_resident(source_bitmap)) /* port: (hud_draw.h) */
 		{
 			boolean negative = value < 0;
 			real digit_count = (real)(numbers->digits +
@@ -2329,6 +2439,9 @@ void hud_draw_numbers(
 		}
 	}
 
+#ifdef HALO_DC_NATIVE_HUD
+	dc_native_hud_record_end(); /* port: (above) */
+#endif
 	match_assert_stack_frame("c:\\halo\\SOURCE\\interface\\hud_draw.c", 602);
 
 	return;

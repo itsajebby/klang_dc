@@ -213,6 +213,10 @@ symbols in this file:
 /* ---------- headers */
 
 #include "effects/decals.h"
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+#include "dc_bench.h" /* PROBE (phase N166's kinds) */
+#endif
+#include "game/players.h" /* port: local_player_count (--decals-shared-life) */
 #include "cseries/cseries.h"
 #include "math/real_math.h"
 #include "physics/collision_bsp_definitions.h"
@@ -225,6 +229,10 @@ symbols in this file:
 #include "rasterizer/rasterizer.h"
 #include "structures/structures.h"
 #include "objects/objects.h"
+#ifdef HALO_DC_PROBE_DBP
+#include <stdio.h>
+#include <math.h>
+#endif
 #include "scenario/scenario.h"
 #include "physics/collisions.h"
 #include "physics/collision_usage.h"
@@ -244,7 +252,7 @@ symbols in this file:
 enum
 {
 	NUMBER_OF_DECAL_LAYERS = 5,
-	MAXIMUM_DECALS_PER_MAP = 2048,
+	MAXIMUM_DECALS_PER_MAP = HALO_PORT_MAXIMUM_DECALS, /* port: (halo_port_capacity.h; 2048 outside the campaign's pools, phase CM2) */
 	MAXIMUM_DECAL_VERTICES = 1024,
 	MAXIMUM_DECAL_SURFACE_QUEUE_SIZE = 1024
 };
@@ -252,7 +260,8 @@ enum
 enum
 {
 	_decal_locked_bit,
-	_decal_permanent_bit
+	_decal_permanent_bit,
+	_decal_impact_bit /* port: (phase BH's probe) made by an impact: dc_decals.c reads it (DC_DECAL_IMPACT_FLAG, 4) */
 };
 
 enum
@@ -415,8 +424,29 @@ struct decal_globals
 	long permanent_count;
 };
 
+/* port: phase N42 (build.py --native-decals): the retained list's drawn order
+(dc_decals.c) is made again for a cluster's layer when its list changes */
+#if defined(HALO_DC_NATIVE_DECALS) || defined(HALO_DC_NATIVE_DECALS_AB) || defined(HALO_DC_NATIVE_DECALS_CHECK)
+void dc_decals_changed(int cluster, int layer);
+void dc_decals_all_changed(void);
+void rasterizer_decal_record(long decal_index, void const *vertices);
+#define decals_record(decal_index, vertices) rasterizer_decal_record((decal_index), (vertices))
+#define decals_list_changed(cluster_index, layer) dc_decals_changed((cluster_index), (layer))
+#define decals_all_changed() dc_decals_all_changed()
+#else
+#define decals_record(decal_index, vertices) ((void)0)
+#define decals_list_changed(cluster_index, layer) ((void)0)
+#define decals_all_changed() ((void)0)
+#endif
+
 /* ---------- prototypes */
 
+#ifdef HALO_DC_PROBE_BH
+long halo_dc_bh_effect = NONE; /* the effect that makes the next decal (effects.c) */
+#endif
+#ifdef HALO_DC_PROBE_SW1
+boolean decal_new_impact = FALSE; /* set by effects.c around decal_new for a decal an impact makes (BH's probe) */
+#endif
 static void decal_check(
 	long decal_index,
 	boolean layer_check);
@@ -491,6 +521,13 @@ struct decal_wrap_parameters const decal_wrap_parameters[NUMBER_OF_DECAL_TYPES] 
 /* SECONDS_PER_TICK: name from the 2003 PC demo PDB and the HCEX PDB (decals file static const float) */
 static real const SECONDS_PER_TICK = 1.0f / TICKS_PER_SECOND;
 boolean debug_decals;
+#ifdef HALO_DC_DECALS_CAP
+/* port: phase DH's DCAP (below): the live unfaded game decals, oldest first */
+enum { DECAL_CAP_RING = HALO_DC_DECALS_CAP + 1 };
+static long decal_cap_ring[DECAL_CAP_RING];
+static long decal_cap_count = 0;
+static void decal_cap_born(long decal_index);
+#endif
 
 /* ---------- public code */
 
@@ -531,6 +568,10 @@ void decals_initialize_for_new_map(
 	decal_globals->first_disconnected_decal_index = NONE;
 	decal_globals->locked_count = 0;
 	decal_globals->permanent_count = 0;
+#ifdef HALO_DC_DECALS_CAP
+	decal_cap_count = 0;
+#endif
+	decals_all_changed();
 
 	data_make_valid(global_decal_data);
 	rasterizer_decals_initialize_for_new_map();
@@ -621,6 +662,20 @@ void decals_unlock(
 
 	return;
 }
+
+#if defined(HALO_DC_IMPACT_DECALS_CUT) || defined(HALO_DC_PROBE_SW1)
+short decal_definition_type_get(
+	long decal_definition_index)
+{
+	return decal_definition_get(decal_definition_index)->type;
+}
+
+short decal_definition_blend_get(
+	long decal_definition_index)
+{
+	return decal_definition_get(decal_definition_index)->shader.framebuffer_blend_function;
+}
+#endif
 
 long decal_get_first_decal_index(
 	short cluster_index,
@@ -840,10 +895,10 @@ pixel32 real_a_rgb_color_to_pixel32(
 			color->blue));
 
 	result = (pixel32)(
-		((long)__builtin_rint((double)color->blue * scale) & 0xff) |
-		(((long)__builtin_rint((double)color->green * scale) & 0xff) << 8) |
-		(((long)__builtin_rint((double)color->red * scale) & 0xff) << 16) |
-		((long)__builtin_rint((double)alpha * scale) << 24));
+		(HALO_RINT_PRODUCT(color->blue, scale) & 0xff) |
+		((HALO_RINT_PRODUCT(color->green, scale) & 0xff) << 8) |
+		((HALO_RINT_PRODUCT(color->red, scale) & 0xff) << 16) |
+		(HALO_RINT_PRODUCT(alpha, scale) << 24));
 
 	return result;
 }
@@ -945,6 +1000,8 @@ void decal_delete(
 			decal_index);
 		decal_delete_permanent_reported= TRUE;
 	}
+
+	decals_list_changed(decal->cluster_index, decal->layer);
 
 	if (decal->next_decal_index!=NONE)
 	{
@@ -1078,6 +1135,20 @@ static void decal_projection_create(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): decal_clip_to_surface's time, inclusive (dc_bench.c's hitch, slot 10) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void decal_clip_to_surface_untimed(struct decal_geometry *geometry, struct decal_projection const *projection, long surface_index, boolean update_surface_queue, real radius, short type, long *surface_queue, short *surface_queue_write_index, long *deviant_surface_list, short *deviant_surface_count);
+static void decal_clip_to_surface(struct decal_geometry *geometry, struct decal_projection const *projection, long surface_index, boolean update_surface_queue, real radius, short type, long *surface_queue, short *surface_queue_write_index, long *deviant_surface_list, short *deviant_surface_count)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(10);
+
+	decal_clip_to_surface_untimed(geometry, projection, surface_index, update_surface_queue, radius, type, surface_queue, surface_queue_write_index, deviant_surface_list, deviant_surface_count);
+	halo_dc_probe_part_end(10, probe_t);
+}
+#define decal_clip_to_surface decal_clip_to_surface_untimed
+#endif
 static void decal_clip_to_surface(
 	struct decal_geometry *geometry,
 	struct decal_projection const *projection,
@@ -1431,11 +1502,15 @@ static void decal_clip_to_surface(
 
 	return;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef decal_clip_to_surface
+#endif
 
 void decals_disconnect_from_structure_bsp(
 	void)
 {
 	match_assert("c:\\halo\\SOURCE\\effects\\decals.c", 713, global_decal_data);
+	decals_all_changed();
 
 	if (global_decal_data->valid)
 	{
@@ -1495,6 +1570,7 @@ void decals_reconnect_to_structure_bsp(
 	void)
 {
 	match_assert("c:\\halo\\SOURCE\\effects\\decals.c", 633, global_decal_data);
+	decals_all_changed();
 
 	if (global_decal_data->valid)
 	{
@@ -1556,6 +1632,30 @@ void decals_reconnect_to_structure_bsp(
 	return;
 }
 
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N166)
+/* port: PROBE (phase WH; phase N166's kinds too): decal_new_from_collision's time, inclusive (dc_bench.c's hitch, slot 6) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void decal_new_from_collision_untimed(long decal_definition_index, struct collision_result const *collision, real_vector3d const *velocity, real radius_modifier, boolean permanent, short forced_sequence_index, struct decal_editor_geometry *editor_geometry);
+void decal_new_from_collision(long decal_definition_index, struct collision_result const *collision, real_vector3d const *velocity, real radius_modifier, boolean permanent, short forced_sequence_index, struct decal_editor_geometry *editor_geometry)
+{
+#ifdef HALO_DC_PROBE_N166
+	int n166_kind = dc_kind_enter_tag(DC_KIND_P_DECAL_BIRTH, decal_definition_index);
+#endif
+#ifdef HALO_DC_PROBE_HITCH
+	unsigned long long probe_t = halo_dc_probe_part_begin(6);
+#endif
+
+	decal_new_from_collision_untimed(decal_definition_index, collision, velocity, radius_modifier, permanent, forced_sequence_index, editor_geometry);
+#ifdef HALO_DC_PROBE_HITCH
+	halo_dc_probe_part_end(6, probe_t);
+#endif
+#ifdef HALO_DC_PROBE_N166
+	dc_kind_leave(n166_kind);
+#endif
+}
+#define decal_new_from_collision decal_new_from_collision_untimed
+#endif
 void decal_new_from_collision(
 	long decal_definition_index,
 	struct collision_result const *collision,
@@ -2223,6 +2323,11 @@ void decal_new_from_collision(
 									quad_index==decal_quad_count);
 							}
 
+							decals_record(decal_index, quads);
+#ifdef HALO_DC_DECALS_CAP
+							if (!permanent)
+								decal_cap_born(decal_index);
+#endif
 							rasterizer_decal_vertices_unlock();
 							reuse_previous_geometry = TEST_FLAG(
 								definition->flags,
@@ -2269,7 +2374,70 @@ void decal_new_from_collision(
 
 	return;
 }
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N166)
+#undef decal_new_from_collision
+#endif
 
+#ifdef HALO_DC_DECAL_BODY_CLEAR
+/* port: (phase DBP, the project plan D220; build.py --no-decal-body-clear bisects) a decal whose spot on the map is within a
+body width of a live biped (its bounding sphere and 0.3) and above its feet is not made. A miss that grazes a body
+lands on the surface just behind it (Blood Gulch's 2-view fight: bullet holes 0.12-0.42 above the feet, 0.3-0.7 from
+the centre), and so does a hit's spatter: seen from the shooter it sits on the body, and from the player shot at it
+is beside their eye, which the first person's own body does not hide (the user, 2026-11-26: "bullet holes should not
+show on player models, just the map"). The blood under a body's feet, on the ground it stands on, is made as before */
+#define DECAL_BODY_CLEARANCE 0.3f
+#define DECAL_BODY_FEET 0.05f
+static boolean decal_body_clear_refuses(
+	real_point3d const *point)
+{
+	struct object_iterator iterator;
+	struct object_datum const *object;
+
+	object_iterator_new(&iterator, _object_mask_biped, 0);
+	while ((object = (struct object_datum const *)object_iterator_next(&iterator)) != NULL)
+	{
+		if (!TEST_FLAG(object->object.damage_flags, _object_dead_bit) &&
+			point->z > object->object.position.z + DECAL_BODY_FEET &&
+			point_in_sphere(point, &object->object.bounding_sphere_center,
+				object->object.bounding_sphere_radius + DECAL_BODY_CLEARANCE))
+		{
+#ifdef HALO_DC_PROBE_DBP
+			static unsigned long refused;
+
+			printf("halo: dbp: refused %lu at %.2f %.2f %.2f, %.2f above the feet\n", ++refused, point->x, point->y,
+				point->z, point->z - object->object.position.z);
+#endif
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+#endif
+
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N166)
+/* port: PROBE (phase WH; phase N166's kinds too): decal_new's time, inclusive (dc_bench.c's hitch, slot 5) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void decal_new_untimed(long decal_definition_index, real_point3d const *origin, real_vector3d const *velocity, real radius_modifier, boolean permanent, short forced_sequence_index, struct decal_editor_geometry *editor_geometry);
+void decal_new(long decal_definition_index, real_point3d const *origin, real_vector3d const *velocity, real radius_modifier, boolean permanent, short forced_sequence_index, struct decal_editor_geometry *editor_geometry)
+{
+#ifdef HALO_DC_PROBE_N166
+	int n166_kind = dc_kind_enter_tag(DC_KIND_P_DECAL_BIRTH, decal_definition_index);
+#endif
+#ifdef HALO_DC_PROBE_HITCH
+	unsigned long long probe_t = halo_dc_probe_part_begin(5);
+#endif
+
+	decal_new_untimed(decal_definition_index, origin, velocity, radius_modifier, permanent, forced_sequence_index, editor_geometry);
+#ifdef HALO_DC_PROBE_HITCH
+	halo_dc_probe_part_end(5, probe_t);
+#endif
+#ifdef HALO_DC_PROBE_N166
+	dc_kind_leave(n166_kind);
+#endif
+}
+#define decal_new decal_new_untimed
+#endif
 void decal_new(
 	long decal_definition_index,
 	real_point3d const *origin,
@@ -2279,10 +2447,96 @@ void decal_new(
 	short forced_sequence_index,
 	struct decal_editor_geometry *editor_geometry)
 {
+#ifdef HALO_DC_FIGHT_SKIP
+	/* port: PROBE (build.py --fight-skip, phase N40): the fight's decals
+	left out, to size them (dc_game_test.c) */
+	{
+		extern int halo_dc_fight_skip_tag(long definition_index, int decal);
+
+		if (halo_dc_fight_skip_tag(decal_definition_index, TRUE))
+			return;
+	}
+#endif
+#ifdef HALO_DC_PROBE_BH
+	/* port: PROBE (phase BH step 1, never a play build): decal_new's calls by definition (name, type, flags, chain), printed
+	every 300 game ticks with the tick and the window count */
+	{
+		static struct { long definition; unsigned long calls, permanent; } bh_seen[48];
+		static int bh_count;
+		static unsigned long bh_calls;
+		static long bh_tick;
+		int bh_i;
+
+		for (bh_i = 0; bh_i < bh_count && bh_seen[bh_i].definition != decal_definition_index; bh_i++)
+			;
+		if (bh_i == bh_count && bh_count < 48)
+			bh_seen[bh_count++].definition = decal_definition_index;
+		if (bh_i < 48)
+		{
+			bh_seen[bh_i].calls++;
+			bh_seen[bh_i].permanent += permanent ? 1 : 0;
+		}
+		{
+			static int bh_said;
+
+			if (bh_said < 400 && !permanent)
+			{
+				struct object_iterator iterator;
+				struct object_datum const *object;
+				real best = 1000.0f;
+				int dead = 0;
+
+				bh_said++;
+				object_iterator_new(&iterator, _object_mask_biped, 0);
+				while ((object = (struct object_datum const *)object_iterator_next(&iterator)) != NULL)
+				{
+					real_point3d const *c = &object->object.bounding_sphere_center;
+					real dx = origin->x - c->x, dy = origin->y - c->y, dz = origin->z - c->z;
+					real d = sqrtf(dx * dx + dy * dy + dz * dz) - object->object.bounding_sphere_radius;
+
+					if (d < best)
+					{
+						best = d;
+						dead = TEST_FLAG(object->object.damage_flags, _object_dead_bit) ? 1 : 0;
+					}
+				}
+				printf("halo: bh: call %d effect %s decal %s origin-to-nearest-biped-sphere %.2f dead %d vel %.2f %.2f %.2f\n", bh_said,
+					halo_dc_bh_effect != NONE ? tag_get_name(halo_dc_bh_effect) : "-", tag_get_name(decal_definition_index), best, dead,
+					velocity->i, velocity->j, velocity->k);
+			}
+			halo_dc_bh_effect = NONE;
+		}
+		bh_calls++;
+		if (game_time_get() / 300 != bh_tick)
+		{
+			bh_tick = (long)(game_time_get() / 300);
+			printf("halo: bh: tick %ld windows %d calls %lu\n", (long)game_time_get(), (int)local_player_count(), bh_calls);
+			for (bh_i = 0; bh_i < bh_count; bh_i++)
+			{
+				struct decal_definition *d = decal_definition_get(bh_seen[bh_i].definition);
+
+				printf("halo: bh:   %-56s type %d flags %04x layer %d calls %lu permanent %lu radius %.3f-%.3f life %.0f decay %.0f next %s\n",
+					tag_get_name(bh_seen[bh_i].definition), (int)d->type, (unsigned)d->flags, (int)d->layer, bh_seen[bh_i].calls,
+					bh_seen[bh_i].permanent, d->radius_lower_bound, d->radius_upper_bound, d->lifetime_lower_bound,
+					d->decay_time_lower_bound,
+					d->next_decal_in_chain.index != NONE ? tag_get_name(d->next_decal_in_chain.index) : "-");
+				printf("halo: bh:     colour %.2f %.2f %.2f - %.2f %.2f %.2f intensity %.2f-%.2f anim %d %d dflags %04x shader type %d blend %d sflags %04x map %s\n",
+					d->color_lower_bound.red, d->color_lower_bound.green, d->color_lower_bound.blue,
+					d->color_upper_bound.red, d->color_upper_bound.green, d->color_upper_bound.blue,
+					d->intensity_lower_bound, d->intensity_upper_bound, (int)d->animation_loop_frame_index, (int)d->animation_speed,
+					(unsigned)d->flags, (int)d->shader.type, (int)d->shader.framebuffer_blend_function, (unsigned)d->shader.flags,
+					d->shader.map.index != NONE ? tag_get_name(d->shader.map.index) : "-");
+			}
+		}
+	}
+#endif
 	if (decals_enabled)
 	{
 		unsigned long *local_random_seed_address= get_global_local_random_seed_address();
 		unsigned long local_random_seed= 0;
+#if defined(HALO_DC_DECAL_SEED_KEEP) || defined(HALO_DC_PROBE_SW1)
+		unsigned long local_random_entry= *local_random_seed_address;
+#endif
 		struct collision_result collision;
 
 		if (permanent)
@@ -2321,7 +2575,34 @@ void decal_new(
 			{
 				struct decal_definition *definition= decal_definition_get(decal_definition_index);
 
-				if (!TEST_FLAG(definition->flags, _decal_definition_water_effect_bit))
+#ifdef HALO_DC_PROBE_DBP
+				{
+					static int said;
+					struct object_iterator iterator;
+					struct object_datum *object;
+
+					object_iterator_new(&iterator, _object_mask_biped, 0);
+					while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+					{
+						real_point3d const *c = &object->object.bounding_sphere_center;
+						real dx = collision.point.x - c->x, dy = collision.point.y - c->y, dz = collision.point.z - c->z;
+						real d = sqrtf(dx * dx + dy * dy + dz * dz);
+
+						if (d < object->object.bounding_sphere_radius + 0.3f && said++ < 300)
+							printf("halo: dbp: tick %ld decal %s at %.2f %.2f %.2f (t %.3f, from %.2f %.2f %.2f) %.2f from a biped's "
+								"centre %.2f %.2f %.2f (radius %.2f, position z %.2f) type %d dead %d\n", (long)game_time_get(), tag_get_name(decal_definition_index),
+								collision.point.x, collision.point.y, collision.point.z, collision.t, origin->x, origin->y,
+								origin->z, d, c->x, c->y, c->z, object->object.bounding_sphere_radius,
+								object->object.position.z, (int)definition->type,
+								(int)TEST_FLAG(object->object.damage_flags, _object_dead_bit));
+					}
+				}
+#endif
+				if (!TEST_FLAG(definition->flags, _decal_definition_water_effect_bit)
+#ifdef HALO_DC_DECAL_BODY_CLEAR
+					&& !decal_body_clear_refuses(&collision.point) /* port: (phase DBP) */
+#endif
+					)
 				{
 					decal_new_from_collision(decal_definition_index, &collision, velocity,
 						radius_modifier, permanent, forced_sequence_index, editor_geometry);
@@ -2339,18 +2620,141 @@ void decal_new(
 
 			*local_random_seed_address= local_random_seed;
 		}
+#if defined(HALO_DC_DECAL_SEED_KEEP) || defined(HALO_DC_PROBE_SW1)
+		/* port: (phase BH, build.py --impact-decals-cut, which turns it on; --decal-seed-keep alone is its picture baseline) the
+		local random seed as it was at the call, whether or not a decal was made: a decal's making draws from it (its rotation,
+		sprite, size, life, whether it is locked), and other code uses the same seed (the fight test's bots, vehicles, animation:
+		a run that makes fewer decals went a different game from tick 2700 on Blood Gulch's fight). The stream is then the
+		same with and without the cut, so the cut changes pixels only where decals are */
+		*local_random_seed_address= local_random_entry;
+#endif
 	}
 
 	return;
 }
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N166)
+#undef decal_new
+#endif
 
 /* ---------- private code */
+
+/* port: phase N42 (build.py --decals-shared-life, off; user, 2026-10-31): a
+decal's life beyond DECAL_SHARED_LIFESPAN is shared by the local players, as the
+particles' is (particles.c: PARTICLE_SHARED_LIFESPAN): 180 s is 45 s with four
+views, 90 with two. Its fade starts that much sooner (the same decay time) */
+#if defined(HALO_DC_DECALS_SHARED_LIFE) || defined(HALO_DC_DECALS_SHARED_LIFE_AB)
+#define DECAL_SHARED_LIFESPAN 0.7f
+#if defined(HALO_DC_DECALS_SHARED_LIFE_AB) || defined(HALO_DC_DECALS_LIFE_SCALE_AB)
+#include "dc_bench.h"
+#endif
+#if defined(HALO_DC_DECALS_SHARED_LIFE_AB)
+#define decals_shared_life() (DC_AB3(DC_AB3_DECALS_SHARED_LIFE) != 0)
+#else
+#define decals_shared_life() TRUE
+#endif
+static real decal_shared_lifetime(
+	real lifetime)
+{
+	if (decals_shared_life() && lifetime > DECAL_SHARED_LIFESPAN)
+	{
+		lifetime = (lifetime - DECAL_SHARED_LIFESPAN) / (real)MAX(local_player_count(), 1) + DECAL_SHARED_LIFESPAN;
+#ifdef HALO_DC_DECALS_LIFE_SCALE
+		/* port: phase DSP (build.py --decals-life-scale S, off; a visual cut): at 2, 3 and 4 views the shared life
+		beyond DECAL_SHARED_LIFESPAN times S (0.33: a bullet hole's 180 s, 45 s at 4 views, 15 s; 90 s at 2 views,
+		30 s). 2 views since 2026-11-13 (the user, after the playtest: "bullet decal fade sooner 2-4 views") */
+		/* (--decals-life-scale-ab: by the A/B window's bit, DC_AB3_DECALS_LIFE_SCALE) */
+#ifdef HALO_DC_DECALS_LIFE_SCALE_AB
+		if (local_player_count() >= 2 && DC_AB3(DC_AB3_DECALS_LIFE_SCALE))
+#else
+		if (local_player_count() >= 2)
+#endif
+			lifetime = (lifetime - DECAL_SHARED_LIFESPAN) * HALO_DC_DECALS_LIFE_SCALE + DECAL_SHARED_LIFESPAN;
+#endif
+	}
+
+	return lifetime;
+}
+#else
+#define decal_shared_lifetime(lifetime) (lifetime)
+#endif
+
+/* port: phase DH's DCAP (build.py --decals-life SECONDS and --decals-cap N, on by default in the multiplayer disc; user,
+2026-11-26: "bullethole decals stack indefinitely and never despawn ... They should despawn much faster or have a cap"; cut
+tier 2; the project plan section 3's decals' row, D218). The life: a game decal (not the map's permanent ones) lives at most
+HALO_DC_DECALS_LIFE seconds at every view count (the shared life above, then this: 180 s at 1 view, 30 at 2, 15 at 4 before),
+its fade as the definition's. The cap: at most HALO_DC_DECALS_CAP live game decals; a new one past it starts the oldest's
+fade (its creation time moved back so that it has its decay time left). A decal in the middle of its fade, or dead, is not
+counted. The birth ring is not game state: it is emptied with each map and its entries are looked up by decal index */
+#ifdef HALO_DC_DECALS_LIFE
+static real decal_capped_lifetime(
+	real lifetime)
+{
+	return (lifetime == 0.0f || lifetime > HALO_DC_DECALS_LIFE) ? HALO_DC_DECALS_LIFE : lifetime;
+}
+/* (the definitions' decay is 20 s for a bullet hole: a 10 s life would fade from birth, at half intensity; the fade of a capped
+life is at most 2 s) */
+#define DECAL_CAPPED_DECAY_SECONDS 2.0f
+#define decal_capped_decay(decay) ((decay) < DECAL_CAPPED_DECAY_SECONDS ? (decay) : DECAL_CAPPED_DECAY_SECONDS)
+#else
+#define decal_capped_lifetime(lifetime) (lifetime)
+#define decal_capped_decay(decay) (decay)
+#endif
+
+#ifdef HALO_DC_DECALS_CAP
+#define DECAL_CAP_FADE_SECONDS 0.5f
+static void decal_cap_fade(
+	struct decal_datum *decal)
+{
+	real lifetime = decal_capped_lifetime(decal_shared_lifetime(decal->lifetime));
+
+	if (lifetime > 0.0f)
+	{
+		real elapsed = (game_time_get() - decal->creation_time) * SECONDS_PER_TICK;
+
+		/* (not one already in its own fade; the forced fade is half a second at most: a definition's decay of 5 s would
+		leave a capped decal drawn for 5 s more) */
+		if (elapsed < lifetime - decal_capped_decay(decal->decay_time))
+		{
+			real decay = decal_capped_decay(decal->decay_time) < DECAL_CAP_FADE_SECONDS ?
+				decal_capped_decay(decal->decay_time) : DECAL_CAP_FADE_SECONDS;
+
+			decal->decay_time = decay;
+			decal->creation_time -= (long)ceil((lifetime - decay - elapsed) / SECONDS_PER_TICK);
+		}
+	}
+}
+
+/* a game decal born: the ring of the live unfaded ones kept (dead ones dropped), the oldest past the cap faded */
+static void decal_cap_born(
+	long decal_index)
+{
+	long kept = 0, k;
+
+	for (k = 0; k < decal_cap_count; k++)
+		if (datum_try_and_get(global_decal_data, decal_cap_ring[k]))
+			decal_cap_ring[kept++] = decal_cap_ring[k];
+	decal_cap_count = kept;
+	decal_cap_ring[decal_cap_count++] = decal_index;
+	if (decal_cap_count > HALO_DC_DECALS_CAP)
+	{
+		struct decal_datum *oldest = datum_try_and_get(global_decal_data, decal_cap_ring[0]);
+
+		if (oldest)
+			decal_cap_fade(oldest);
+		for (k = 1; k < decal_cap_count; k++)
+			decal_cap_ring[k - 1] = decal_cap_ring[k];
+		decal_cap_count--;
+	}
+}
+#endif
 
 static void decal_update(
 	long decal_index)
 {
 	struct decal_datum *decal = DECAL_GET(decal_index);
 	real elapsed = (game_time_get() - decal->creation_time) * SECONDS_PER_TICK;
+	real lifetime = decal_capped_lifetime(decal_shared_lifetime(decal->lifetime));
+	real decay_time = decal_capped_decay(decal->decay_time);
 
 	match_assert("c:\\halo\\SOURCE\\effects\\decals.c", 307, decal->definition_index!=NONE);
 
@@ -2360,15 +2764,15 @@ static void decal_update(
 
 	if (!TEST_FLAG(decal->flags, _decal_permanent_bit))
 	{
-		if (decal->lifetime == 0.0f || elapsed < decal->lifetime)
+		if (lifetime == 0.0f || elapsed < lifetime)
 		{
-			if (decal->lifetime > 0.0f && decal->decay_time > 0.0f)
+			if (lifetime > 0.0f && decay_time > 0.0f)
 			{
-				real f = decal->lifetime - elapsed;
+				real f = lifetime - elapsed;
 
-				if (f < decal->decay_time)
+				if (f < decay_time)
 				{
-					f /= decal->decay_time;
+					f /= decay_time;
 
 					match_assert("c:\\halo\\SOURCE\\effects\\decals.c", 322, f>=0.0f && f<=1.0f);
 
@@ -2447,6 +2851,21 @@ static void decal_reinsert(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): decal_insert's time, inclusive (dc_bench.c's hitch, slot 12) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static long decal_insert_untimed(long cache_index, short cluster_index, short layer, long next_decal_index, boolean permanent);
+static long decal_insert(long cache_index, short cluster_index, short layer, long next_decal_index, boolean permanent)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(12);
+	long probe_r = decal_insert_untimed(cache_index, cluster_index, layer, next_decal_index, permanent);
+
+	halo_dc_probe_part_end(12, probe_t);
+	return probe_r;
+}
+#define decal_insert decal_insert_untimed
+#endif
 static long decal_insert(
 	long cache_index,
 	short cluster_index,
@@ -2522,6 +2941,10 @@ static long decal_insert(
 		{
 			new_decal->flags = 0;
 		}
+#ifdef HALO_DC_PROBE_SW1
+		if (decal_new_impact)
+			new_decal->flags |= FLAG(_decal_impact_bit);
+#endif
 		if (next_decal_index != NONE)
 		{
 			struct decal_datum *next = DECAL_GET(next_decal_index);
@@ -2539,6 +2962,7 @@ static long decal_insert(
 			}
 
 			next->previous_decal_index = decal_index;
+			decals_list_changed(cluster_index, layer);
 			new_decal->previous_decal_index = decal_index;
 			new_decal->next_decal_index = next_decal_index;
 			new_decal->cluster_index = cluster_index;
@@ -2556,6 +2980,9 @@ static long decal_insert(
 
 	return decal_index;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef decal_insert
+#endif
 
 static void decal_set_first_decal_index(
 	short cluster_index,
@@ -2568,6 +2995,7 @@ static void decal_set_first_decal_index(
 		layer>=0 && layer<NUMBER_OF_DECAL_LAYERS);
 
 	decal_globals->first_decal_indices[layer][cluster_index]= decal_index;
+	decals_list_changed(cluster_index, layer);
 
 	return;
 }

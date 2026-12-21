@@ -155,7 +155,9 @@ enum
 
 /* ---------- macros */
 
-#ifdef HALO_RELEASE
+#ifdef HALO_DC_LEAN_ASSERT
+#define cseries_match_assert(file, line, expr) if (!(expr)) { dc_assert_failed(TRUE); system_exit(-1); }
+#elif defined(HALO_RELEASE)
 #define cseries_match_assert(file, line, expr) if (!(expr)) { release_assert_failed(STRINGIFY(expr), MATCH_FILE(file), MATCH_LINE(line), TRUE); }
 #else
 #define cseries_match_assert(file, line, expr) if (!(expr)) { stack_walk(0); error(_error_silent, "EXCEPTION %s in %s,#%d: %s", "halt", MATCH_FILE(file), MATCH_LINE(line), STRINGIFY(expr)); system_exit(-1); }
@@ -423,6 +425,9 @@ void release_assert_failed(
 }
 #endif
 
+#ifdef HALO_DC_LEAN_ASSERT
+#undef display_assert /* (cseries.h's: the direct calls) */
+#endif
 void display_assert(
 	char *information,
 	char *file,
@@ -476,7 +481,12 @@ void *csmemset(
 	cseries_match_assert("c:\\halo\\SOURCE\\cseries\\cseries.c", 279, buffer);
 	cseries_match_assert("c:\\halo\\SOURCE\\cseries\\cseries.c", 280, size>=0 && size<=MAXIMUM_MEMSET_SIZE);
 
+#ifdef HALO_DC_SH4ZAM
+	/* port: EXPERIMENTAL (build.py --sh4zam): SH4ZAM's where it is faster */
+	return halo_dc_sh4zam_memset(buffer, c, size);
+#else
 	return memset(buffer, c, size);
+#endif
 }
 
 char *csstrcat(
@@ -595,8 +605,45 @@ void *csmemcpy(
 	cseries_match_assert("c:\\halo\\SOURCE\\cseries\\cseries.c", 383, destination && source);
 	cseries_match_assert("c:\\halo\\SOURCE\\cseries\\cseries.c", 384, size>=0 && size<MAXIMUM_MEMCPY_MEMMOVE_SIZE);
 	cseries_match_assert("c:\\halo\\SOURCE\\cseries\\cseries.c", 385, (byte *)source+size<=(byte *)destination || (byte *)destination+size<=(byte *)source);
-	
+
+#ifdef HALO_DC_SH4ZAM
+#if defined(HALO_DC_MEMSET_MOVCA) || defined(HALO_DC_MEMSET_MOVCA_AB) || defined(HALO_DC_MEMSET_MOVCA_CHECK)
+	/* port: phase SW3's SW2 (--memset-movca): a copy of 64 to 255 bytes writes whole destination lines by movca.l
+	(dc_sh4zam.c) */
+	{
+		extern int halo_dc_movca_copy(void *destination, const void *source, size_t size);
+
+		if (size >= 64 && size < 256 && halo_dc_movca_copy(destination, source, size))
+			return destination;
+	}
+#endif
+#if defined(HALO_DC_COPIES_SHZ_SMALL) || defined(HALO_DC_SW4_AB)
+	/* port: phase N134's MC (--copies-shz-small): a copy of 64 to 255 bytes by SH4ZAM's where its alignment allows
+	(dc_sh4zam.c); on the console 17% under newlib's at 64 bytes, 36% at 256 */
+	{
+		extern int halo_dc_shz_copy_small(void *destination, const void *source, size_t size);
+
+		if (size >= 64 && size < 256 && halo_dc_shz_copy_small(destination, source, size))
+			return destination;
+	}
+#endif
+#if defined(HALO_DC_SMALL_COPIES) || defined(HALO_DC_N72_AB)
+	/* port: (--small-copies) a copy under SH4ZAM's threshold to newlib's
+	straight, not through its wrapper */
+#ifdef HALO_DC_N72_AB
+	extern unsigned int dc_ab_flags3;
+
+	if ((dc_ab_flags3 & (1u << 1)) && size < 256)
+#else
+	if (size < 256)
+#endif
+		return memcpy(destination, source, size);
+#endif
+	/* port: EXPERIMENTAL (build.py --sh4zam): SH4ZAM's where it is faster */
+	return halo_dc_sh4zam_memcpy(destination, source, size);
+#else
 	return memcpy(destination, source, size);
+#endif
 }
 
 long csstrcasecmp(
@@ -673,3 +720,4 @@ unsigned long string_hash(
 }
 
 /* ---------- private code */
+

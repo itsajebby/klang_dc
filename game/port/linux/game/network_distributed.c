@@ -431,7 +431,11 @@ past its message header */
 struct distributed_batch
 {
 	word size;
-	byte data[DATAGRAM_MAXIMUM_SIZE];
+	/* port: (phase R2, 2026-11-15) word-aligned: a batch's start is a message header, whose game time
+	distributed_batch_flush writes as a 32-bit word. After a word of size alone the data sat 2 bytes off, and the
+	write was misaligned for every even sender, the client's (HOST_SENDER) among them: the SH-4 faults there (strict
+	Flycast, the one program's first joiner) */
+	byte data[DATAGRAM_MAXIMUM_SIZE] __attribute__((aligned(4)));
 };
 
 /* what each message in a batch takes besides its entries: its size, and
@@ -3676,6 +3680,14 @@ static void distributed_write_player_record(
 	long machine_index,
 	char const *names,
 	char const *reason)
+#if defined(HALO_DREAMCAST)
+/* port: the Dreamcast's disc is not writable: no list is kept (LAN M1) */
+{
+	(void)address;
+	(void)machine_index;
+	error(_error_log, "no %s on the Dreamcast: %s not added (%s)", file_name, names, reason);
+}
+#else
 {
 	char discord_id[DISCORD_ID_SIZE] = "";
 	char discord_name[DISCORD_NAME_SIZE] = "";
@@ -3716,6 +3728,7 @@ static void distributed_write_player_record(
 		kept_names, kept_reason);
 	fclose(file);
 }
+#endif
 
 /* (the host) a player dropped for cheating: in CHEATERS_FILE, and banned
 (BANS_FILE) */
@@ -3750,6 +3763,10 @@ boolean network_distributed_banned(
 		distributed_address_text(address, text, sizeof(text));
 	else
 		text[0] = 0;
+	/* port: the Dreamcast's disc has no bans file to read (LAN M1) */
+#if defined(HALO_DREAMCAST)
+	return FALSE;
+#endif
 	file = fopen(BANS_FILE, "r");
 	if (!file)
 		return FALSE;
@@ -3853,6 +3870,17 @@ static void distributed_note_client_clock(
 
 	if (machine_index < 0 || machine_index >= HALO_PORT_MAXIMUM_NETWORK_MACHINES)
 		return;
+	/* port (phase NH): debug.network_speed_check_off, a measurement's switch (off by default): two Flycasts on one
+	Mac, the host's emulated clock running under time, read the joiner at twice its speed and dropped it mid-fight */
+	{
+		extern long config_integer(char const *name);
+		static int check_off = -1;
+
+		if (check_off < 0)
+			check_off = config_integer("debug.network_speed_check_off") != 0;
+		if (check_off)
+			return;
+	}
 	clock = &distributed_client_clocks[machine_index];
 	if (distributed_handling_stream_message && tick - game_time_get() > CLIENT_CLOCK_AHEAD_TICKS)
 		clock->ahead_on_stream = TRUE;

@@ -29,6 +29,12 @@ enum particle_flags
 	NUMBER_OF_PARTICLE_FLAGS,
 };
 
+#if defined(HALO_DC_PARTICLE_QUARTER) || defined(HALO_DC_GT_AB)
+/* port: (phase GT's C, build.py --particle-quarter) a particle a weapon's effect made (the muzzle flash, the own view's and other
+players'): render_particles.c keeps it at D276's rate. Its own bit, past the game's */
+#define PARTICLE_DC_WEAPON_BIT 15
+#endif
+
 enum
 {
 	PARTICLE_TAG = 'part'
@@ -47,6 +53,9 @@ struct new_particle_data
 	boolean attached_to_local_player;
 	boolean dont_draw_first_person;
 	boolean dont_draw_third_person;
+#if defined(HALO_DC_PARTICLE_QUARTER) || defined(HALO_DC_GT_AB)
+	boolean dc_weapon; /* (port: phase GT's C: the effect's object is a weapon) */
+#endif
 	real_point3d position;
 	real_vector3d direction;
 	real_vector3d velocity;

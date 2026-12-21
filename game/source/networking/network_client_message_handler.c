@@ -794,6 +794,13 @@ static boolean network_game_client_handle_message_server_game_advertise(
 		{
 			if (transport_is_nonce(&advertisement, TRANSPORT_NONCE_LENGTH))
 			{
+#if defined(HALO_DC_NETWORK_MP)
+				/* port: the host is where its advertisement came from, not
+				the address it says it has, which a router or Flycast's NAT
+				(192.0.2.2) hides: the network disc joins that (LAN M1) */
+				if (source_address && source_address->address.long_words[0])
+					advertisement.xnaddr.ina.s_addr = __builtin_bswap32(source_address->address.long_words[0]);
+#endif
 				network_game_client_new_advertised_game(client, &advertisement);
 			}
 		}

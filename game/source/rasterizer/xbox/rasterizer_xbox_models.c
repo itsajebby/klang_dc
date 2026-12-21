@@ -1596,6 +1596,98 @@ void rasterizer_model_draw_environment_shader(
 	return;
 }
 
+#ifdef HALO_DC_FLARE_NATIVE_ANY
+/* port: (phase FN, build.py --flare-native) whether a model's modifier pass is drawn at all, by
+rasterizer_model_modifier_submit's test below (a plasma's intensity source not nought), for the native path's own
+pass (dc_xbox_native.c flare_native_part) */
+boolean rasterizer_model_modifier_wanted(
+	struct shader *modifier_shader,
+	real const *values)
+{
+	struct shader_transparent_plasma_definition const *plasma;
+	short intensity_exponent_source = NONE;
+
+	if (modifier_shader->base.type == _shader_type_transparent_plasma)
+	{
+		plasma = (struct shader_transparent_plasma_definition const *)
+			shader_get_and_verify_type(modifier_shader, _shader_type_transparent_plasma);
+		intensity_exponent_source = plasma->intensity_exponent_source;
+	}
+	return intensity_exponent_source < 1 || intensity_exponent_source > NUMBER_OF_SHADER_ANIMATION_FUNCTIONS ||
+		!values || values[intensity_exponent_source - 1] != 0.0f;
+}
+#endif
+
+#ifdef HALO_DREAMCAST
+/* port: a model the native path draws (dreamcast/src/dc_xbox_native.c) has
+its modifier shader's pass over each part submitted here, as
+_rasterizer_model_draw submits it (the model's Xbox state made first:
+dc_native_model_xbox_begin) */
+void rasterizer_model_modifier_submit(
+	short shader_permutation_index,
+	struct triangle_buffer const *triangle_buffer,
+	long dynamic_triangle_buffer_index,
+	long triangle_count,
+	struct vertex_buffer const *vertex_buffer,
+	long dynamic_vertex_buffer_index)
+{
+	struct shader_transparent_plasma_definition const *plasma;
+	short intensity_exponent_source;
+	struct transparent_geometry_group *group;
+
+	if (!local_parameters)
+		return;
+	if (local_parameters->effect.modifier_shader)
+	{
+		intensity_exponent_source = NONE;
+
+		if (local_parameters->effect.modifier_shader->base.type ==
+			_shader_type_transparent_plasma)
+		{
+			plasma = (struct shader_transparent_plasma_definition const *)
+				shader_get_and_verify_type(
+					local_parameters->effect.modifier_shader,
+					_shader_type_transparent_plasma);
+			intensity_exponent_source = plasma->intensity_exponent_source;
+		}
+
+		if (intensity_exponent_source < 1 ||
+			intensity_exponent_source >
+				NUMBER_OF_SHADER_ANIMATION_FUNCTIONS ||
+			!local_parameters->effect.modifier_animation.values ||
+			local_parameters->effect.modifier_animation.values[
+				intensity_exponent_source-1] != 0.0f)
+		{
+			group = _rasterizer_model_transparent_geometry_submit(
+				local_parameters->effect.modifier_shader,
+				shader_permutation_index,
+				triangle_buffer,
+				dynamic_triangle_buffer_index,
+				triangle_count,
+				vertex_buffer,
+				dynamic_vertex_buffer_index,
+				&local_parameters->centroid,
+				NULL);
+
+			if (group)
+			{
+				group->animation = rasterizer_memory_alloc(
+					&local_parameters->effect.modifier_animation,
+					sizeof(struct render_animation));
+#ifdef HALO_DC_PROBE_FN_TELL
+				{
+					static unsigned long told; /* (PROBE, phase FN: a flare part still submitted by the native path) */
+
+					if (!(told++ & 255))
+						printf("halo: flare old native-submit: %lu parts\n", told);
+				}
+#endif
+			}
+		}
+	}
+}
+#endif
+
 void _rasterizer_model_draw(
 	struct shader *shader,
 	short shader_permutation_index,
@@ -1682,6 +1774,14 @@ void _rasterizer_model_draw(
 					group->animation = rasterizer_memory_alloc(
 						&local_parameters->effect.modifier_animation,
 						sizeof(struct render_animation));
+#ifdef HALO_DC_PROBE_FN_TELL
+					{
+						static unsigned long told; /* (PROBE, phase FN: a flare part submitted by the device's model draw) */
+
+						if (!(told++ & 255))
+							printf("halo: flare old device-draw: %lu parts\n", told);
+					}
+#endif
 				}
 			}
 		}
@@ -2624,6 +2724,15 @@ struct transparent_geometry_group *_rasterizer_model_transparent_geometry_submit
 					group->active_camouflage_transparent_source_object_index = 0;
 				}
 				group->cortana_hack = rasterizer_model_cortana_hack;
+#ifdef HALO_DC_SMALL_GLASS_PASS
+				/* port: (phase SGP, --small-glass-pass) the object's size in this view, noted at the submit: the group draws
+				later, in the transparent list (render_objects.c sets halo_dc_small_glass) */
+				{
+					extern int halo_dc_small_glass;
+
+					group->pad9E[0] = (byte)halo_dc_small_glass;
+				}
+#endif
 
 				if (TEST_FLAG(
 						geometry_flags,
@@ -2706,3 +2815,37 @@ struct transparent_geometry_group *_rasterizer_model_transparent_geometry_submit
 
 	return submitted_group;
 }
+
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h" /* port: (phase LDB: DC_NATIVE_FIXTURES_BUILT) */
+#endif
+#ifdef DC_NATIVE_FIXTURES_BUILT
+/* port: phase LDB's LD3 (models.c's render_model_static): a model's queued transparent part submitted as
+_rasterizer_model_transparent_geometry_submit submits it for render_model_lean's parameters (no effect, not first
+person, no decal), without the Xbox model begin before it: a queued group carries its node matrices, lighting and
+animation, which the submit copies, and the group draw sets its own state from them. The same group, word for word */
+struct transparent_geometry_group *rasterizer_model_port_transparent_submit(
+	struct rasterizer_model_begin_parameters const *parameters,
+	struct shader *shader,
+	short shader_permutation_index,
+	struct triangle_buffer const *triangle_buffer,
+	long triangle_count,
+	struct vertex_buffer const *vertex_buffer,
+	real_point3d const *centroid)
+{
+	struct rasterizer_model_begin_parameters const *saved_parameters = local_parameters;
+	boolean saved_queued = local_parameters_queued_flag;
+	short saved_type = local_model_effect_type;
+	struct transparent_geometry_group *group;
+
+	local_parameters = parameters;
+	local_parameters_queued_flag = FALSE;
+	local_model_effect_type = _render_model_effect_type_none;
+	group = _rasterizer_model_transparent_geometry_submit(shader, shader_permutation_index, triangle_buffer, NONE,
+		triangle_count, vertex_buffer, NONE, centroid, NULL);
+	local_parameters = saved_parameters;
+	local_parameters_queued_flag = saved_queued;
+	local_model_effect_type = saved_type;
+	return group;
+}
+#endif

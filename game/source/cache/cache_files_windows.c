@@ -191,6 +191,10 @@ symbols in this file:
 #include "scenario/scenario_definitions.h"
 #include "rasterizer/rasterizer.h"
 #include "custom_edition_cache.h" /* port: port/linux/game/custom_edition_cache.c */
+#ifdef HALO_DREAMCAST
+#include "dc_sounds.h" /* port: dreamcast/src/dc_sounds.c */
+void platform_translate_path(const char *xbox_path, char *host_path, unsigned long host_path_size);
+#endif
 
 #include <xtl.h>
 
@@ -275,6 +279,20 @@ struct cache_file_request
 	boolean running;
 	byte pad1F;
 };
+
+#ifdef HALO_DREAMCAST
+/* port: the map container beside the open map (maps/<name>.dcm, the
+offline converter's), which a converted sound's samples are read from
+(cache_file_read); a request reading it is marked by its offset's high
+word */
+static HANDLE dc_sound_container = INVALID_HANDLE_VALUE;
+/* (the map it is of, by its header's name and length: the open map's, kept
+by dc_sound_container_select) */
+static char dc_sound_container_map[sizeof(((struct cache_file_header *)0)->name)];
+static long dc_sound_container_length;
+#define DC_SOUND_CONTAINER_REQUEST 0x44435353u
+void dc_aica_sound_read_requested(const void *buffer, unsigned long size); /* dc_aica_sound.c */
+#endif
 
 typedef BOOL (WINAPI *cached_map_async_request_proc)(
 	HANDLE file,
@@ -554,7 +572,12 @@ void cache_files_dispose(
 void cache_files_precache_set_priority(
 	boolean blocking)
 {
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast copies no maps (cache_files_precache_map_begin) */
+	(void)blocking;
+#else
 	cache_copy_set_priority(blocking);
+#endif
 
 	return;
 }
@@ -657,6 +680,70 @@ boolean cache_files_precache_map_begin(
 
 				return FALSE;
 			}
+#ifdef HALO_DREAMCAST
+			/* port: the Dreamcast has no hard disk to copy a map to: a cache
+			file is the map itself, unpacked on the disc, which every read of
+			the map goes to (cache_file_windows_thread_proc). Precaching it is
+			opening it, and is done at once. A map whose size on the disc is
+			not its header's is still compressed, as the Xbox's DVD keeps it */
+			map_file = cached_map_file_get(map_file_index);
+			if (map_file->file != INVALID_HANDLE_VALUE)
+			{
+				CloseHandle(map_file->file);
+			}
+			memset(
+				&map_file->header,
+				0,
+				sizeof(struct cache_file_header));
+			cache_file_get_map_path(cache_map_name, path);
+			map_file->file = CreateFileA(
+				path,
+				GENERIC_READ,
+				0,
+				NULL,
+				OPEN_EXISTING,
+				FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+				NULL);
+			if (map_file->file == INVALID_HANDLE_VALUE ||
+				GetFileSize(map_file->file, NULL) != (unsigned long)header.file_length)
+			{
+				error(_error_silent, "map '%s' is not on the disc unpacked (%s)", cache_map_name, path);
+				platform_log("map %s is not on the disc unpacked: %s must be %08lx bytes",
+					cache_map_name, path, (unsigned long)header.file_length);
+				if (map_file->file != INVALID_HANDLE_VALUE)
+				{
+					CloseHandle(map_file->file);
+					map_file->file = INVALID_HANDLE_VALUE;
+				}
+				if (copy_map)
+				{
+					display_error_damaged_media();
+				}
+
+				return FALSE;
+			}
+			memcpy(
+				&map_file->header,
+				&header,
+				sizeof(struct cache_file_header));
+			error(_error_silent, "map '%s' is read from the disc", cache_map_name);
+			/* (its container beside it is the open map's, selected when the map
+			is opened: cache_file_open, dc_sound_container_select) */
+			(void)buffer;
+			(void)buffer_size;
+			/* the game then sees a copy in progress, which is already done
+			(cache_files_precache_map_status, cache_files_precache_map_end) */
+			cache_file_globals.copy_in_progress = TRUE;
+			cache_file_globals.copying_to_map_file_index = map_file_index;
+			strncpy(
+				cache_file_globals.copying_to_map_file_name,
+				cache_map_name,
+				sizeof(cache_file_globals.copying_to_map_file_name) - 1);
+			cache_file_globals.copying_to_map_file_name[
+				sizeof(cache_file_globals.copying_to_map_file_name) - 1] = 0;
+
+			return TRUE;
+#endif
 			buffer = texture_cache_steal_memory(buffer_size);
 			map_file = cached_map_file_get(map_file_index);
 
@@ -714,9 +801,15 @@ void cache_files_initialize(
 	(port/linux/game/custom_edition_cache.c) */
 	memset(cache_file_globals.requests, 0, MAXIMUM_SIMULTANEOUS_CACHE_REQUESTS * sizeof(struct cache_file_request));
 	cache_file_windows_thread_create();
+#ifndef HALO_DREAMCAST
+	/* port: the Dreamcast keeps no cache files, so no language they were
+	made for, and copies no maps (cache_files_precache_map_begin) */
 	cache_files_verify_language();
+#endif
 	cache_files_open_cache_files();
+#ifndef HALO_DREAMCAST
 	cache_copy_initialize();
+#endif
 
 	return;
 }
@@ -728,6 +821,14 @@ void cache_files_precache_map_end(
 		"c:\\halo\\SOURCE\\cache\\cache_files_windows.c",
 		1031,
 		cache_file_globals.copy_in_progress);
+#ifdef HALO_DREAMCAST
+	/* port: the map was opened on the disc, its header read, and nothing
+	copied (cache_files_precache_map_begin) */
+	cache_file_globals.copy_in_progress = FALSE;
+	cache_file_globals.copying_to_map_file_index = NONE;
+
+	return;
+#endif
 	cache_copy_end();
 	texture_cache_return_memory();
 	cached_map_file_set_modification_date(cache_file_globals.copying_to_map_file_index);
@@ -745,6 +846,10 @@ void cache_files_precache_map_queue_end(
 		"c:\\halo\\SOURCE\\cache\\cache_files_windows.c",
 		1022,
 		cache_file_globals.copy_in_progress);
+#ifdef HALO_DREAMCAST
+	/* port: (no copy to stop: cache_files_precache_map_begin) */
+	return;
+#endif
 	cache_copy_queue_end();
 
 	return;
@@ -791,6 +896,79 @@ void cache_file_block_until_not_busy(
 	return;
 }
 
+#ifdef HALO_DREAMCAST
+/* port: (phase MS, 2026-11-15) the map container (and its sounds' index,
+dc_sounds.c) that the open map's sound reads go to is the open map's own.
+It was opened when a map was precached, so it followed the last map precached:
+a map already in a cache file (the UI's) is not precached again, and after a
+match the menus' sounds were looked up in the match map's index (a lookup that
+hit played another map's sound, one that missed decoded the Xbox's on the CPU;
+"the menu sound is glitched after a match", playtest disc 273). It is now
+selected when a map is opened, and kept while the same map is opened again. */
+static void dc_sound_container_select(
+	const struct cache_file_header *header)
+{
+	char path[256];
+	char host_path[256];
+	size_t length;
+
+	if (dc_sound_container != INVALID_HANDLE_VALUE &&
+		_stricmp(dc_sound_container_map, header->name) == 0 &&
+		dc_sound_container_length == header->file_length)
+	{
+		return;
+	}
+	if (dc_sound_container != INVALID_HANDLE_VALUE)
+	{
+		/* port: the container being replaced may be in the middle of a
+		request, in 16 KB pieces: closing it then freed the file it reads
+		through, and the read went on with what the heap put there (a
+		descriptor of 0: errno 22, "disc read of 16384 bytes refused", the
+		game's halt; phase LH, about one Dreamcast Live host in five in
+		Flycast, when the lobby's map was precached as a UI sound loaded).
+		Every request ends first, as cache_file_close's flush waits for them */
+		cache_file_block_until_not_busy();
+		CloseHandle(dc_sound_container);
+		dc_sound_container = INVALID_HANDLE_VALUE;
+	}
+	dc_sound_container_map[0] = 0;
+	dc_sound_container_length = 0;
+	/* (dc_sounds_open closes the index of the map before: a map without a
+	container has none, and its sounds are the Xbox's) */
+	dc_sounds_close();
+	cache_file_get_map_path(header->name, path);
+	length = strlen(path);
+	if (length > 4 && length < sizeof(host_path))
+	{
+		strcpy(path + length - 4, ".dcm");
+		platform_translate_path(path, host_path, sizeof(host_path));
+		if (dc_sounds_open(host_path, (unsigned long)header->file_length))
+		{
+			dc_sound_container = CreateFileA(
+				path,
+				GENERIC_READ,
+				0,
+				NULL,
+				OPEN_EXISTING,
+				FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+				NULL);
+			if (dc_sound_container == INVALID_HANDLE_VALUE)
+			{
+				dc_sounds_close();
+			}
+			else
+			{
+				strncpy(dc_sound_container_map, header->name, sizeof(dc_sound_container_map) - 1);
+				dc_sound_container_map[sizeof(dc_sound_container_map) - 1] = 0;
+				dc_sound_container_length = header->file_length;
+			}
+		}
+	}
+
+	return;
+}
+#endif
+
 void cache_file_close(
 	void)
 {
@@ -833,6 +1011,10 @@ boolean cache_file_open(
 
 		return FALSE;
 	}
+#ifdef HALO_DREAMCAST
+	/* (before the requests are cleared: it waits for any to end) */
+	dc_sound_container_select(&cached_map_file_get(map_file_index)->header);
+#endif
 	memset(
 		cache_file_globals.requests,
 		0,
@@ -856,6 +1038,10 @@ short cache_file_read(
 {
 	short request_index = cache_request_next_free_index();
 	struct cache_file_request *request = cache_request_get(request_index);
+#ifdef HALO_DREAMCAST
+	unsigned long container_offset, container_size;
+	int converted;
+#endif
 
 	/* port: the reads of a Halo Custom Edition map are served in place, at
 	once; the request stays free (port/linux/game/custom_edition_cache.c) */
@@ -892,6 +1078,36 @@ short cache_file_read(
 
 		return NONE;
 	}
+#ifdef HALO_DREAMCAST
+	/* port: a converted sound's samples: its blob, read from the map
+	container into their place in the sound cache (dc_sounds.c; it is no
+	larger than they are) */
+	container_offset = (unsigned long)offset;
+	container_size = (unsigned long)size;
+	converted = dc_sound_container != INVALID_HANDLE_VALUE &&
+		dc_sounds_redirect(&container_offset, &container_size);
+
+	if (converted)
+	{
+		offset = (long)container_offset;
+		size = (long)container_size;
+	}
+	/* port: (phase WM, the project plan D149) a read of the map past its end (the disc's map leaves out the pixels and
+	samples its container holds): said, and failed at once as a negative one is */
+	else
+	{
+		long length = cached_map_file_get(cache_file_globals.open_map_file_index)->header.file_length;
+
+		if (length > 0 && offset > length - size)
+		{
+			error(_error_silent, "cache file read of %08x bytes at %08x (tag %08lx) past the map's end %08x refused",
+				size, offset, (unsigned long)tag_index, length);
+			*completion_flag_reference = _cache_file_read_failed;
+
+			return NONE;
+		}
+	}
+#endif
 	if (size & (CACHE_FILE_SECTOR_SIZE - 1))
 	{
 		size = (size | (CACHE_FILE_SECTOR_SIZE - 1)) + 1;
@@ -904,11 +1120,20 @@ short cache_file_read(
 	request->overlapped.hEvent = (HANDLE)completion_flag_reference;
 	request->size = size;
 	request->overlapped.OffsetHigh = 0;
+#ifdef HALO_DREAMCAST
+	if (converted)
+		request->overlapped.OffsetHigh = DC_SOUND_CONTAINER_REQUEST;
+#endif
 	request->overlapped.Offset = offset;
 	request->buffer = buffer;
 	request->pending = TRUE;
 	request->blocking = blocking;
 	request->running = FALSE;
+#ifdef HALO_DREAMCAST
+	/* port: a read into the sound cache timed, from here (dc_aica_sound.c,
+	the underrun log) */
+	dc_aica_sound_read_requested(buffer, (unsigned long)size);
+#endif
 	cache_file_windows_thread_wake();
 
 	return request_index;
@@ -923,6 +1148,13 @@ short cache_files_precache_map_status(
 		"c:\\halo\\SOURCE\\cache\\cache_files_windows.c",
 		984,
 		cache_file_globals.copy_in_progress);
+#ifdef HALO_DREAMCAST
+	/* port: the map is read from the disc: done at once */
+	*progress = 1.0f;
+	(void)status;
+
+	return _cached_map_file_success;
+#endif
 	switch (cache_copy_get_status(progress))
 	{
 		case _cache_copy_bad_file_failure:
@@ -1028,6 +1260,24 @@ static void cache_files_open_cache_files(
 	boolean valid;
 	short map_file_index;
 
+#ifdef HALO_DREAMCAST
+	/* port: no cache files on the Dreamcast: each one is a map on the disc,
+	opened as it is precached (cache_files_precache_map_begin) */
+	for (map_file_index = 0;
+		map_file_index < NUMBER_OF_CACHED_MAP_FILES;
+		map_file_index++)
+	{
+		struct cached_map_file *map_file = cached_map_file_get(map_file_index);
+
+		map_file->file = INVALID_HANDLE_VALUE;
+		memset(
+			&map_file->header,
+			0,
+			sizeof(struct cache_file_header));
+	}
+
+	return;
+#endif
 	cached_map_files_delete(NUMBER_OF_CACHED_MAP_FILES);
 	for (map_file_index = 0;
 		map_file_index < NUMBER_OF_CACHED_MAP_FILES;
@@ -1199,6 +1449,15 @@ static void cache_file_windows_thread_proc(
 			}
 
 			file = cached_map_file_get_handle(cache_file_globals.open_map_file_index);
+#ifdef HALO_DREAMCAST
+			/* port: a converted sound's blob, from the map container
+			(cache_file_read) */
+			if (best_request->overlapped.OffsetHigh == DC_SOUND_CONTAINER_REQUEST)
+			{
+				best_request->overlapped.OffsetHigh = 0;
+				file = dc_sound_container;
+			}
+#endif
 			match_assert(
 				"c:\\halo\\SOURCE\\cache\\cache_files_windows.c",
 				1327,

@@ -10,6 +10,9 @@ header included in hcex build.
 
 /* ---------- headers */
 
+/* port: (its own types first: build.py force-includes an overlaid header
+in the units beside it, before their cseries.h) */
+#include "cseries.h"
 #include "tag_files.h"
 
 /* ---------- constants */
@@ -70,6 +73,30 @@ long data_next_index(struct data_array *data, long index);
 long data_prev_index(struct data_array *data, long index);
 void data_compact(struct data_array *data);
 void data_make_valid(struct data_array *data);
+
+/* port: datum_get's usual case inline, in every unit but data.c (build.py
+gives it HALO_DC_DATA_UNIT): a valid index of a valid array is its datum,
+as datum_get finds it; anything else is datum_get's, its checks and its
+messages. A call from every unit, thousands a frame, it was 3% of a
+Dreamcast frame on bloodgulch (the build has no link-time inlining) */
+#if defined(HALO_DREAMCAST) && !defined(HALO_DC_DATA_UNIT)
+static __inline__ void *datum_get_inline(struct data_array *data, long index)
+{
+	short absolute_index = (short)index;
+	short identifier = (short)(index >> 16);
+
+	if (data->valid && absolute_index >= 0 && absolute_index < data->count &&
+		(identifier || !data->identifier_zero_invalid))
+	{
+		struct datum_header *header = (struct datum_header *)((char *)data->data + data->size * absolute_index);
+
+		if (header->identifier && (!identifier || identifier == header->identifier))
+			return header;
+	}
+	return (datum_get)(data, index);
+}
+#define datum_get(data, index) datum_get_inline((data), (index))
+#endif
 
 
 /* ---------- globals */

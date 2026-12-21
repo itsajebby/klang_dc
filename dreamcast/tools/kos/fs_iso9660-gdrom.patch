@@ -1,0 +1,32 @@
+KOS's /cd on a GD-ROM's high-density area, for a GDI disc (make_disc.sh
+--gdi; the user, 2026-10-22). Made against KOS 568c3404; a CD (a CDI) is
+read as before. To apply:
+    cd ~/toolchains/dc/kos && git apply <this file> && source environ.sh && make
+then relink the program (build/dreamcast/halo.elf).
+
+diff --git a/kernel/arch/dreamcast/fs/fs_iso9660.c b/kernel/arch/dreamcast/fs/fs_iso9660.c
+index ee38a6eb..6d38a311 100644
+--- a/kernel/arch/dreamcast/fs/fs_iso9660.c
++++ b/kernel/arch/dreamcast/fs/fs_iso9660.c
+@@ -331,6 +331,7 @@ static iso_dirent_t root_dirent;
+ static void iso_reset_locked(void);
+ static int init_percd(void) {
+     int     i, blk;
++    int     status, disc_type;
+     cd_toc_t   toc;
+ 
+     dbglog(DBG_NOTICE, "fs_iso9660: disc change detected\n");
+@@ -344,7 +345,12 @@ static int init_percd(void) {
+         return -1;
+     }
+ 
+-    if((i = cdrom_read_toc(&toc, false)) != 0)
++    /* (Halo port: a GD-ROM's filesystem is in its high-density area; a
++       CD's in its last data track, as before) */
++    if(cdrom_get_status(&status, &disc_type) < 0)
++        disc_type = CD_CDROM_XA;
++
++    if((i = cdrom_read_toc(&toc, disc_type == CD_GDROM)) != 0)
+         return i;
+ 
+     if(!(session_base = cdrom_locate_data_track(&toc)))

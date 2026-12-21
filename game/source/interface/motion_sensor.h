@@ -28,6 +28,9 @@ void motion_sensor_draw_screen(
 	short local_player_index,
 	boolean in_multiplayer,
 	union point2d const *pt);
+/* port: (phase HA) the view's sensor history alone (motion_sensor.c) */
+void motion_sensor_update_view(
+	short local_player_index);
 
 /* ---------- globals */
 

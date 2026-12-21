@@ -120,6 +120,9 @@ struct game_options;
 
 #include "cseries/cseries.h"
 #include "game/game.h"
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+#include "dc_bench.h" /* PROBE (phase N166's kinds) */
+#endif
 #include "ai/ai.h"
 #include "bink/bink_playback.h"
 #include "bungie_net/network/transport.h"
@@ -332,6 +335,59 @@ void game_tick(
 {
 	real seconds_per_tick;
 
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+	dc_n166_view = -1; /* PROBE (phase N166): no view renders in the tick */
+#endif
+
+#ifdef HALO_DC_PROBE_N146_COUNT
+	/* port: PROBE (phase N146): the bsp walks' counters, every 300 ticks (collision_bsp.c) */
+	{
+		extern unsigned long halo_dc_n146_bsp[2][3][3];
+
+		if (game_time_get() % 300 == 0)
+		{
+			int s, k;
+
+			for (s = 0; s < 2; s++)
+				for (k = 0; k < 3; k++)
+					printf("halo: n146: tick %ld %s %s: %lu queries, %lu nodes, %lu prefix\n", game_time_get(),
+						s ? "other" : "structure", k == 0 ? "vector" : k == 1 ? "sphere" : "point",
+						halo_dc_n146_bsp[s][k][0], halo_dc_n146_bsp[s][k][1], halo_dc_n146_bsp[s][k][2]);
+			{
+				extern unsigned long halo_dc_n146_users[3][2][3];
+				int u;
+
+				for (u = 0; u < 3; u++)
+					printf("halo: n146: tick %ld user %s: vector %lu queries %lu nodes %lu prefix; sphere %lu %lu %lu\n",
+						game_time_get(), u == 0 ? "other" : u == 1 ? "bipeds" : "limp", halo_dc_n146_users[u][0][0],
+						halo_dc_n146_users[u][0][1], halo_dc_n146_users[u][0][2], halo_dc_n146_users[u][1][0],
+						halo_dc_n146_users[u][1][1], halo_dc_n146_users[u][1][2]);
+			}
+			{
+				extern unsigned long halo_dc_n146_anim[4], halo_dc_n146_anim_sizes[12];
+
+				printf("halo: n146: tick %ld animation: %lu calls, %lu memo hits, %lu restarts, %lu steps; misses by "
+					"size/128: %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu\n", game_time_get(),
+					halo_dc_n146_anim[0], halo_dc_n146_anim[1], halo_dc_n146_anim[2], halo_dc_n146_anim[3],
+					halo_dc_n146_anim_sizes[0], halo_dc_n146_anim_sizes[1], halo_dc_n146_anim_sizes[2],
+					halo_dc_n146_anim_sizes[3], halo_dc_n146_anim_sizes[4], halo_dc_n146_anim_sizes[5],
+					halo_dc_n146_anim_sizes[6], halo_dc_n146_anim_sizes[7], halo_dc_n146_anim_sizes[8],
+					halo_dc_n146_anim_sizes[9], halo_dc_n146_anim_sizes[10], halo_dc_n146_anim_sizes[11]);
+			}
+		}
+	}
+#endif
+#ifdef HALO_DC_PROBE_N151_COUNT
+	/* port: PROBE (phase N151): the rays' census by site, every 300 ticks (collisions.c) */
+	{
+		void n151_tick(void);
+		void n151_report(long time);
+
+		if (game_time_get() % 300 == 0)
+			n151_report(game_time_get());
+		n151_tick();
+	}
+#endif
 	profile_tick_start();
 	collision_log_begin_period(0);
 	real_math_reset_precision();
@@ -367,7 +423,16 @@ void game_tick(
 	seconds_per_tick = game_globals->players_are_double_speed
 		? 1.0f / (2 * TICKS_PER_SECOND)
 		: 1.0f / TICKS_PER_SECOND;
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+	{
+		int n166_kind = dc_kind_enter(DC_KIND_P_EFFECTS_TICK); /* PROBE (phase N166) */
+
+		profile_scope(game_tick_effects_section, effects_update(seconds_per_tick);)
+		dc_kind_leave(n166_kind);
+	}
+#else
 	profile_scope(game_tick_effects_section, effects_update(seconds_per_tick);)
+#endif
 	/* An antenna's chain is a simulation of the Xbox's own step, an update a
 	tick: stepped a frame at a time, its springs, its carry and its points'
 	physics act against the frames' own movement of it, and a vehicle at
@@ -708,6 +773,15 @@ void game_initialize_for_new_map(
 	from now on go elsewhere, port/linux/game/network_objects.c) */
 	network_objects_placed();
 	ui_widgets_safe_to_load(TRUE);
+#if defined(HALO_DC_BUG_REPORT)
+	/* port: the bug report's hang watch arms at the map's first frame, and its heap snapshot (phase BR1,
+	dc_bug_report.c) */
+	{
+		void halo_dc_bug_report_map_start(void);
+
+		halo_dc_bug_report_map_start();
+	}
+#endif
 
 	return;
 }
@@ -906,6 +980,14 @@ void game_precache_new_map(
 void game_dispose_from_old_map(
 	void)
 {
+#if defined(HALO_DC_BUG_REPORT)
+	/* port: no hang watch while maps change (phase BR1, dc_bug_report.c) */
+	{
+		void halo_dc_bug_report_map_end(void);
+
+		halo_dc_bug_report_map_end();
+	}
+#endif
 	rasterizer_dispose_from_old_map();
 	game_state_dispose_from_old_map();
 	cheats_dispose_from_old_map();
@@ -962,9 +1044,20 @@ void game_frame(
 		game_globals->active);
 
 	collision_log_begin_period(1);
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+	{
+		int n166_kind = dc_kind_enter(DC_KIND_P_FRAME_EFFECTS); /* PROBE (phase N166) */
+
+		particles_update(frame_dt);
+		contrails_update(frame_dt);
+		particle_systems_update(frame_dt);
+		dc_kind_leave(n166_kind);
+	}
+#else
 	particles_update(frame_dt);
 	contrails_update(frame_dt);
 	particle_systems_update(frame_dt);
+#endif
 	widgets_update(frame_dt);
 	game_sound_update(frame_dt);
 	scenario_frame_update(frame_dt);

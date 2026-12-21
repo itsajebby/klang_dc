@@ -153,6 +153,76 @@ extern struct pixel_shader_definition pixel_shader;
 
 /* January uses three-axis texture wrapping and additive plasma blending.
  * The initialization order below also preserves VC7's original x87 schedule. */
+#ifdef HALO_DC_FLARE_NATIVE_ANY
+/* port: (phase FN, an internal note, build.py --flare-native) a body's plasma (its shield's flare) as
+rasterizer_plasma_energy_draw below makes it, for the native model path's own pass (dc_xbox_native.c flare_native_part):
+the primary map's two rows (c[-81..-80]: its scale and slide over the model's coordinates) and the colours (c[-83] the
+perpendicular's less the parallel's, c[-82] the parallel's, each with its alpha), the same expressions in the same order
+(not the first person's: its offset alone differs, and the native pass is not used there). FALSE: plasma is off */
+boolean rasterizer_plasma_energy_constants(
+	struct shader *shader,
+	real_rgb_color const *runtime_colors,
+	real const *runtime_exponents,
+	real map_rows[2][4],
+	real difference[4],
+	real parallel[4])
+{
+	struct shader_transparent_plasma_definition const *plasma;
+	real_rgb_color const *tint;
+	real intensity;
+	real primary_time;
+	short source;
+	real_rgb_color perpendicular_color;
+	real_rgb_color parallel_color;
+	real_rgb_color chosen;
+
+	if (!rasterizer_debug_options.plasma_energy_enabled)
+		return FALSE;
+	plasma = (struct shader_transparent_plasma_definition const *)(
+		(byte *)shader_get_and_verify_type(shader, 10) + sizeof(struct shader));
+	tint = global_real_rgb_white;
+	intensity = 1.0f;
+	if (runtime_colors)
+	{
+		source = plasma->color_source;
+		if (source >= 1 && source <= 4)
+			tint = runtime_colors + source - 1;
+	}
+	if (runtime_exponents)
+	{
+		source = plasma->intensity_exponent_source;
+		if (source >= 1 && source <= 4)
+			intensity = (real)pow((double)runtime_exponents[source - 1], (double)plasma->intensity_exponent);
+	}
+	perpendicular_color = plasma->perpendicular_color;
+	parallel_color = plasma->parallel_color;
+	if (shield_color_override(runtime_colors, &chosen))
+	{
+		shield_color_apply(&chosen, &plasma->perpendicular_color, &perpendicular_color);
+		shield_color_apply(&chosen, &plasma->parallel_color, &parallel_color);
+		tint = global_real_rgb_white;
+	}
+	primary_time = global_frame_parameters.game_time_sec / plasma->primary_noise_map_animation_period;
+	map_rows[0][0] = plasma->primary_noise_map_scale;
+	map_rows[0][1] = 0.0f;
+	map_rows[0][2] = 0.0f;
+	map_rows[0][3] = primary_time * plasma->primary_noise_map_animation_direction.i;
+	map_rows[1][0] = 0.0f;
+	map_rows[1][1] = plasma->primary_noise_map_scale;
+	map_rows[1][2] = 0.0f;
+	map_rows[1][3] = primary_time * plasma->primary_noise_map_animation_direction.j;
+	difference[0] = (perpendicular_color.red - parallel_color.red) * tint->red;
+	difference[1] = (perpendicular_color.green - parallel_color.green) * tint->green;
+	difference[2] = (perpendicular_color.blue - parallel_color.blue) * tint->blue;
+	difference[3] = (plasma->perpendicular_alpha - plasma->parallel_alpha) * intensity;
+	parallel[0] = parallel_color.red * tint->red;
+	parallel[1] = parallel_color.green * tint->green;
+	parallel[2] = parallel_color.blue * tint->blue;
+	parallel[3] = intensity * plasma->parallel_alpha;
+	return TRUE;
+}
+#endif
+
 void rasterizer_plasma_energy_draw(
 	struct rasterizer_transparent_geometry_group_plasma const *group)
 {

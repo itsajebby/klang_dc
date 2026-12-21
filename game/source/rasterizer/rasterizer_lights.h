@@ -36,6 +36,15 @@ void rasterizer_lens_flare_submit(
 	struct rasterizer_lens_flare_submit_parameters const *parameters);
 void rasterizer_lens_flare_submit_for_cluster(
 	short cluster_index);
+/* port: (M, the held weapons' flares from their markers, object_lights.c) the BSP flare marker slots the occlusion
+results hold, and a run of them cleared for a new owner */
+long rasterizer_lens_flare_marker_slot_count(
+	void);
+void rasterizer_lens_flare_marker_slots_clear(
+	long first,
+	long count);
+real rasterizer_lens_flare_far_fade_distance(
+	struct lens_flare_definition const *definition);
 void rasterizer_lens_flares_submit_occlusion_tests(
 	void);
 void rasterizer_lens_flares_draw(

@@ -90,6 +90,44 @@ symbols in this file:
 #include "saved games/game_state.h"
 #include "scenario/scenario.h"
 #include "tag_files/tag_files.h"
+/* port: (build.py --particle-runs: phase DUDP's DP; its A/B's window) a
+type's visible particles of one state, shader and bitmap drawn as one
+sprite build a view: one group at their centroid, its quads in the walk's
+order, built by build_sprite as before (the same vertices). Additive
+states only; with --particle-runs-alpha the others too (their order among
+the type's and the list's changes: cut tier 2) */
+#if defined(HALO_DC_PARTICLE_RUNS_PICTURES)
+/* (PROBE, build.py --particle-runs-pictures: the census's frozen frame shown
+off, the additive runs, every state's runs, by turns: dc_game_test.c) */
+int dc_particle_runs_mode;
+#define PARTICLE_RUNS (dc_particle_runs_mode >= 1)
+#define PARTICLE_RUNS_ALPHA (dc_particle_runs_mode >= 2)
+#elif defined(HALO_DC_PARTICLE_RUNS_AB)
+#include "dc_bench.h"
+#define PARTICLE_RUNS (DC_AB3(DC_AB3_PARTICLE_RUNS) != 0)
+#elif defined(HALO_DC_PARTICLE_RUNS)
+#define PARTICLE_RUNS 1
+#endif
+#ifndef PARTICLE_RUNS_ALPHA
+#ifdef HALO_DC_PARTICLE_RUNS_ALPHA
+#define PARTICLE_RUNS_ALPHA 1
+#else
+#define PARTICLE_RUNS_ALPHA 0
+#endif
+#endif
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h" /* port: (phase PSK) DC_PARTICLE_NATIVE */
+#endif
+#ifdef HALO_DC_EFFECTS_CENSUS
+#include "dc_effects_census.h" /* port: DIAGNOSTIC (phase DUDP), the walk's counts */
+#define PS_CENSUS_ADD(counter) dc_effects_census_add(DC_EFFECTS_CENSUS_##counter, 1)
+#define PS_CENSUS_SPRITES_BEGIN() int ps_census_class = dc_effects_census_enter(DC_EFFECTS_CENSUS_PS_SPRITES)
+#define PS_CENSUS_SPRITES_END() ((void)dc_effects_census_enter(ps_census_class))
+#else
+#define PS_CENSUS_ADD(counter) ((void)0)
+#define PS_CENSUS_SPRITES_BEGIN() ((void)0)
+#define PS_CENSUS_SPRITES_END() ((void)0)
+#endif
 
 /* ---------- constants */
 
@@ -404,6 +442,21 @@ static void particle_system_next_particle_state_index(
 	return;
 }
 
+#ifdef HALO_DC_PROBE_N150
+/* port: PROBE (phase N150): particle_system_new_unattached's time and calls, inclusive (dc_bench.c's hitch, slot 24) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+long particle_system_new_unattached_untimed(long definition_index, real_point3d const *position, real_vector3d const *velocity, real_argb_color const *color, real scale);
+long particle_system_new_unattached(long definition_index, real_point3d const *position, real_vector3d const *velocity, real_argb_color const *color, real scale)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(24);
+	long probe_r = particle_system_new_unattached_untimed(definition_index, position, velocity, color, scale);
+
+	halo_dc_probe_part_end(24, probe_t);
+	return probe_r;
+}
+#define particle_system_new_unattached particle_system_new_unattached_untimed
+#endif
 long particle_system_new_unattached(
 	long definition_index,
 	real_point3d const *position,
@@ -437,6 +490,9 @@ long particle_system_new_unattached(
 
 	return system_index;
 }
+#ifdef HALO_DC_PROBE_N150
+#undef particle_system_new_unattached
+#endif
 
 long particle_system_new_attached(
 	long definition_index,
@@ -1424,6 +1480,138 @@ static void particle_system_update(
 	return;
 }
 
+#ifdef PARTICLE_RUNS
+enum
+{
+	PARTICLE_RUNS_MOST = 4, /* a type's runs (its states and transitions in view at once) */
+	_particle_run_blend_add = 3, /* _framebuffer_blend_function_add */
+	_particle_run_nonlinear_tint_bit = 1, /* _shader_effect_uses_nonlinear_tint_bit */
+};
+
+struct particle_run
+{
+	struct shader_effect_definition const *shader;
+	long bitmap_group_index;
+	real radius;
+	struct build_sprite_data data;
+};
+
+/* the type's run for a sprite of this shader, bitmap and radius (the radius
+the game writes into the shader at the draw's end), begun if new; NULL: a
+shader not run (alpha, without --particle-runs-alpha) or the runs full */
+static struct build_sprite_data *particle_run_take(
+	struct particle_run *runs,
+	short *run_count,
+	short maximum_sprite_count,
+	struct shader_effect_definition const *shader,
+	long bitmap_group_index,
+	real radius)
+{
+	short index;
+
+	if (!PARTICLE_RUNS || !shader)
+		return NULL;
+	if (!PARTICLE_RUNS_ALPHA && (shader->framebuffer_blend_function != _particle_run_blend_add ||
+		TEST_FLAG(shader->flags, _particle_run_nonlinear_tint_bit)))
+	{
+		return NULL;
+	}
+	for (index = 0; index < *run_count; index++)
+	{
+		if (runs[index].shader == shader && runs[index].bitmap_group_index == bitmap_group_index &&
+			runs[index].radius == radius)
+		{
+			return &runs[index].data;
+		}
+	}
+	if (*run_count >= PARTICLE_RUNS_MOST)
+		return NULL;
+	runs[index].shader = shader;
+	runs[index].bitmap_group_index = bitmap_group_index;
+	runs[index].radius = radius;
+	build_sprites_begin(&runs[index].data, maximum_sprite_count, bitmap_group_index, shader, 0);
+	(*run_count)++;
+	return &runs[index].data;
+}
+
+/* the type's runs drawn: a group each of their sprites' bitmaps */
+static void particle_runs_end(
+	struct particle_run *runs,
+	short run_count)
+{
+	short index;
+
+	for (index = 0; index < run_count; index++)
+	{
+		if (runs[index].data.sprite_count > 0)
+		{
+			((struct shader_effect_definition *)runs[index].shader)->secondary_map_radius = runs[index].radius;
+			build_sprites_end(&runs[index].data);
+		}
+	}
+}
+#endif
+
+#ifdef DC_PARTICLE_NATIVE_BUILT
+/* port: (phase PSK, build.py --particle-native: an internal note/) the
+type's sprites to build, kept as records in the walk's order and built by
+one loop (render_sprite.c build_sprite_records) when the buffer is full,
+before a particle's own build ends and before the type's runs end: the same
+vertices, counts and centroid, in the same order */
+enum
+{
+	PARTICLE_RECORDS_MOST = 32,
+};
+
+static struct build_sprite_record particle_records[PARTICLE_RECORDS_MOST];
+static short particle_record_count;
+
+static void particle_records_flush(void)
+{
+	if (particle_record_count)
+	{
+		PS_CENSUS_SPRITES_BEGIN();
+		build_sprite_records(particle_records, particle_record_count);
+		particle_record_count = 0;
+		PS_CENSUS_SPRITES_END();
+	}
+}
+
+static void particle_record_add(
+	struct build_sprite_data *data,
+	short mode,
+	short sequence_index,
+	short sprite_index,
+	real_point3d const *origin,
+	real_vector3d const *axis,
+	real rotation,
+	real scale,
+	real_argb_color const *color,
+	real fade,
+	unsigned long flags)
+{
+	struct build_sprite_record *record;
+
+	if (particle_record_count == PARTICLE_RECORDS_MOST)
+		particle_records_flush();
+	record = &particle_records[particle_record_count++];
+	record->data = data;
+	record->origin = *origin;
+	record->axis = *axis;
+	record->rotation = rotation;
+	record->scale = scale;
+	record->fade = fade;
+	record->color = *color;
+	record->sequence_index = sequence_index;
+	record->sprite_index = sprite_index;
+	record->mode = mode;
+	record->flags = (short)flags;
+}
+#define PARTICLE_RECORDS_FLUSH() (DC_PARTICLE_NATIVE ? particle_records_flush() : (void)0)
+#else
+#define PARTICLE_RECORDS_FLUSH() ((void)0)
+#endif
+
 static void particle_system_render(
 	long system_index)
 {
@@ -1445,11 +1633,20 @@ static void particle_system_render(
 		{
 			short particle_index = (short)type->first_particle_index;
 			struct build_sprite_data sprite_data;
+#ifdef PARTICLE_RUNS
+			struct particle_run runs[PARTICLE_RUNS_MOST];
+			short run_count = 0;
+			/* (a rotational particle may draw two sprites, its face-on and its edge-on) */
+			long run_most = (type_definition->complex_sprite_render_mode ==
+				_particle_system_type_complex_sprite_render_mode_rotational ? 2 : 1) * (long)type->particle_count;
+			short run_sprites = (short)(run_most > 0x4000 ? 0x4000 : run_most < 2 ? 2 : run_most);
+#endif
 
 			while (particle_index != NONE)
 			{
 				struct ps_particle_datum *particle = ps_particle_get(particle_index);
 
+				PS_CENSUS_ADD(PS_WALKED);
 				if (particle->valid && render_location_visible(&particle->location))
 				{
 					real_point3d position_viewer_space;
@@ -1470,6 +1667,7 @@ static void particle_system_render(
 					short sequence_index;
 					struct bitmap_group_sequence *sequence;
 
+					PS_CENSUS_ADD(PS_VISIBLE);
 					matrix4x3_transform_point(
 						&render.frustum.world_to_view,
 						&particle->position,
@@ -1585,6 +1783,7 @@ static void particle_system_render(
 					if (state_weight > 0.01f)
 					{
 						real_argb_color lit_color = color;
+						struct build_sprite_data *data = &sprite_data;
 
 						if (!state_definition->shader.framebuffer_blend_function)
 						{
@@ -1593,12 +1792,25 @@ static void particle_system_render(
 							lit_color.blue *= system->lighting.blue;
 						}
 
-						build_sprites_begin(
-							&sprite_data,
-							2,
-							state_definition->bitmaps.index,
-							shader,
-							0);
+						PS_CENSUS_ADD(PS_BUILDS);
+#ifdef PARTICLE_RUNS
+						data = particle_run_take(runs, &run_count, run_sprites, shader,
+							state_definition->bitmaps.index, state_definition->variables.radius);
+						if (!data)
+						{
+							data = &sprite_data;
+#else
+						{
+#endif
+							build_sprites_begin(
+								&sprite_data,
+								2,
+								state_definition->bitmaps.index,
+								shader,
+								0);
+						}
+						{
+						PS_CENSUS_SPRITES_BEGIN();
 						if (type_definition->complex_sprite_render_mode ==
 							_particle_system_type_complex_sprite_render_mode_rotational)
 						{
@@ -1609,8 +1821,15 @@ static void particle_system_render(
 								SET_FLAG(flags, _build_sprite_rotational_sideways_rotation_animates_bit, TRUE);
 							}
 
+#ifdef DC_PARTICLE_NATIVE_BUILT
+							if (DC_PARTICLE_NATIVE)
+								particle_record_add(data, BUILD_SPRITE_RECORD_ROTATIONAL, state_definition->sequence_index,
+									sprite_index, &position_viewer_space, &axis_viewer_space, particle->rotation, scale,
+									&lit_color, state_weight, flags);
+							else
+#endif
 							build_sprite_rotational(
-								&sprite_data,
+								data,
 								flags,
 								state_definition->sequence_index,
 								sprite_index,
@@ -1623,8 +1842,15 @@ static void particle_system_render(
 						}
 						else
 						{
+#ifdef DC_PARTICLE_NATIVE_BUILT
+							if (DC_PARTICLE_NATIVE)
+								particle_record_add(data, type_definition->sprite_render_mode, state_definition->sequence_index,
+									sprite_index, &position_viewer_space, &axis_viewer_space, particle->rotation, scale,
+									&lit_color, state_weight, FLAG(_build_sprite_viewer_space_bit));
+							else
+#endif
 							build_sprite(
-								&sprite_data,
+								data,
 								type_definition->sprite_render_mode,
 								state_definition->sequence_index,
 								sprite_index,
@@ -1637,14 +1863,21 @@ static void particle_system_render(
 								FLAG(_build_sprite_viewer_space_bit));
 						}
 
-						((struct shader_effect_definition *)sprite_data.shader)->secondary_map_radius =
-							state_definition->variables.radius;
-						build_sprites_end(&sprite_data);
+						PS_CENSUS_SPRITES_END();
+						}
+						if (data == &sprite_data)
+						{
+							PARTICLE_RECORDS_FLUSH();
+							((struct shader_effect_definition *)sprite_data.shader)->secondary_map_radius =
+								state_definition->variables.radius;
+							build_sprites_end(&sprite_data);
+						}
 					}
 
 					if (transition_weight > 0.01f)
 					{
 						real_argb_color lit_color = color;
+						struct build_sprite_data *data = &sprite_data;
 
 						if (!state_definition->shader.framebuffer_blend_function)
 						{
@@ -1653,13 +1886,26 @@ static void particle_system_render(
 							lit_color.blue *= system->lighting.blue;
 						}
 
-						build_sprites_begin(
-							&sprite_data,
-							2,
-							transition_state_definition->bitmaps.index,
-							transition_shader,
-							0);
+						PS_CENSUS_ADD(PS_BUILDS);
+#ifdef PARTICLE_RUNS
+						data = particle_run_take(runs, &run_count, run_sprites, transition_shader,
+							transition_state_definition->bitmaps.index, state_definition->variables.radius);
+						if (!data)
+						{
+							data = &sprite_data;
+#else
+						{
+#endif
+							build_sprites_begin(
+								&sprite_data,
+								2,
+								transition_state_definition->bitmaps.index,
+								transition_shader,
+								0);
+						}
 						position_viewer_space.z += 0.001f;
+						{
+						PS_CENSUS_SPRITES_BEGIN();
 						if (type_definition->complex_sprite_render_mode ==
 							_particle_system_type_complex_sprite_render_mode_rotational)
 						{
@@ -1670,8 +1916,15 @@ static void particle_system_render(
 								SET_FLAG(flags, _build_sprite_rotational_sideways_rotation_animates_bit, TRUE);
 							}
 
+#ifdef DC_PARTICLE_NATIVE_BUILT
+							if (DC_PARTICLE_NATIVE)
+								particle_record_add(data, BUILD_SPRITE_RECORD_ROTATIONAL, transition_state_definition->sequence_index,
+									sprite_index, &position_viewer_space, &axis_viewer_space, particle->rotation, scale,
+									&lit_color, transition_weight, flags);
+							else
+#endif
 							build_sprite_rotational(
-								&sprite_data,
+								data,
 								flags,
 								transition_state_definition->sequence_index,
 								sprite_index,
@@ -1684,8 +1937,15 @@ static void particle_system_render(
 						}
 						else
 						{
+#ifdef DC_PARTICLE_NATIVE_BUILT
+							if (DC_PARTICLE_NATIVE)
+								particle_record_add(data, type_definition->sprite_render_mode, transition_state_definition->sequence_index,
+									sprite_index, &position_viewer_space, &axis_viewer_space, particle->rotation, scale,
+									&lit_color, transition_weight, FLAG(_build_sprite_viewer_space_bit));
+							else
+#endif
 							build_sprite(
-								&sprite_data,
+								data,
 								type_definition->sprite_render_mode,
 								transition_state_definition->sequence_index,
 								sprite_index,
@@ -1698,14 +1958,24 @@ static void particle_system_render(
 								FLAG(_build_sprite_viewer_space_bit));
 						}
 
-						((struct shader_effect_definition *)sprite_data.shader)->secondary_map_radius =
-							state_definition->variables.radius;
-						build_sprites_end(&sprite_data);
+						PS_CENSUS_SPRITES_END();
+						}
+						if (data == &sprite_data)
+						{
+							PARTICLE_RECORDS_FLUSH();
+							((struct shader_effect_definition *)sprite_data.shader)->secondary_map_radius =
+								state_definition->variables.radius;
+							build_sprites_end(&sprite_data);
+						}
 					}
 				}
 
 				particle_index = (short)particle->next_particle_index;
 			}
+			PARTICLE_RECORDS_FLUSH();
+#ifdef PARTICLE_RUNS
+			particle_runs_end(runs, run_count);
+#endif
 		}
 	}
 

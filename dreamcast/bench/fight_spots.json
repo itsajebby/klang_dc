@@ -1,0 +1,430 @@
+{
+ "beavercreek": {
+  "four": {
+   "places": 110,
+   "clear": 9,
+   "at": [
+    2.84,
+    14.28,
+    1.41
+   ],
+   "yaw": 0.0,
+   "mean_ray": 8.2,
+   "shortest_ray": 2.3,
+   "step": 0.52,
+   "formation": "ring"
+  },
+  "two": {
+   "places": 110,
+   "clear": 68,
+   "at": [
+    -1.98,
+    14.28,
+    2.26
+   ],
+   "yaw": 45.0,
+   "mean_ray": 8.5,
+   "shortest_ray": 4.6,
+   "step": 0.0,
+   "formation": "ring"
+  }
+ },
+ "bloodgulch": {
+  "four": {
+   "places": 1250,
+   "clear": 2789,
+   "at": [
+    74.44,
+    -142.46,
+    1.47
+   ],
+   "yaw": 22.5,
+   "mean_ray": 32.1,
+   "shortest_ray": 14.3,
+   "step": 0.31,
+   "formation": "ring"
+  },
+  "two": {
+   "places": 1250,
+   "clear": 3773,
+   "at": [
+    67.03,
+    -137.54,
+    1.56
+   ],
+   "yaw": 45.0,
+   "mean_ray": 32.1,
+   "shortest_ray": 12.0,
+   "step": 0.05,
+   "formation": "ring"
+  }
+ },
+ "boardingaction": {
+  "four": {
+   "places": 219,
+   "clear": 9,
+   "at": [
+    20.67,
+    -17.34,
+    5.22
+   ],
+   "yaw": 0.0,
+   "mean_ray": 8.4,
+   "shortest_ray": 2.4,
+   "step": 0.02,
+   "formation": "ring"
+  },
+  "two": {
+   "places": 219,
+   "clear": 120,
+   "at": [
+    16.16,
+    -9.5,
+    2.52
+   ],
+   "yaw": 45.0,
+   "mean_ray": 15.2,
+   "shortest_ray": 2.6,
+   "step": 0.0,
+   "formation": "ring"
+  }
+ },
+ "carousel": {
+  "four": {
+   "places": 150,
+   "clear": 54,
+   "at": [
+    -0.03,
+    8.08,
+    -0.86
+   ],
+   "yaw": 0.0,
+   "mean_ray": 9.6,
+   "shortest_ray": 3.8,
+   "step": 0.0,
+   "formation": "ring"
+  },
+  "two": {
+   "places": 150,
+   "clear": 202,
+   "at": [
+    -1.24,
+    -6.0,
+    -0.86
+   ],
+   "yaw": 45.0,
+   "mean_ray": 11.6,
+   "shortest_ray": 6.0,
+   "step": 0.01,
+   "formation": "ring"
+  }
+ },
+ "chillout": {
+  "four": {
+   "places": 59,
+   "clear": 2,
+   "at": [
+    0.9,
+    10.11,
+    0.75
+   ],
+   "yaw": 0.0,
+   "mean_ray": 3.9,
+   "shortest_ray": 0.6,
+   "step": 0.0,
+   "formation": "ring"
+  },
+  "two": {
+   "places": 59,
+   "clear": 27,
+   "at": [
+    2.84,
+    7.75,
+    0.75
+   ],
+   "yaw": 0.0,
+   "mean_ray": 5.0,
+   "shortest_ray": 2.4,
+   "step": 0.0,
+   "formation": "ring"
+  }
+ },
+ "damnation": {
+  "four": {
+   "places": 167,
+   "clear": 2,
+   "at": [
+    1.1,
+    -1.33,
+    7.58
+   ],
+   "yaw": 90.0,
+   "mean_ray": 9.1,
+   "shortest_ray": 3.6,
+   "step": 0.85,
+   "refused_reach": 0,
+   "formation": "rect",
+   "grid": 1.25
+  },
+  "two": {
+   "places": 145,
+   "clear": 48,
+   "at": [
+    -0.61,
+    -0.04,
+    8.2
+   ],
+   "yaw": 45.0,
+   "mean_ray": 9.5,
+   "shortest_ray": 4.7,
+   "step": 0.0,
+   "formation": "ring",
+   "structure_ms": 2.75,
+   "tried": [
+    [
+     "11.55,1.11,0 yaw 45",
+     0.15
+    ],
+    [
+     "-0.61,-0.04,8.2 yaw 45",
+     2.75
+    ]
+   ]
+  }
+ },
+ "hangemhigh": {
+  "four": {
+   "places": 200,
+   "clear": 90,
+   "at": [
+    21.01,
+    3.73,
+    -7.95
+   ],
+   "yaw": 0.0,
+   "mean_ray": 10.8,
+   "shortest_ray": 3.6,
+   "step": 0.0,
+   "formation": "ring"
+  },
+  "two": {
+   "places": 200,
+   "clear": 278,
+   "at": [
+    16.15,
+    -3.5,
+    -3.47
+   ],
+   "yaw": 45.0,
+   "mean_ray": 18.3,
+   "shortest_ray": 9.6,
+   "step": 0.0,
+   "formation": "ring"
+  }
+ },
+ "longest": {
+  "four": {
+   "at": null,
+   "formation": "old",
+   "note": "no place fits: the old place (the first player's spawn, Blood Gulch's middle): surroundings not equal"
+  },
+  "two": {
+   "places": 60,
+   "clear": 14,
+   "at": [
+    10.28,
+    -10.21,
+    -0.6
+   ],
+   "yaw": 22.5,
+   "mean_ray": 3.1,
+   "shortest_ray": 1.0,
+   "step": 0.6,
+   "formation": "ring",
+   "structure_ms": 1.51,
+   "tried": [
+    [
+     "-10.38,-4.25,1.36 yaw 45",
+     0.84
+    ],
+    [
+     "-10.38,-6.55,1.36 yaw 45",
+     0.81
+    ],
+    [
+     "-10.38,-4.25,1.36 yaw 22.5",
+     0.6
+    ],
+    [
+     "-10.38,-4.25,1.36 yaw 67.5",
+     0.91
+    ],
+    [
+     "-10.38,-6.55,1.36 yaw 22.5",
+     0.53
+    ],
+    [
+     "-12.77,-4.25,0.54 yaw 45",
+     0.64
+    ],
+    [
+     "-10.38,-6.55,1.36 yaw 67.5",
+     1.11
+    ],
+    [
+     "-12.77,-6.55,0.54 yaw 45",
+     0.72
+    ],
+    [
+     "12.63,-14.89,0 yaw 67.5",
+     1.06
+    ],
+    [
+     "10.28,-10.21,-0.6 yaw 22.5",
+     1.51
+    ]
+   ]
+  }
+ },
+ "prisoner": {
+  "four": {
+   "places": 87,
+   "clear": 4,
+   "at": [
+    -4.84,
+    0.47,
+    -0.53
+   ],
+   "yaw": 0.0,
+   "mean_ray": 5.4,
+   "shortest_ray": 2.5,
+   "step": 0.12,
+   "formation": "ring"
+  },
+  "two": {
+   "places": 87,
+   "clear": 48,
+   "at": [
+    -7.15,
+    2.89,
+    3.19
+   ],
+   "yaw": 0.0,
+   "mean_ray": 6.3,
+   "shortest_ray": 2.2,
+   "step": 0.01,
+   "formation": "ring"
+  }
+ },
+ "putput": {
+  "four": {
+   "at": null,
+   "formation": "old",
+   "note": "no place fits: the old place (the first player's spawn, Blood Gulch's middle): surroundings not equal"
+  },
+  "two": {
+   "places": 66,
+   "clear": 2,
+   "at": [
+    -18.08,
+    -19.55,
+    2.3
+   ],
+   "yaw": 22.5,
+   "mean_ray": 2.4,
+   "shortest_ray": 0.8,
+   "step": 1.4,
+   "formation": "ring"
+  }
+ },
+ "ratrace": {
+  "four": {
+   "places": 91,
+   "clear": 21,
+   "at": [
+    8.24,
+    -22.67,
+    -3.61
+   ],
+   "yaw": 45.0,
+   "mean_ray": 5.6,
+   "shortest_ray": 1.0,
+   "step": 0.0,
+   "formation": "ring"
+  },
+  "two": {
+   "places": 91,
+   "clear": 103,
+   "at": [
+    5.15,
+    -1.03,
+    -0.59
+   ],
+   "yaw": 22.5,
+   "mean_ray": 6.3,
+   "shortest_ray": 1.8,
+   "step": 0.0,
+   "formation": "ring"
+  }
+ },
+ "sidewinder": {
+  "four": {
+   "places": 1226,
+   "clear": 3055,
+   "at": [
+    6.02,
+    33.75,
+    -3.92
+   ],
+   "yaw": 0.0,
+   "mean_ray": 31.3,
+   "shortest_ray": 11.9,
+   "step": 0.0,
+   "formation": "ring"
+  },
+  "two": {
+   "places": 1226,
+   "clear": 3754,
+   "at": [
+    6.02,
+    33.75,
+    -3.92
+   ],
+   "yaw": 0.0,
+   "mean_ray": 31.3,
+   "shortest_ray": 11.9,
+   "step": 0.0,
+   "formation": "ring"
+  }
+ },
+ "wizard": {
+  "four": {
+   "places": 100,
+   "clear": 35,
+   "at": [
+    5.77,
+    6.93,
+    -2.75
+   ],
+   "yaw": 45.0,
+   "mean_ray": 8.3,
+   "shortest_ray": 3.2,
+   "step": 0.0,
+   "formation": "ring"
+  },
+  "two": {
+   "places": 100,
+   "clear": 113,
+   "at": [
+    -6.8,
+    5.69,
+    -2.75
+   ],
+   "yaw": 67.5,
+   "mean_ray": 8.3,
+   "shortest_ray": 3.3,
+   "step": 0.0,
+   "formation": "ring"
+  }
+ }
+}

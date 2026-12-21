@@ -39,6 +39,7 @@ enum
 
 /* ---------- macros */
 
+
 /* ---------- structures */
 
 /* ---------- prototypes */
@@ -84,6 +85,20 @@ boolean material_effect_visible(
 	return visible;
 }
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): material_effect_new's time, inclusive (dc_bench.c's hitch, slot 8) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void material_effect_new_untimed(long definition_index, short effect_index, short material_index, real_point3d const *position, real_vector3d const *normal, struct location const *location, real scale);
+void material_effect_new(long definition_index, short effect_index, short material_index, real_point3d const *position, real_vector3d const *normal, struct location const *location, real scale)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(8);
+
+	material_effect_new_untimed(definition_index, effect_index, material_index, position, normal, location, scale);
+	halo_dc_probe_part_end(8, probe_t);
+}
+#define material_effect_new material_effect_new_untimed
+#endif
 void material_effect_new(
 	long definition_index,
 	short effect_index,
@@ -113,6 +128,10 @@ void material_effect_new(
 
 			if (material->effect.index != NONE)
 			{
+#ifdef IMPACT_DECALS_CUT_BUILT
+				/* port: (phase BH, effects.c) a hit on a body (blood) keeps its decals; any other material's are not made */
+				effect_new_no_decals = !effect_material_is_body(material_index);
+#endif
 				effect_new_unattached_from_markers(
 					material->effect.index,
 					NONE,
@@ -126,6 +145,9 @@ void material_effect_new(
 					NULL,
 					NULL,
 					FALSE);
+#ifdef IMPACT_DECALS_CUT_BUILT
+				effect_new_no_decals = FALSE;
+#endif
 			}
 
 			if (material->sound.index != NONE)
@@ -146,7 +168,24 @@ void material_effect_new(
 
 	return;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef material_effect_new
+#endif
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): material_effect_new_from_point's time, inclusive (dc_bench.c's hitch, slot 8) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void material_effect_new_from_point_untimed(long definition_index, short effect_index, real_point3d const *position, real scale);
+void material_effect_new_from_point(long definition_index, short effect_index, real_point3d const *position, real scale)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(8);
+
+	material_effect_new_from_point_untimed(definition_index, effect_index, position, scale);
+	halo_dc_probe_part_end(8, probe_t);
+}
+#define material_effect_new_from_point material_effect_new_from_point_untimed
+#endif
 void material_effect_new_from_point(
 	long definition_index,
 	short effect_index,
@@ -199,5 +238,8 @@ void material_effect_new_from_point(
 
 	return;
 }
+#ifdef HALO_DC_PROBE_HITCH
+#undef material_effect_new_from_point
+#endif
 
 /* ---------- private code */

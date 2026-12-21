@@ -29,6 +29,9 @@ symbols in this file:
 /* ---------- prototypes */
 
 static void predicted_resources_sound_precache(long sound_definition_index);
+#ifdef HALO_DREAMCAST
+void halo_dc_converted_bitmap_predict(long tag_index, long bitmap_index); /* port: dreamcast/src/dc_xbox_pvr.c */
+#endif
 static boolean predicted_resource_valid(struct predicted_resource const *predicted_resource);
 
 /* ---------- globals */
@@ -58,6 +61,12 @@ void predicted_resources_precache(
 		switch (predicted_resource->type)
 		{
 		case _predicted_resource_bitmap:
+#ifdef HALO_DREAMCAST
+			/* port: a converted bitmap is only a header to the texture cache;
+			while the device preloads a map's placed objects, it is read into
+			video memory here (dreamcast/src/dc_xbox_pvr.c) */
+			halo_dc_converted_bitmap_predict(predicted_resource->tag_index, predicted_resource->resource_index);
+#endif
 			_texture_cache_bitmap_get_hardware_format(
 				TAG_BLOCK_GET_ELEMENT(
 					&bitmap_group_get(predicted_resource->tag_index)->bitmaps,

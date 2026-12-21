@@ -30,10 +30,22 @@ BREAKABLE_SURFACES.C
 
 /* ---------- structures */
 
+/* port: the flags on a 4-byte boundary. Every reader takes them as a bit
+vector of longs (breakable_surface_flags_get: the collision tests, bipeds,
+the AI's paths, breakable_surface_extant), and after the one-byte enabled
+they began at an odd offset: a misaligned 32-bit read, which the SH-4
+faults on (strict Flycast, Prisoner's spawn, 2026-10-21; x86 and the Xbox
+read it as it was). The struct is the game state's, three bytes larger */
+#ifdef HALO_DREAMCAST
+#define BREAKABLE_SURFACE_FLAGS_ALIGNED __attribute__((aligned(4)))
+#else
+#define BREAKABLE_SURFACE_FLAGS_ALIGNED
+#endif
+
 struct breakable_surface_globals
 {
 	boolean enabled;
-	byte breakable_surface_flags[MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO][32];
+	byte breakable_surface_flags[MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO][32] BREAKABLE_SURFACE_FLAGS_ALIGNED;
 	struct breakable_surface_datum breakable_surfaces[MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO][MAXIMUM_BREAKABLE_SURFACES_PER_MAP];
 };
 
@@ -82,7 +94,7 @@ with more than MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO: the retail ones have
 at most 13), or a breakable surface past MAXIMUM_BREAKABLE_SURFACES_PER_MAP
 (the retail bsps have at most 32), reads and writes instead: never broken */
 static struct breakable_surface_datum breakable_surface_scratch;
-static byte breakable_surface_flags_scratch[32];
+static byte breakable_surface_flags_scratch[32] BREAKABLE_SURFACE_FLAGS_ALIGNED; /* port: (as the globals') */
 /* port: whether a map's malformed breakable surface was reported (once) */
 static boolean warned_about_breakable_surfaces;
 

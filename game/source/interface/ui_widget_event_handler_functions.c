@@ -929,6 +929,7 @@ symbols in this file:
 #include "interface/ui_widget_definitions.h"
 #include "custom_edition_maps.h" /* port: port/linux/game/custom_edition_maps.c */
 #include "saved games/saved_game_files.h"
+#include "text/text_group.h" /* port: the default profiles' names */
 #include "text/unicode.h"
 #include "halo_menus.h" /* port: PC_MENU_FUNCTION_BASE */
 
@@ -4075,6 +4076,29 @@ static boolean playlist_profile_change_slayer_rules(
 	return FALSE;
 }
 
+/* port: a default profile (Default, Inverted ...) has no name of its own: the profile list shows its name from
+"default_player_profile_names", so the multiplayer name check, which asks for a visible one, takes that name for
+it (the Xbox's menus let a default profile play; OpenCE's check refused it, and the Dreamcast build's discs have
+no other profile to pick until the player makes one with the virtual keyboard) */
+static void player_profile_default_name_fill(
+	struct player_profile *profile)
+{
+	long names_tag_index;
+	wchar_t const *name;
+
+	if (!TEST_FLAG(profile->flags, _player_profile_default_profile_bit) || profile->player_name[0])
+		return;
+	names_tag_index = tag_loaded(UNICODE_STRING_LIST_TAG, "ui\\shell\\strings\\default_player_profile_names");
+	if (names_tag_index == NONE)
+		return;
+	name = unicode_string_list_get_string(names_tag_index, (short)(profile->flags >> 8));
+	if (name)
+	{
+		ustrncpy(profile->player_name, name, MAXIMUM_PLAYER_PROFILE_NAME_LENGTH - 1);
+		profile->player_name[MAXIMUM_PLAYER_PROFILE_NAME_LENGTH - 1] = 0;
+	}
+}
+
 static boolean player_profile_set_for_game_1wide(
 	struct widget_instance *widget,
 	struct event_record *event,
@@ -4106,6 +4130,7 @@ static boolean player_profile_set_for_game_1wide(
 	{
 		/* port: not a profile whose name the host's ban command could not
 		name (one made before names were checked: player_name_valid) */
+		player_profile_default_name_fill(&profile);
 		if (!player_name_valid(profile.player_name, NUMBEROF(profile.player_name)))
 		{
 			display_error_text_deferred(
@@ -6183,6 +6208,7 @@ boolean ui_widget_port_multiplayer_player(
 
 	if (controller_index < 0 || controller_index >= 4 || !player_profile_get(profile_index, &profile))
 		return FALSE;
+	player_profile_default_name_fill(&profile);
 	if (!player_name_valid(profile.player_name, NUMBEROF(profile.player_name)))
 	{
 		display_error_text_deferred(

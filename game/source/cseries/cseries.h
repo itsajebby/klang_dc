@@ -102,9 +102,36 @@ enum
 	#define MATCH_LINE(line) line
 #endif
 
+#ifdef HALO_DC_LEAN_ASSERT
+/* port: (build.py, off with --assert-messages; an internal note, the
+image's room) every assertion keeps its check and what it does when the check
+fails (a fatal one stops, a warning goes on), but not what it says: its
+expression, its file and its message are strings and loads in the image (about
+3,800 of them, 100 KB and more). dc_assert_failed (dreamcast/src/dc_assert.c)
+writes the address of the failure, which addr2line on the build's halo.elf
+turns into the file and line. */
+void dc_assert_failed(int fatal);
+#define match_halt(file, line) do { dc_assert_failed(TRUE); halt_and_catch_fire(); } while (FALSE);
+#define match_vhalt(file, line, string) do { dc_assert_failed(TRUE); halt_and_catch_fire(); } while (FALSE);
+#else
 #define match_halt(file, line) do { display_assert(NULL, MATCH_FILE(file), MATCH_LINE(line), TRUE); halt_and_catch_fire(); } while (FALSE);
 #define match_vhalt(file, line, string) do { display_assert(string, MATCH_FILE(file), MATCH_LINE(line), TRUE); halt_and_catch_fire(); } while (FALSE);
-#ifdef HALO_RELEASE
+#endif
+#if defined(HALO_DC_ASSERTS_OUT) && defined(HALO_DC_LEAN_ASSERT)
+/* port: phase N138's AX (the project plan D-next (AX); build.py, on without --debug-text, --no-asserts-out
+bisects): the assertions as the Xbox's release build had them, out. The expression is still evaluated, so
+one that does work (a call that writes) keeps it; one that only tests is dead code the compiler drops. A
+failed assertion no longer stops the game (the user's yes, 2026-11-28). The halts stay */
+#define match_assert(file, line, expr) if (!(expr)) { }
+#define match_vassert(file, line, expr, string) if (!(expr)) { }
+#define match_warn(file, line, expr) if (!(expr)) { }
+#define match_vwarn(file, line, expr, string) if (!(expr)) { }
+#elif defined(HALO_DC_LEAN_ASSERT)
+#define match_assert(file, line, expr) if (!(expr)) { dc_assert_failed(TRUE); system_exit(-1); }
+#define match_vassert(file, line, expr, string) if (!(expr)) { dc_assert_failed(TRUE); system_exit(-1); }
+#define match_warn(file, line, expr) if (!(expr)) { dc_assert_failed(FALSE); }
+#define match_vwarn(file, line, expr, string) if (!(expr)) { dc_assert_failed(FALSE); }
+#elif defined(HALO_RELEASE)
 /* release builds of the native ports (configure.py --release): like the
 retail game, a failed assertion does not stop the game, but it is noted in
 debug.txt (release_assert_failed, cseries.c). The expressions are evaluated
@@ -198,6 +225,10 @@ char *strupr(char *string);
 char *strlwr(char *string);
 char *csprintf(char *buffer, char *format, ...);
 void display_assert(char *information, char *file, long line, boolean fatal);
+#ifdef HALO_DC_LEAN_ASSERT
+/* (the game's direct calls, written out where a decompiled assert was not a macro) */
+#define display_assert(information, file, line, fatal) dc_assert_failed(fatal)
+#endif
 #ifdef HALO_RELEASE
 void release_assert_failed(char const *information, char const *file, long line, boolean fatal);
 #endif
@@ -270,7 +301,36 @@ void stack_walk_disregard_symbol_names(boolean disregard);
 #ifndef BUILDING_CSERIES
 #define memcmp csmemcmp
 #define memmove csmemmove
+#if defined(HALO_DC_SMALL_COPIES) || defined(HALO_DC_N72_AB)
+/* port: a copy or fill of a small constant size inline (build.py
+--small-copies; the A/B disc's window --n72-ab): __builtin_memcpy and
+__builtin_memset, which GCC makes word moves where the types give the
+alignment and a call to newlib's otherwise, in place of csmemcpy's checks,
+then SH4ZAM's wrapper, then newlib's (three calls for a matrix's 48 bytes:
+matrix4x3_multiply's 535 a frame at CTF 4p). The same bytes */
+#ifdef HALO_DC_N72_AB
+extern unsigned int dc_ab_flags3;
+#define CS_SMALL_COPIES (dc_ab_flags3 & (1u << 1))
+#else
+#define CS_SMALL_COPIES 1
+#endif
+static inline __attribute__((always_inline)) void *cs_memcpy(void *destination, const void *source,
+	unsigned long size)
+{
+	if (CS_SMALL_COPIES && __builtin_constant_p(size) && size <= 64)
+		return __builtin_memcpy(destination, source, size);
+	return csmemcpy(destination, source, size);
+}
+static inline __attribute__((always_inline)) void *cs_memset(void *buffer, long c, unsigned long size)
+{
+	if (CS_SMALL_COPIES && __builtin_constant_p(size) && size <= 64)
+		return __builtin_memset(buffer, (int)c, size);
+	return csmemset(buffer, c, size);
+}
+#define memset cs_memset
+#else
 #define memset csmemset
+#endif
 #define strcat csstrcat
 #define strcmp csstrcmp
 #define strncat csstrncat
@@ -279,7 +339,11 @@ void stack_walk_disregard_symbol_names(boolean disregard);
 #define strtok csstrtok
 #define strlen csstrlen
 #define strcpy csstrcpy
+#if defined(HALO_DC_SMALL_COPIES) || defined(HALO_DC_N72_AB)
+#define memcpy cs_memcpy
+#else
 #define memcpy csmemcpy
+#endif
 
 #define match_malloc(file, line, size) debug_malloc(size, FALSE, MATCH_FILE(file), MATCH_LINE(line))
 #define match_free(file, line, ptr) debug_free(ptr, MATCH_FILE(file), MATCH_LINE(line))
@@ -332,13 +396,33 @@ extern const union real_rgb_color *global_real_rgb_violet;
 
 /* ---------- public code */
 
+/* (libm's rint of a double, to nearest and ties to even: phase N56's L made it in single precision, and the console
+read +0.4 to +0.6 ms for it, discs 185-187: it stays this) */
+#ifdef HALO_DC_PROBE_N152
+/* port: PROBE (phase N152, the maths survey): rint's long by dc_n152_probe.c's halo_dc_rint_long, not libm's rint:
+the same long for every double (its comment). Out of line, so its double-precision window (FPSCR.PR) holds no other
+code: GCC 15 can schedule a float fabs or fneg inside such a window (real_math.h, sine) */
+long halo_dc_rint_long(double x);
+#ifdef HALO_DC_PROBE_N152_CHECK
+long halo_dc_n152_rint_check(double x); /* dc_n152_probe.c: libm's rint against it, counted */
+#define HALO_RINT_VALUE(value) halo_dc_n152_rint_check((double)(value))
+#define HALO_RINT_PRODUCT(x, s) halo_dc_n152_rint_check((double)(x) * (s))
+#else
+#define HALO_RINT_VALUE(value) halo_dc_rint_long((double)(value))
+#define HALO_RINT_PRODUCT(x, s) halo_dc_rint_long((double)(x) * (s))
+#endif
+#else
+#define HALO_RINT_VALUE(value) ((long)__builtin_rint((double)(value)))
+#define HALO_RINT_PRODUCT(x, s) ((long)__builtin_rint((double)(x) * (s)))
+#endif
+
 __inline long fast_ftol(
 	real value)
 {
 	long result;
 
 	/* FISTP: round to nearest under the default control word */
-	result = (long)__builtin_rint((double)value);
+	result = HALO_RINT_VALUE(value);
 
 	return result;
 }

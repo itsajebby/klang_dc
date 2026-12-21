@@ -853,11 +853,30 @@ static void playlist_profile_write(
 		variant,
 		sizeof(struct game_variant));
 
+#ifdef HALO_DREAMCAST
+	/* port: the write's file I/O (saved_game_file_open, the save root's store) reaches 86 KB of stack
+	(build.py --stacks, the LAN menus task: 86,056 bytes at Save Changes), where CreateThread gives the
+	16 KB floor: "Thread stack underrun", KOS stopping the thread; 64 KB did not do either. It gets
+	128 KB for as long as it runs (xbox_kernel.c, halo_dc_thread_stack_floor) */
+	{
+		extern unsigned long halo_dc_thread_stack_floor;
+		unsigned long floor = halo_dc_thread_stack_floor;
+
+		halo_dc_thread_stack_floor = 0x20000;
+		create_thread(
+			0,
+			playlist_profile_write_thread_proc,
+			&playlist_profile_globals.thread_input,
+			&playlist_profile_globals.thread);
+		halo_dc_thread_stack_floor = floor;
+	}
+#else
 	create_thread(
 		0,
 		playlist_profile_write_thread_proc,
 		&playlist_profile_globals.thread_input,
 		&playlist_profile_globals.thread);
+#endif
 
 	return;
 }

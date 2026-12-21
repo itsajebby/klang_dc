@@ -1,0 +1,116 @@
+# KLANG! for Windows x64: builds the app and its installer on GitHub's Windows runner (phase WINEXE). The same steps as
+# dreamcast/tools/builder/win/build_windows.ps1, which is what to run on your own PC. Started by hand (Actions, "windows", Run workflow);
+# it needs the kit zip (the Mac's payload data, no game data): by default the KLANG-0.1-windows.zip asset of a published release.
+name: windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "the release whose kit zip is the payload (it must carry the kit asset)"
+        required: false
+        default: "v0.1"
+      kit_asset:
+        description: "the kit's asset name in that release"
+        required: false
+        default: "KLANG-0.1-windows.zip"
+      kit_url:
+        description: "or any https URL of the kit zip (used instead of the release when given)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      MKDCDISC_COMMIT: 2b98b0d
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Python 3.13 (x64, with tkinter)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: x64
+
+      - name: MSYS2 (MinGW-w64 gcc, meson)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git
+            mingw-w64-x86_64-autotools
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-libtool
+            mingw-w64-x86_64-make
+            mingw-w64-x86_64-libiconv
+            mingw-w64-x86_64-libpng
+            mingw-w64-x86_64-git
+            mingw-w64-x86_64-meson
+
+      - name: Build mkdcdisc from source
+        shell: msys2 {0}
+        run: |
+          set -e
+          cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+          git clone https://gitlab.com/simulant/mkdcdisc
+          cd mkdcdisc
+          git checkout "$MKDCDISC_COMMIT"
+          git apply --ignore-whitespace "$(cygpath -u "$GITHUB_WORKSPACE")/dreamcast/tools/builder/mkdcdisc-px.patch"
+          meson setup builddir
+          meson compile -C builddir
+          ./builddir/mkdcdisc.exe -h | head -3
+
+      - name: Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Get the kit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIT_URL: ${{ inputs.kit_url }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          KIT_ASSET: ${{ inputs.kit_asset }}
+          REPO: ${{ github.repository }}
+        run: |
+          New-Item -ItemType Directory -Force kit-download | Out-Null
+          if ($env:KIT_URL) {
+            Invoke-WebRequest -Uri $env:KIT_URL -OutFile "kit-download/kit.zip"
+          } else {
+            gh release download $env:RELEASE_TAG --repo $env:REPO --pattern $env:KIT_ASSET --dir kit-download
+            Get-ChildItem kit-download | Rename-Item -NewName "kit.zip"
+          }
+          Get-ChildItem kit-download
+
+      - name: Build KLANG.exe and the installer
+        shell: pwsh
+        run: |
+          $ms = "${{ steps.msys2.outputs.msys2-location }}"
+          ./dreamcast/tools/builder/win/build_windows.ps1 `
+            -Kit "$PWD\kit-download\kit.zip" `
+            -Mkdcdisc "$PWD\mkdcdisc\builddir\mkdcdisc.exe" `
+            -Msys2 $ms
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: KLANG-windows-installer
+          path: |
+            dist/KLANG-*-setup.exe
+            dist/KLANG-*-setup.exe.sha256
+          if-no-files-found: error
+
+      - name: Upload the app folder (for testing without installing)
+        uses: actions/upload-artifact@v4
+        with:
+          name: KLANG-windows-app
+          path: dist/KLANG
+          if-no-files-found: error

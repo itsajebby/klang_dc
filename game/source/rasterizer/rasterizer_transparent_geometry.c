@@ -93,6 +93,41 @@ symbols in this file:
 #include "shaders/shader_definitions.h"
 #include "shaders/shaders.h"
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
+#if defined(HALO_DC_TRANSPARENT_BATCH_AB)
+#include "dc_bench.h"
+#define TRANSPARENT_BATCH (DC_AB(DC_AB_TRANSPARENT_BATCH) != 0)
+#elif defined(HALO_DC_TRANSPARENT_BATCH)
+#define TRANSPARENT_BATCH 1
+#endif
+/* port: (build.py --unlit-runs: phase DUDP's DU; its A/B's window; its
+check, which draws each group by its own set-up and has the native draw
+compare what the run's first set up) */
+#if defined(HALO_DC_UNLIT_RUNS_AB)
+#include "dc_bench.h"
+#define UNLIT_RUNS (DC_AB3(DC_AB3_UNLIT_RUNS) != 0)
+#elif defined(HALO_DC_UNLIT_RUNS) || defined(HALO_DC_UNLIT_RUNS_CHECK)
+#define UNLIT_RUNS 1
+#endif
+#if defined(UNLIT_RUNS) || defined(HALO_DC_EFFECTS_CENSUS)
+#include "dc_xbox_native.h"
+#endif
+/* port: (build.py --transparent-empty: N67's T0; its A/B's window; its
+check, which finds the groups and draws them anyway) */
+#if defined(HALO_DC_TRANSPARENT_EMPTY) || defined(HALO_DC_TRANSPARENT_EMPTY_AB) || defined(HALO_DC_TRANSPARENT_EMPTY_CHECK)
+#define TRANSPARENT_EMPTY_BUILT 1
+#include "dc_bench.h"
+#include "dc_xbox_native.h"
+#if defined(HALO_DC_TRANSPARENT_EMPTY_CHECK)
+#define TRANSPARENT_EMPTY 0
+#elif defined(HALO_DC_TRANSPARENT_EMPTY_AB)
+#define TRANSPARENT_EMPTY (DC_AB2(DC_AB2_TRANSPARENT_EMPTY) != 0)
+#else
+#define TRANSPARENT_EMPTY 1
+#endif
+#endif
+#ifdef HALO_DC_EFFECTS_CENSUS
+#include "dc_effects_census.h" /* port: DIAGNOSTIC, the effects line by class */
+#endif
 
 /* ---------- constants */
 
@@ -162,6 +197,10 @@ static struct transparent_geometry_group *transparent_geometry_groups2 = NULL;
 static long transparent_geometry_group_count = 0;
 static long transparent_geometry_group_count2 = 0;
 static short *transparent_geometry_group_sorted_indices = NULL;
+#ifdef HALO_DC_EFFECTS_CENSUS
+/* port: DIAGNOSTIC, the census class that made each group (dc_effects_census.h) */
+static signed char transparent_geometry_group_census_class[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+#endif
 static short transparent_geometry_next_group_sorted_index = 0;
 
 
@@ -349,6 +388,16 @@ struct transparent_geometry_group *rasterizer_transparent_geometry_new_group(
 		group = transparent_geometry_groups + group_index;
 		group->sorted_index = group_index;
 		transparent_geometry_group_count = group_index + 1;
+#ifdef HALO_DC_EFFECTS_CENSUS
+		/* port: (a group made outside an effect's class is a model's) */
+		transparent_geometry_group_census_class[group_index] =
+			(signed char)(dc_effects_census_current() == DC_EFFECTS_CENSUS_OUTSIDE ?
+				DC_EFFECTS_CENSUS_MODEL_TRANSPARENT :
+				dc_effects_census_current() == DC_EFFECTS_CENSUS_PARTICLE_SYSTEMS ?
+				DC_EFFECTS_CENSUS_PARTICLE_SYSTEM_DRAWS : /* (phase DUDP: their draws apart) */
+				dc_effects_census_current() == DC_EFFECTS_CENSUS_CONTRAILS ?
+				DC_EFFECTS_CENSUS_CONTRAIL_DRAWS : dc_effects_census_current());
+#endif
 	}
 
 	return group;
@@ -519,11 +568,7 @@ static void rasterizer_sort_external(
 		sizeof(*transparent_geometry_group_sorted_indices),
 		group_sorted_indices_cmpfn);
 
-	/* port: move model packets next to their glass surface, leaving other
-	   packets on their original side of every surface. */
-	rasterizer_transparent_geometry_order_models(
-		transparent_geometry_group_sorted_indices, transparent_geometry_group_count);
-
+	/* port: the Xbox's code (D6: transparent groups sorted by centroid only; an internal note) */
 	for (group_index = 0; group_index<transparent_geometry_group_count; group_index++)
 	{
 		transparent_geometry_groups[transparent_geometry_group_sorted_indices[group_index]].sorted_index = group_index;
@@ -531,6 +576,63 @@ static void rasterizer_sort_external(
 
 	return;
 }
+
+#ifdef TRANSPARENT_BATCH
+/* port: (--transparent-batch's runs) a group whose order among an order-free
+run's does not matter: the structure's (T), and with --unlit-runs an
+additive dynamic unlit draw's; two such drawn together by one set-up */
+static boolean transparent_order_free(
+	struct transparent_geometry_group const *group)
+{
+#ifdef UNLIT_RUNS
+	if (UNLIT_RUNS && rasterizer_transparent_geometry_unlit_free(group))
+		return TRUE;
+#endif
+	return rasterizer_transparent_geometry_batch_free(group);
+}
+
+static boolean transparent_order_same(
+	struct transparent_geometry_group const *a,
+	struct transparent_geometry_group const *b)
+{
+#ifdef UNLIT_RUNS
+	if (UNLIT_RUNS && rasterizer_transparent_geometry_unlit_run(a))
+		return rasterizer_transparent_geometry_unlit_run(b) && rasterizer_transparent_geometry_unlit_same(a, b);
+	if (UNLIT_RUNS && rasterizer_transparent_geometry_unlit_run(b))
+		return FALSE;
+#endif
+	return rasterizer_transparent_geometry_batch_same(a, b);
+}
+#endif
+
+#if defined(HALO_DC_EFFECTS_CENSUS) && defined(DC_TRANSPARENT_BATCH_BUILT)
+/* port: DIAGNOSTIC (phase DUDP) the sorted list's dynamic unlit draws, and
+those that could share the set-up of the one before them */
+static void transparent_unlit_census(
+	void)
+{
+	long index;
+
+	for (index = 0; index < transparent_geometry_group_count; index++)
+	{
+		struct transparent_geometry_group const *group =
+			transparent_geometry_groups + transparent_geometry_group_sorted_indices[index];
+
+		if (!rasterizer_transparent_geometry_unlit_run(group))
+			continue;
+		dc_effects_census_add(DC_EFFECTS_CENSUS_UNLIT_GROUPS, 1);
+		if (rasterizer_transparent_geometry_unlit_free(group))
+			dc_effects_census_add(DC_EFFECTS_CENSUS_UNLIT_FREE, 1);
+		if (index > 0 && rasterizer_transparent_geometry_unlit_run(transparent_geometry_groups +
+			transparent_geometry_group_sorted_indices[index - 1]) &&
+			rasterizer_transparent_geometry_unlit_same(group, transparent_geometry_groups +
+			transparent_geometry_group_sorted_indices[index - 1]))
+		{
+			dc_effects_census_add(DC_EFFECTS_CENSUS_UNLIT_ADJACENT, 1);
+		}
+	}
+}
+#endif
 
 void rasterizer_transparent_geometry_draw(
 	boolean water)
@@ -556,6 +658,60 @@ void rasterizer_transparent_geometry_draw(
 
 		rasterizer_transparent_geometry_groups_begin();
 		rasterizer_debug_options.transparent_pixel_counter_active = FALSE;
+#ifdef TRANSPARENT_BATCH
+		/* port: (--transparent-batch: N67's lever T) each run of groups whose
+		order does not matter (rasterizer_transparent_geometry_batch_free),
+		its groups of one shader brought together, in their order: the same
+		pixels, as the run's blends add */
+		if (TRANSPARENT_BATCH && !water)
+		{
+			long first = transparent_geometry_group_index;
+
+			while (first < transparent_geometry_group_count)
+			{
+				long last = first, k, j, placed = 0;
+				short run[512];
+				boolean taken[512];
+
+				while (last < transparent_geometry_group_count && last - first < 512 &&
+					transparent_order_free(
+						transparent_geometry_groups + transparent_geometry_group_sorted_indices[last]))
+				{
+					last++;
+				}
+				if (last - first > 2)
+				{
+					csmemset(taken, 0, sizeof(taken));
+					for (k = first; k < last; k++)
+					{
+						struct transparent_geometry_group const *group;
+
+						if (taken[k - first])
+							continue;
+						group = transparent_geometry_groups + transparent_geometry_group_sorted_indices[k];
+						for (j = k; j < last; j++)
+						{
+							if (!taken[j - first] && transparent_order_same(group,
+								transparent_geometry_groups + transparent_geometry_group_sorted_indices[j]))
+							{
+								run[placed++] = transparent_geometry_group_sorted_indices[j];
+								taken[j - first] = TRUE;
+							}
+						}
+					}
+					csmemcpy(&transparent_geometry_group_sorted_indices[first], run, placed * sizeof(run[0]));
+				}
+				first = last > first ? last : first + 1;
+			}
+		}
+#endif
+#if defined(HALO_DC_EFFECTS_CENSUS) && defined(DC_TRANSPARENT_BATCH_BUILT)
+		if (!water)
+			transparent_unlit_census();
+#endif
+#ifdef HALO_DC_PROBE_KINDS
+		int kind_saved = dc_kind_switch(dc_kind_current, dc_kind_slot);
+#endif
 		while (transparent_geometry_group_index < transparent_geometry_group_count)
 		{
 			struct transparent_geometry_group *group =
@@ -575,6 +731,21 @@ void rasterizer_transparent_geometry_draw(
 				}
 			}
 
+#ifdef HALO_DC_PROBE_KINDS
+			/* (phase G2's probe: the group's object's kind; the loop's put back after it) */
+			if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit))
+				dc_kind_enter(DC_KIND_FIRST_PERSON);
+			else if (dc_kind_of_any(group->object_index) != DC_KIND_NONE)
+			{
+				dc_kind_enter_object(group->object_index);
+#ifdef HALO_DC_PROBE_N144
+				if (dc_kind_current == DC_KIND_BIPED) /* PROBE (phase N144's stages: a biped's transparent groups) */
+					dc_kind_enter(DC_KIND_T_BIPED);
+#endif
+			}
+			else
+				dc_kind_enter(DC_KIND_NONE);
+#endif
 			if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit))
 			{
 				match_assert(
@@ -604,9 +775,190 @@ void rasterizer_transparent_geometry_draw(
 					!first_person_flag);
 			}
 
+#ifdef TRANSPARENT_EMPTY_BUILT
+			/* port: (--transparent-empty) a group that would send nothing, left
+			before its set-up (the check: drawn, and what it sent counted) */
+#ifdef HALO_DC_TRANSPARENT_EMPTY_CHECK
+			/* (the check: every group tested, drawn, and what it sent counted) */
+			if (!water && rasterizer_transparent_geometry_get_group_pending_status(group))
+			{
+				rasterizer_transparent_geometry_group_empty(group);
+				dc_native_transparent_empty_check(1);
+				rasterizer_transparent_geometry_group_draw(group, FALSE);
+				dc_native_transparent_empty_check(0);
+				transparent_geometry_group_index++;
+				continue;
+			}
+#else
+			if (TRANSPARENT_EMPTY && !water && rasterizer_transparent_geometry_get_group_pending_status(group))
+			{
+				boolean empty;
+#ifdef HALO_DC_EFFECTS_CENSUS
+				/* (the test charged to the group's class, as its draw is) */
+				int census_class = dc_effects_census_enter(transparent_geometry_group_census_class[
+					transparent_geometry_group_sorted_indices[transparent_geometry_group_index]]);
+#endif
+
+				empty = rasterizer_transparent_geometry_group_empty(group);
+#ifdef HALO_DC_EFFECTS_CENSUS
+				dc_effects_census_enter(census_class);
+#endif
+				if (empty)
+				{
+					rasterizer_transparent_geometry_set_group_pending_status(group, FALSE);
+					transparent_geometry_group_index++;
+					continue;
+				}
+			}
+#endif
+#endif
+#ifdef HALO_DC_EFFECTS_CENSUS
+			{
+				/* port: (charged to the class that made the group) */
+				int census_class = dc_effects_census_enter(transparent_geometry_group_census_class[
+					transparent_geometry_group_sorted_indices[transparent_geometry_group_index]]);
+
+				rasterizer_transparent_geometry_group_draw(group, FALSE);
+				dc_effects_census_enter(census_class);
+			}
+#else
+#ifdef TRANSPARENT_BATCH
+			/* port: (--transparent-batch) the group's run of one shader, drawn by
+			its set-up (rasterizer_transparent_geometry_group_draw__internal) */
+			if (TRANSPARENT_BATCH && !water && rasterizer_transparent_geometry_batch_free(group) &&
+				rasterizer_transparent_geometry_get_group_pending_status(group))
+			{
+				/* (count: the batch's groups; consumed: the run's, with those
+				--transparent-empty leaves out) */
+				long count = 1, consumed = 1;
+
+				rasterizer_transparent_batch[0] = group;
+				while (transparent_geometry_group_index + consumed < transparent_geometry_group_count &&
+					count < TRANSPARENT_BATCH_MOST)
+				{
+					struct transparent_geometry_group *next = transparent_geometry_groups +
+						transparent_geometry_group_sorted_indices[transparent_geometry_group_index + consumed];
+
+					if (!rasterizer_transparent_geometry_batch_free(next) ||
+						!rasterizer_transparent_geometry_batch_same(group, next) ||
+						!rasterizer_transparent_geometry_get_group_pending_status(next))
+					{
+						break;
+					}
+					consumed++;
+#ifdef TRANSPARENT_EMPTY_BUILT
+					if (TRANSPARENT_EMPTY && rasterizer_transparent_geometry_group_empty(next))
+						continue;
+#endif
+					rasterizer_transparent_batch[count++] = next;
+				}
+				rasterizer_transparent_batch_count = count;
+				rasterizer_transparent_geometry_group_draw(group, FALSE);
+				rasterizer_transparent_batch_count = 0;
+				{
+					/* (the count, said once in a while) */
+					static unsigned long batches, groups, draws;
+					extern unsigned long dc_pvr_frames(void);
+
+					batches += count > 1;
+					groups += count;
+					if (++draws % 20000 == 0)
+						printf("halo: transparent batch: %lu order-free draws, %lu of them in %lu batches of a shader "
+							"(frame %lu)\n", draws, groups - (draws - batches), batches, dc_pvr_frames());
+				}
+				while (--consumed > 0)
+				{
+					rasterizer_transparent_geometry_set_group_pending_status(
+						transparent_geometry_groups +
+						transparent_geometry_group_sorted_indices[++transparent_geometry_group_index], FALSE);
+				}
+				transparent_geometry_group_index++;
+				continue;
+			}
+#endif
+#ifdef UNLIT_RUNS
+			/* port: (--unlit-runs: phase DUDP's DU) the group's run of
+			adjacent dynamic unlit draws of one shader, bitmap and flags, in their
+			order, drawn by its set-up: the same pixels for any blend (the check:
+			each by its own set-up, the native draw comparing what it makes with
+			the run's first) */
+			if (UNLIT_RUNS && !water && rasterizer_transparent_geometry_unlit_run(group) &&
+				rasterizer_transparent_geometry_get_group_pending_status(group))
+			{
+				long count = 1;
+
+				rasterizer_transparent_batch[0] = group;
+				while (transparent_geometry_group_index + count < transparent_geometry_group_count &&
+					count < TRANSPARENT_BATCH_MOST)
+				{
+					struct transparent_geometry_group *next = transparent_geometry_groups +
+						transparent_geometry_group_sorted_indices[transparent_geometry_group_index + count];
+
+					if (!rasterizer_transparent_geometry_unlit_run(next) ||
+						!rasterizer_transparent_geometry_unlit_same(group, next) ||
+						!rasterizer_transparent_geometry_get_group_pending_status(next))
+					{
+						break;
+					}
+					rasterizer_transparent_batch[count++] = next;
+				}
+#ifdef HALO_DC_UNLIT_RUNS_CHECK
+				{
+					long part;
+
+					for (part = 0; part < count; part++)
+					{
+						dc_native_transparent_batch(count > 1 ? (part ? 2 : 1) : 0);
+						rasterizer_transparent_geometry_group_draw(
+							(struct transparent_geometry_group *)rasterizer_transparent_batch[part], FALSE);
+					}
+					dc_native_transparent_batch(0);
+				}
+#else
+				rasterizer_transparent_batch_count = count;
+				rasterizer_transparent_geometry_group_draw(group, FALSE);
+				rasterizer_transparent_batch_count = 0;
+#endif
+				{
+					/* (the count, said once in a while) */
+					static unsigned long runs, groups, draws;
+					extern unsigned long dc_pvr_frames(void);
+
+					runs += count > 1;
+					groups += count;
+					if (++draws % 5000 == 0)
+						printf("halo: unlit runs: %lu set-ups for %lu dynamic unlit draws, %lu runs (frame %lu)\n",
+							draws, groups, runs, dc_pvr_frames());
+				}
+				while (--count > 0)
+				{
+					rasterizer_transparent_geometry_set_group_pending_status(
+						transparent_geometry_groups +
+						transparent_geometry_group_sorted_indices[++transparent_geometry_group_index], FALSE);
+				}
+				transparent_geometry_group_index++;
+				continue;
+			}
+#endif
+#ifdef HALO_DC_PROBE_N142
+			{
+				/* PROBE (phase N142's census, render_objects.c; never a play build): a loose item's group timed */
+				void dc_n142_group_begin(long object_index, void const *shader);
+				void dc_n142_group_end(void);
+
+				dc_n142_group_begin(group->object_index, group->shader);
+				rasterizer_transparent_geometry_group_draw(group, FALSE);
+				dc_n142_group_end();
+			}
+#else
 			rasterizer_transparent_geometry_group_draw(group, FALSE);
+#endif
+#endif
 			transparent_geometry_group_index++;
 		}
+#ifdef HALO_DC_PROBE_KINDS
+		dc_kind_leave(kind_saved);
+#endif
 
 		if (!water && global_window_parameters.window_index != NONE)
 		{

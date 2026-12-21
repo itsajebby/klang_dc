@@ -10,7 +10,10 @@ file has inline function assertions.
 
 #include <float.h>
 
+/* port: force-included before its units' own includes (an overlaid header) */
+#include "cseries.h"
 #include "integer_math.h"
+#include "dc_sh4zam.h" /* port: EXPERIMENTAL, build.py --sh4zam (dreamcast/include/dc_sh4zam.h) */
 
 /* ---------- constants */
 
@@ -824,6 +827,13 @@ real_vector3d *matrix4x3_inverse_transform_vector(real_matrix4x3 const *matrix, 
 real_vector3d *matrix4x3_inverse_transform_normal(real_matrix4x3 const *matrix, real_vector3d const *normal, real_vector3d *result);
 real_plane3d *matrix4x3_inverse_transform_plane(real_matrix4x3 const *matrix, real_plane3d const *plane, real_plane3d *result);
 void matrix4x3_multiply(real_matrix4x3 const *a, real_matrix4x3 const *b, real_matrix4x3 *result);
+#if defined(HALO_DC_RENDER_MULTIPLY_FTRV) || defined(HALO_DC_RX_AB)
+/* port: (small-wins RX-F, build.py --render-multiply-ftrv) a render-only product: by ftrv where a's scale is 1 */
+void matrix4x3_multiply_render(real_matrix4x3 const *a, real_matrix4x3 const *b, real_matrix4x3 *result);
+#define MATRIX4X3_MULTIPLY_RENDER matrix4x3_multiply_render
+#else
+#define MATRIX4X3_MULTIPLY_RENDER matrix4x3_multiply
+#endif
 real_matrix3x3 *matrix3x3_transpose(
 	real_matrix3x3 const *matrix,
 	real_matrix3x3 *result);
@@ -914,22 +924,32 @@ extern const real_rectangle3d *global_null_rectangle3d;
 
 /* ---------- public code */
 
+/* port: the trigonometry of reals (floats) in single precision: sinf and
+the others, not OpenCE's double halo_sin (halo_math.h, for results that
+agree across PCs; a Dreamcast agrees with a Dreamcast). Under -m4-single a
+double result switches the FPU to double precision (FPSCR.PR) to convert
+it, and GCC 15 schedules a float fabs or fneg of an odd register inside
+that switch, where the SH-4 reads it as the even register's pair: the sign
+of the wrong register changed. The stick's normalisation (fabs of a sine,
+input_abstraction.c) made every stick pushed left or back read as right or
+forward; sine itself, an animation's blend and the motion tracker had the
+same. Single precision has no switch, and is faster */
 __inline real sine(
 	real angle)
 {
-	return sin(angle);
+	return sinf(angle);
 }
 
 __inline real cosine(
 	real angle)
 {
-	return cos(angle);
+	return cosf(angle);
 }
 
 __inline real tangent(
 	real angle)
 {
-	return tan(angle);
+	return tanf(angle);
 }
 
 #ifdef REAL_MATH_EXTERNAL_ARCTANGENT
@@ -941,20 +961,20 @@ __inline real arctangent(
 	real y,
 	real x)
 {
-	return atan2(y, x);
+	return atan2f(y, x);
 }
 #endif
 
 __inline real arccosine(
 	real x)
 {
-	return acos(x);
+	return acosf(x);
 }
 
 __inline real arcsine(
 	real x)
 {
-	return asin(x);
+	return asinf(x);
 }
 
 #ifdef REAL_MATH_EXTERNAL_SIGNED_ANGULAR_DIFFERENCE
@@ -989,14 +1009,29 @@ real square_root(
 __inline real square_root(
 	real x)
 {
+#if defined(HALO_DC_SH4ZAM_FAST)
+	/* port: SH4ZAM's shz_sqrtf, x times fsrra(x) (0 for 0): an approximation */
+	return x == 0.f ? 0.f : x * halo_dc_fsrra(x);
+#elif defined(HALO_DC_SH4ZAM)
+	/* port: the SH-4's fsqrt, correctly rounded as sqrt((double)x) rounded
+	to float is, so the same result: not newlib's sqrt in software (-Os) or
+	in double precision with a call to check for NaN (-O2) */
+	return halo_dc_fsqrt(x);
+#else
 	return sqrt(x);
+#endif
 }
 #endif
 
 __inline real reciprocal_square_root(
 	real x)
 {
+#if defined(HALO_DC_SH4ZAM_FAST)
+	/* port: SH4ZAM's shz_inv_sqrtf_fsrra: an approximation (fsrra) */
+	return halo_dc_fsrra(x);
+#else
 	return 1.f / square_root(x);
+#endif
 }
 
 __inline real power(
@@ -1328,6 +1363,19 @@ real normalize3d(
 __inline real normalize3d(
 	real_vector3d *v)
 {
+#if defined(HALO_DC_SH4ZAM_FAST)
+	/* port: SH4ZAM's shz_vec3_normalize: the vector times fsrra of its
+	magnitude squared, and the magnitude that times the magnitude squared
+	(no division); under 0.0001 it is 0 and the vector kept, as below */
+	real magnitude_squared = magnitude_squared3d(v);
+	real inverse;
+
+	if (magnitude_squared < _real_epsilon * _real_epsilon)
+		return 0.f;
+	inverse = halo_dc_fsrra(magnitude_squared);
+	scale_vector3d(v, inverse, v);
+	return magnitude_squared * inverse;
+#else
 	real magnitude = magnitude3d(v);
 
 	if (!(_real_epsilon>fabs(magnitude-0.f)))
@@ -1340,6 +1388,7 @@ __inline real normalize3d(
 	}
 
 	return magnitude;
+#endif
 }
 #endif
 

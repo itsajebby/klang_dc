@@ -103,6 +103,27 @@ unsigned long point_physics_update(
 	real radius,
 	real dt);
 
+/* port: (build.py --flag-update-kernel, phase FL) what point_physics_update
+computes the same at every point of a call with _point_physics_ignore_position_bit
+set, made once for a cloth: FALSE where such a call would test a collision or
+draw its debug (the caller then calls point_physics_update) */
+struct point_physics_ignore_position_constants
+{
+	long wind_flags;
+	boolean force_applied;     /* (translational_force && mass != 0) */
+	real dt_over_mass;
+	real gravity_term;         /* ((g T) T) buoyancy dt, added to k */
+	real t;                    /* the friction's lerp toward the wind */
+	real dt;
+};
+
+boolean point_physics_ignore_position_prepare(
+	struct point_physics_definition const *definition,
+	boolean underwater,
+	real radius,
+	real dt,
+	struct point_physics_ignore_position_constants *constants);
+
 /* ---------- globals */
 
 extern boolean debug_point_physics;

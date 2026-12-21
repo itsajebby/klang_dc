@@ -58,10 +58,12 @@ struct lruv_cache_block
 	long user_data;
 };
 
+#ifndef HALO_DC_LRUV_HOST_TEST /* port: (dreamcast/tools/lruv_gaps_test builds this on a 64-bit host) */
 typedef char lruv_cache_size_assert[
 	sizeof(struct lruv_cache) == 0x44 ? 1 : -1];
 typedef char lruv_cache_block_size_assert[
 	sizeof(struct lruv_cache_block) == 0x1C ? 1 : -1];
+#endif
 
 /* ---------- prototypes/LRUV_CACHE.C */
 
@@ -135,6 +137,13 @@ void lruv_debug_to_file(
 
 void lruv_flush(
 	struct lruv_cache *cache);
+
+#ifdef HALO_DC_LRUV_GAPS
+/* port: (phase DH's LRV, build.py --lruv-gaps) a cache's free spans kept in memory the caller gives (game state), so
+lruv_block_new need not walk every block; the memory is lruv_gap_index_allocation_size(maximum_gap_count) bytes */
+long lruv_gap_index_allocation_size(long maximum_gap_count);
+void lruv_gap_index_enable(struct lruv_cache *cache, void *memory, long maximum_gap_count);
+#endif
 
 /* ---------- globals */
 

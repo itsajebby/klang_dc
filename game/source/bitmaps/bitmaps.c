@@ -1086,6 +1086,28 @@ pixel32 bitmap_2d_get_pixel(
 	match_assert("c:\\halo\\SOURCE\\bitmaps\\bitmaps.c", 0x264, point);
 	match_vassert("c:\\halo\\SOURCE\\bitmaps\\bitmaps.c", 0x265, lod>=0.0f && lod<=1.0f, "lod>=0.0f && lod<=1.0f");
 
+#ifdef HALO_DREAMCAST
+	/* port: a bitmap of the map's container (maps/<map>.dcm) never has its
+	Xbox pixels in memory (xbox_texture_cache.c), so its base address is
+	not its pixels: the pixel is its PVR texture's (dreamcast/src/
+	dc_xbox_pvr.c). The objects' lighting samples the structure's lightmaps
+	here (object_lights.c), and was black without it */
+	if (bitmap->tag_index != NONE)
+	{
+		extern int halo_dc_converted_bitmap_pixel(long tag_index, long bitmap_index, float u, float v,
+			unsigned long *pixel);
+		struct bitmap_group *bitmap_group = bitmap_group_get(bitmap->tag_index);
+		long bitmap_index = bitmap - (struct bitmap_data *)bitmap_group->bitmaps.address;
+		unsigned long converted_pixel;
+
+		if (bitmap_index >= 0 && bitmap_index < bitmap_group->bitmaps.count &&
+			halo_dc_converted_bitmap_pixel(bitmap->tag_index, bitmap_index, point->x, point->y, &converted_pixel))
+		{
+			return (pixel32)converted_pixel;
+		}
+	}
+#endif
+
 	if (bitmap->base_address)
 	{
 		if (lod < 1.0f && (short)bitmap->mipmap_count > 0)

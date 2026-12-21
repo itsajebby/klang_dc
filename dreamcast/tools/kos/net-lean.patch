@@ -1,0 +1,755 @@
+The network disc's KOS network, leaner with a broadband adapter (the LAN
+menus task, 2026-11-04): the BBA driver's receive ring 16 KB, not 64 (and
+its packet table, a quarter as long: 48 + 12 KB), and the stacks of the two
+threads the network starts (the BBA's receive worker, the network's work
+queue) 16 KB each, not THD_STACK_SIZE's 32, and the ISO9660 file system's
+caches 4 blocks each, not 16 (64 KB of the heap -> 16); and (LAN M2,
+2026-11-13) TCP's SO_RCVBUF and SO_SNDBUF on a socket with no buffer yet
+set the size only, for connect() and accept() to allocate: the host's
+listening socket held 16 KB it never used, and a joiner's connect()
+allocated its buffers over the ones setsockopt had made, leaking 16 KB a
+connection. And (LAN M2, 2026-11-13) the adapter's interrupt prints
+nothing: "No space in RX buffer" (a full receive ring) is counted
+(halo_bba_rx_full, the net line's rx_full), and the link's messages are
+printed only outside the interrupt. A printf in the interrupt spins on
+stdio's lock when a thread holds it, and stopped the whole console.
+HALO_BBA_RXBSZ,
+HALO_NET_STACK_SIZE and HALO_ISO_CACHE_BLOCKS override the sizes.
+And (phase OP1, build.py --one-program) with HALO_NET_SECTION the
+adapter's receive ring, its packet table and the two threads' stacks are
+static arrays in .halo_net.kos, the one program's network section under
+the game state (heap in split screen), not the heap's. And (phase KST, 2026-11-15) TCP's receive side as RFC 9293 3.10.7.4
+has it, HALO_TCP_RECV (build.py --no-tcp-recv bisects): the window is the
+buffer's free room, out-of-order data waits in it uncharged, in merged
+ranges; a segment partly before rcv.nxt or past the right edge is trimmed
+to the window, not refused or cut against the whole window; a FIN counts
+only at rcv.nxt. KOS's own left rcv.nxt inside a segment cut at the window,
+and refused the sender's whole resend of it for ever. Counters for the
+tcp-echo line either way (halo_tcp_rx_*). And (task W5, 2026-11-18) net_dhcp.c's wait for a lease is HALO_DHCP_WAIT_MS (build.py: 8 s), not 60 s: a dead network
+held a menu for the minute (net_init then returns -1 with the adapter up, DHCP still asking in the work queue). Made
+against KOS 568c3404 with fs_iso9660-gdrom.patch applied.
+
+Not applied to the shared KOS: build.py --network-mp copies the files
+from $KOS_BASE, applies this to the copies and links them ahead of
+libkallisti.a, in the network disc's program and the one program. The split-screen disc
+links KOS as it is.
+--- a/kernel/arch/dreamcast/hardware/network/broadband_adapter.c
++++ b/kernel/arch/dreamcast/hardware/network/broadband_adapter.c
+@@ -50,7 +50,13 @@
+ #define BBA_ASIC_IRQ ASIC_IRQ_DEFAULT
+ 
+ /* DMA transfer will be used only if the amount of bytes exceeds that threshold */
++/* (Halo port: HALO_BBA_DMA_THRESHOLD overrides it; build.py --bba-pio, a
++   value no frame reaches, copies every frame with the CPU) */
++#ifdef HALO_BBA_DMA_THRESHOLD
++#define DMA_THRESHOLD HALO_BBA_DMA_THRESHOLD
++#else
+ #define DMA_THRESHOLD 128 // looks like a good value
++#endif
+ 
+ /* Since callbacks will be running with interrupts enabled,
+    it might be a good idea to protect bba_tx with a semaphore from inside.
+@@ -425,7 +431,13 @@
+     asic_evt_remove_handler(ASIC_EVT_EXP_PCI);
+ }
+ 
+-#define RXBSZ       (64 * 1024) /* must be a power of two */
++/* (Halo port, the network disc: 16 KB, not 64, and the packet table with it
++   (MAX_PKTS): the game's traffic is small datagrams, and the 48 + 12 KB are
++   the heap's; an internal note) */
++#ifndef HALO_BBA_RXBSZ
++#define HALO_BBA_RXBSZ (16 * 1024)
++#endif
++#define RXBSZ       HALO_BBA_RXBSZ /* must be a power of two */
+ #define MAX_PKTS    (RXBSZ / 32)
+ #define RXBUF_EXTRA (2 * 1600)
+ 
+@@ -444,11 +456,25 @@
+ static uint32_t rx_size;
+ 
+ static void bba_rx(void);
++
++/* (Halo port, the one program (build.py --one-program, phase OP1): the ring
++   and its packet table in the network section (.halo_net, under the game
++   state), not the heap: heap in split screen, the network modes' own while
++   one is on, so the heap is never split around them) */
++#ifdef HALO_NET_SECTION
++static struct pkt halo_rx_pkt[MAX_PKTS] __attribute__((section(".halo_net.kos")));
++static uint8_t halo_rxbuff[RXBSZ + RXBUF_EXTRA] __attribute__((section(".halo_net.kos"), aligned(32)));
++#endif
+ 
+ static int bba_rxbuf_alloc(void) {
+     if(rxbuff)
+         return 0;
+ 
++#ifdef HALO_NET_SECTION
++    memset(halo_rx_pkt, 0, sizeof(halo_rx_pkt));
++    rx_pkt = halo_rx_pkt;
++    rxbuff = halo_rxbuff;
++#else
+     rx_pkt = calloc(MAX_PKTS, sizeof(*rx_pkt));
+     if(!rx_pkt)
+         return -1;
+@@ -459,6 +485,7 @@
+         rx_pkt = NULL;
+         return -1;
+     }
++#endif
+ 
+     rxbuff_pos = 0;
+     rxin = 0;
+@@ -467,10 +494,15 @@
+ }
+ 
+ static void bba_rxbuf_free(void) {
++#ifndef HALO_NET_SECTION
+     free(rxbuff);
+     rxbuff = NULL;
+     free(rx_pkt);
+     rx_pkt = NULL;
++#else
++    rxbuff = NULL;
++    rx_pkt = NULL;
++#endif
+     rxbuff_pos = 0;
+     rxin = 0;
+     rxout = 0;
+@@ -562,6 +594,14 @@
+     return (len + (uintptr_t)rd - (uintptr_t)wr) % len;
+ }
+ 
++/* (Halo port, the network disc: the frames the receive ring had no room
++   for, counted, not printed. This runs in the adapter's interrupt, and a
++   printf there spins on stdio's lock when a thread holds it: the whole
++   console stopped, mid-print, whenever the ring filled while a thread
++   printed (LAN M2, 2026-11-13: a TCP stream's burst under loss, and a
++   stream across a map load). The net line reports it (rx_full) */
++unsigned long halo_bba_rx_full;
++
+ static int rx_enq(int ring_offset, size_t pkt_size) {
+     size_t aligned_size;
+     uint16_t offt;
+@@ -576,7 +616,7 @@
+     /* Do we have space for it? */
+     if(rxin != rxout
+        && ptr_diff(rx_pkt[rxout].rxbuff, rxbuff + rxbuff_pos, RXBSZ) < aligned_size) {
+-        dbglog(DBG_WARNING, "No space in RX buffer\n");
++        halo_bba_rx_full++;
+         return -1;
+     }
+ 
+@@ -770,13 +810,16 @@
+     // Is our link there?
+     if(g2_read_16(NIC(RT_MII_BMSR)) & RT_MII_LINK) {
+         // We must have just finished an auto-negotiation.
+-        dbglog(DBG_INFO, "bba: link stable\n");
++        /* (Halo port: not from the interrupt, as rx_enq's) */
++        if(!irq_inside_int())
++            dbglog(DBG_INFO, "bba: link stable\n");
+ 
+         // The link is back.
+         link_stable = true;
+     }
+     else {
+-        dbglog(DBG_INFO, "bba: link lost\n");
++        if(!irq_inside_int())
++            dbglog(DBG_INFO, "bba: link lost\n");
+ 
+         // Do an auto-negotiation.
+         g2_write_16(NIC(RT_MII_BMCR),
+@@ -908,7 +951,23 @@
+     return 0;
+ }
+ 
++/* (Halo port, the network disc: the worker's stack, not THD_STACK_SIZE's
++   32 KB) */
++#ifndef HALO_NET_STACK_SIZE
++#define HALO_NET_STACK_SIZE (16 * 1024)
++#endif
++
++/* (Halo port, the one program: its stack in the network section, as the
++   ring above) */
++#ifdef HALO_NET_SECTION
++static uint8_t halo_bba_rx_stack[HALO_NET_STACK_SIZE] __attribute__((section(".halo_net.kos"), aligned(32)));
++#endif
++
+ static const kthread_attr_t bba_rx_worker_attr = {
++    .stack_size = HALO_NET_STACK_SIZE,
++#ifdef HALO_NET_SECTION
++    .stack_ptr = halo_bba_rx_stack,
++#endif
+     .label = "bba-rx-worker",
+     .prio = 1,
+ };
+--- a/kernel/thread/workqueue.c
++++ b/kernel/thread/workqueue.c
+@@ -64,7 +64,23 @@
+     return NULL;
+ }
+ 
++/* (Halo port, the network disc: the network's work queue (net_core.c, its
++   only one) on a smaller stack than THD_STACK_SIZE's 32 KB) */
++#ifndef HALO_NET_STACK_SIZE
++#define HALO_NET_STACK_SIZE (16 * 1024)
++#endif
++
++/* (Halo port, the one program (build.py --one-program, phase OP1): its stack
++   in the network section (.halo_net, under the game state), not the heap) */
++#ifdef HALO_NET_SECTION
++static unsigned char halo_workqueue_stack[HALO_NET_STACK_SIZE] __attribute__((section(".halo_net.kos"), aligned(32)));
++#endif
++
+ static const kthread_attr_t workqueue_attrs = {
++    .stack_size = HALO_NET_STACK_SIZE,
++#ifdef HALO_NET_SECTION
++    .stack_ptr = halo_workqueue_stack,
++#endif
+     .label = "[workqueue]",
+ };
+ 
+--- a/kernel/arch/dreamcast/fs/fs_iso9660.c
++++ b/kernel/arch/dreamcast/fs/fs_iso9660.c
+@@ -208,7 +208,12 @@
+ } cache_block_t;
+ 
+ /* List of cache blocks (ordered least recently used to most recently) */
+-#define NUM_CACHE_BLOCKS 16
++/* (Halo port, the network disc: 4 blocks each of the inode and data caches, not 16: 16 KB of the heap, not 64; the
++   aligned reads (32 bytes or more) stream past the caches, the rest go a sector at a time. HALO_ISO_CACHE_BLOCKS) */
++#ifndef HALO_ISO_CACHE_BLOCKS
++#define HALO_ISO_CACHE_BLOCKS 4
++#endif
++#define NUM_CACHE_BLOCKS HALO_ISO_CACHE_BLOCKS
+ static cache_block_t *icache[NUM_CACHE_BLOCKS];     /* inode cache */
+ static cache_block_t *dcache[NUM_CACHE_BLOCKS];     /* data cache */
+ 
+--- a/kernel/net/net_tcp.c
++++ b/kernel/net/net_tcp.c
+@@ -142,6 +142,39 @@
+     uint16_t len;
+ };
+ 
++/* (Halo port, phase KST: what the receive side did with the segments that
++   did not fit it, for the tcp-echo test's line (dc_kos_sockets.c), every
++   socket together. overlap: data starting before rcv.nxt and running past
++   it; past: data past the window's right edge; ooo: out-of-order segments
++   buffered; leak: (without HALO_TCP_RECV) window bytes charged twice, for
++   a buffered segment and again for the in-order data over it, and never
++   given back; txover: a send with more in flight than the peer's window
++   (the sender's unsigned window then wraps: it sends past the peer's
++   window); wnd: the window the last ACK advertised. With
++   halo_tcp_test_port set (the tcp-echo test's port), that stream's in
++   halo_tcp_rx_*, every other's in halo_tcp_other_* (the network test's
++   host joins its own game over TCP on the console) */
++unsigned long halo_tcp_rx_overlap, halo_tcp_rx_past, halo_tcp_rx_ooo, halo_tcp_rx_leak, halo_tcp_rx_txover;
++unsigned long halo_tcp_other_overlap, halo_tcp_other_past, halo_tcp_other_ooo, halo_tcp_other_leak,
++    halo_tcp_other_txover;
++unsigned long halo_tcp_rx_wnd;
++unsigned long halo_tcp_test_port;
++
++#define HALO_TCP_WATCHED(s) (!halo_tcp_test_port || \
++                             ntohs((s)->remote_addr.sin6_port) == halo_tcp_test_port)
++#define HALO_TCP_COUNT(s, name, n) do { \
++        if(HALO_TCP_WATCHED(s)) halo_tcp_rx_##name += (n); \
++        else halo_tcp_other_##name += (n); \
++    } while(0)
++
++/* (phase KST, a test: halo_tcp_test_cut N (debug.net_tcp_cut, set by the
++   tcp-echo test, dc_kos_sockets.c): every Nth in-order data segment longer
++   than a byte is taken as if the window ended halfway through it, as when
++   a sender sends past the window; counted in rx_past. 0: off. The watched
++   stream's alone) */
++unsigned long halo_tcp_test_cut;
++static unsigned long halo_tcp_test_count;
++
+ struct tcp_sock {
+     LIST_ENTRY(tcp_sock) sock_list;
+     struct sockaddr_in6 local_addr;
+@@ -187,6 +220,19 @@
+             struct tcp_ooo_seg ooo[TCP_OOO_MAX];
+             int ooo_count;
+             uint8_t ack_pending;    /* segments since last ACK */
++#ifdef HALO_TCP_RTO
++            /* (Halo port, the network disc: the resend timeout from the
++               measured round trip, RFC 6298's estimator, in ms: one segment
++               timed at a time (rtt_seq, sent at rtt_sent), none after a
++               resend (Karn); rto 0 until the first sample) */
++            uint64_t rtt_sent;
++            uint32_t rtt_seq;
++            int32_t srtt;
++            int32_t rttvar;
++            uint16_t rto;
++            uint8_t rtt_timing;
++            uint8_t rtt_valid;
++#endif
+         } data;
+     };
+ };
+@@ -210,6 +256,24 @@
+ 
+ /* Default retransmission timeout (in milliseconds). */
+ #define TCP_DEFAULT_RTTO    2000
++
++#ifdef HALO_TCP_RTO
++/* (Halo port, the network disc, HALO_TCP_RTO (build.py --tcp-rto): a lost
++   segment of an established connection is sent again after the measured
++   round trip's timeout (RFC 6298: srtt + max(the job's 10 ms, 4 rttvar)),
++   at least 250 ms and at most TCP_DEFAULT_RTTO, doubled on each resend up
++   to that; not after a fixed 2 s. A lost reliable message over the internet
++   then arrives a few round trips late, not 2 s late) */
++#define HALO_TCP_RTO_MIN    250
++
++#ifndef MIN
++#define MIN(x, y)       ((x) < (y) ? (x) : (y))
++#endif
++
++#define TCP_RTO(sock) ((sock)->data.rto ? (sock)->data.rto : TCP_DEFAULT_RTTO)
++#else
++#define TCP_RTO(sock) TCP_DEFAULT_RTTO
++#endif
+ 
+ /* Default hop limit (or ttl for IPv4) for new sockets */
+ #define TCP_DEFAULT_HOPS    64
+@@ -1688,6 +1752,17 @@
+                     else if(tmp > 65535)
+                         tmp = 65535;
+ 
++                    /* (Halo port, the network disc: a socket with no buffer
++                       yet, one not connected (a listening socket never is),
++                       takes the size only; connect() and accept() allocate
++                       it. Allocating it here held 8 KB on a listening socket,
++                       and leaked it on a connecting one: connect() allocates
++                       over it) */
++                    if(!sock->data.rcvbuf) {
++                        sock->rcvbuf_sz = tmp;
++                        goto ret_success;
++                    }
++
+                     new_ptr = realloc(sock->data.rcvbuf, tmp);
+                     if(!new_ptr)
+                         goto ret_nomem;
+@@ -1709,6 +1784,12 @@
+                     else if(tmp > 1024 * 1024)
+                         tmp = 1024 * 1024;
+ 
++                    /* (Halo port: as SO_RCVBUF's) */
++                    if(!sock->data.sndbuf) {
++                        sock->sndbuf_sz = tmp;
++                        goto ret_success;
++                    }
++
+                     new_ptr = realloc(sock->data.sndbuf, tmp);
+                     if(!new_ptr) {
+                         goto ret_nomem;
+@@ -2228,6 +2309,8 @@
+     hdr.ack = htonl(sock->data.rcv.nxt);
+     hdr.off_flags = htons(TCP_FLAG_ACK | TCP_OFFSET(5));
+     hdr.wnd = htons(sock->data.rcv.wnd);
++    if(HALO_TCP_WATCHED(sock))
++        halo_tcp_rx_wnd = sock->data.rcv.wnd;
+     hdr.checksum = 0;
+     hdr.urg = 0;
+ 
+@@ -2266,6 +2349,8 @@
+     if(!resend) {
+         seq = sock->data.snd.nxt;
+         unacked = sock->data.snd.nxt - sock->data.snd.una;
++        if(unacked > wnd && sock->data.sndbuf_cur_sz > unacked)
++            HALO_TCP_COUNT(sock, txover, 1);
+         wnd -= unacked;
+         head = sock->data.sndbuf_head;
+     }
+@@ -2344,7 +2429,26 @@
+                           &sock->remote_addr.sin6_addr);
+     }
+ 
++#ifdef HALO_TCP_RTO
++    /* (the resend timer runs from the oldest unacknowledged segment's send,
++       RFC 6298 5.1: new data sent behind it does not push it back; an ACK of
++       new data restarts it) */
++    if(resend || sock->data.snd.nxt == sock->data.snd.una)
++        sock->data.timer = timer_ms_gettime64();
++
++    if(resend) {
++        /* (Karn: no sample from a resent segment; and back off) */
++        sock->data.rtt_timing = 0;
++        sock->data.rto = MIN(2 * TCP_RTO(sock), TCP_DEFAULT_RTTO);
++    }
++    else if(!sock->data.rtt_timing && seq != sock->data.snd.nxt) {
++        sock->data.rtt_timing = 1;
++        sock->data.rtt_seq = seq;
++        sock->data.rtt_sent = timer_ms_gettime64();
++    }
++#else
+     sock->data.timer = timer_ms_gettime64();
++#endif
+     sock->data.sndbuf_head = head;
+     sock->data.snd.nxt = seq;
+ }
+@@ -2599,7 +2703,91 @@
+ 
+     return 0;
+ }
++
++#ifdef HALO_TCP_RECV
++/* (Halo port, phase KST, HALO_TCP_RECV (build.py --no-tcp-recv bisects): the
++   receive side as RFC 9293 3.10.7.4 has it. KOS's own wedged a stream for
++   good: it charged a buffered out-of-order segment to rcv.wnd, so the
++   window's right edge moved left (it shrank), and an in-order segment was
++   then cut to the smaller window, leaving rcv.nxt inside a segment; a
++   sender that resends its segments whole (picoTCP, Flycast's peer) resent
++   one starting before rcv.nxt, which KOS refused, for ever. Here:
++   - rcv.wnd is the free room of the buffer, rcvbuf_sz - rcvbuf_cur_sz; the
++     out-of-order data waits inside it, at its offset, and is not charged;
++   - a segment is taken when any of it lies in the window: what is before
++     rcv.nxt and past the right edge is trimmed off;
++   - the out-of-order table holds ranges, merged where they overlap or
++     touch; one at or behind rcv.nxt is consumed or dropped;
++   - a FIN counts only at rcv.nxt.) */
++
++/* Buffer an out-of-order segment, inside the window (process_pkt trimmed
++   it): copy it to its offset in the circular receive buffer and merge its
++   range into the table. Returns 0, or -1 if the table is full (not kept). */
++static int tcp_ooo_add(struct tcp_sock *s, uint32_t seq, size_t sz,
++                        const uint8_t *data) {
++    uint32_t start = seq, end = seq + (uint32_t)sz;
++    int i;
++
++    for(i = 0; i < s->data.ooo_count; i++) {
++        uint32_t ooo_end = s->data.ooo[i].seq + s->data.ooo[i].len;
++
++        if(SEQ_LE(s->data.ooo[i].seq, end) && SEQ_GE(ooo_end, start)) {
++            if(SEQ_LT(s->data.ooo[i].seq, start))
++                start = s->data.ooo[i].seq;
++
++            if(SEQ_GT(ooo_end, end))
++                end = ooo_end;
++
++            s->data.ooo[i] = s->data.ooo[--s->data.ooo_count];
++            --i;
++        }
++    }
++
++    /* (no range merged: nothing in the table changed) */
++    if(s->data.ooo_count >= TCP_OOO_MAX)
++        return -1;
++
++    uint32_t offset = (s->data.rcvbuf_tail + (uint32_t)(seq - s->data.rcv.nxt)) % s->rcvbuf_sz;
++
++    if(offset + sz <= s->rcvbuf_sz) {
++        memcpy(s->data.rcvbuf + offset, data, sz);
++    }
++    else {
++        uint32_t first = s->rcvbuf_sz - offset;
++        memcpy(s->data.rcvbuf + offset, data, first);
++        memcpy(s->data.rcvbuf, data + first, sz - first);
++    }
++
++    s->data.ooo[s->data.ooo_count].seq = start;
++    s->data.ooo[s->data.ooo_count].len = (uint16_t)(end - start);
++    s->data.ooo_count++;
++    return 0;
++}
++
++/* After rcv.nxt advanced: a range that now starts at or before it is
++   consumed up to its end, one wholly behind it dropped. Returns the bytes
++   rcv.nxt moved (the data is in the buffer already). */
++static uint32_t tcp_ooo_consume(struct tcp_sock *s) {
++    uint32_t total = 0;
++    int i;
+ 
++    for(i = 0; i < s->data.ooo_count; i++) {
++        uint32_t seg_end = s->data.ooo[i].seq + s->data.ooo[i].len;
++
++        if(SEQ_LE(s->data.ooo[i].seq, s->data.rcv.nxt)) {
++            if(SEQ_GT(seg_end, s->data.rcv.nxt)) {
++                total += seg_end - s->data.rcv.nxt;
++                s->data.rcv.nxt = seg_end;
++            }
++
++            s->data.ooo[i] = s->data.ooo[--s->data.ooo_count];
++            i = -1;     /* (rcv.nxt moved: look again from the start) */
++        }
++    }
++
++    return total;
++}
++#else
+ /* Buffer an out-of-order segment: copy data to the correct offset in
+    the circular receive buffer, and record the range in the OOO table. */
+ /* Returns 0 on success, -1 if table is full (data NOT buffered). */
+@@ -2651,6 +2839,7 @@
+ 
+             /* Stale entry (behind rcv.nxt) — remove */
+             if(SEQ_LE(seg_end, s->data.rcv.nxt)) {
++                HALO_TCP_COUNT(s, leak, s->data.ooo[i].len);
+                 s->data.ooo[i] = s->data.ooo[--s->data.ooo_count];
+                 changed = 1;
+                 break;
+@@ -2669,15 +2858,73 @@
+ 
+     return total;
+ }
++#endif
+ 
+ /* This implements the processing described for the synchronized states, as
+    described in pages 69-76 of the RFC. */
++/* (phase KST, a test: the last segments the watched stream received, as
++   process_pkt found them (sequence numbers from the peer's first), and
++   halo_tcp_dump() to print them with the stream's state: the tcp-echo test
++   calls it when its echoes stop) */
++#define HALO_TCP_SEEN 64
++
++static struct {
++    uint64_t ms;
++    uint32_t seq, nxt;
++    uint16_t len, wnd, flags;
++} halo_tcp_seen[HALO_TCP_SEEN];
++static unsigned long halo_tcp_seen_count;
++static struct tcp_sock *halo_tcp_seen_sock;
++
++static void halo_tcp_note(struct tcp_sock *s, uint32_t seq, size_t sz, uint16_t flags) {
++    unsigned long i = halo_tcp_seen_count++ % HALO_TCP_SEEN;
++
++    halo_tcp_seen_sock = s;
++    halo_tcp_seen[i].ms = timer_ms_gettime64();
++    halo_tcp_seen[i].seq = seq - s->data.rcv.irs;
++    halo_tcp_seen[i].nxt = s->data.rcv.nxt - s->data.rcv.irs;
++    halo_tcp_seen[i].len = (uint16_t)sz;
++    halo_tcp_seen[i].wnd = (uint16_t)s->data.rcv.wnd;
++    halo_tcp_seen[i].flags = flags & 0x3f;
++}
++
++void halo_tcp_dump(void) {
++    struct tcp_sock *s = halo_tcp_seen_sock;
++    unsigned long i, first;
++    int j;
++
++    if(!s)
++        return;
++
++    printf("kos-tcp: nxt=%lu wnd=%lu buffered=%lu ooo=%d", (unsigned long)(s->data.rcv.nxt - s->data.rcv.irs),
++           (unsigned long)s->data.rcv.wnd, (unsigned long)s->data.rcvbuf_cur_sz, s->data.ooo_count);
++
++    for(j = 0; j < s->data.ooo_count; j++)
++        printf(" [%lu+%u]", (unsigned long)(s->data.ooo[j].seq - s->data.rcv.irs), s->data.ooo[j].len);
++
++    printf(" snd una=%lu nxt=%lu wnd=%lu queued=%lu state=%d segments=%lu\n",
++           (unsigned long)(s->data.snd.una - s->data.snd.iss), (unsigned long)(s->data.snd.nxt - s->data.snd.iss),
++           (unsigned long)s->data.snd.wnd, (unsigned long)s->data.sndbuf_cur_sz, s->state, halo_tcp_seen_count);
++    first = halo_tcp_seen_count > HALO_TCP_SEEN ? halo_tcp_seen_count - HALO_TCP_SEEN : 0;
++
++    for(i = first; i < halo_tcp_seen_count; i++) {
++        unsigned long k = i % HALO_TCP_SEEN;
++
++        printf("kos-tcp: %llu ms seq=%lu len=%u flags=%02x at nxt=%lu wnd=%u\n",
++               (unsigned long long)halo_tcp_seen[k].ms, (unsigned long)halo_tcp_seen[k].seq, halo_tcp_seen[k].len,
++               halo_tcp_seen[k].flags, (unsigned long)halo_tcp_seen[k].nxt, halo_tcp_seen[k].wnd);
++    }
++}
++
+ static int process_pkt(netif_t *src, const struct in6_addr *srca,
+                        const struct in6_addr *dsta, const tcp_hdr_t *tcp,
+                        struct tcp_sock *s, uint16_t flags, size_t size) {
+     uint32_t seq, ack, up;
+     size_t sz;
+     int bad_pkt = 0, tmp, acksyn = 0;
++#ifdef HALO_TCP_RECV
++    int trimmed = 0;
++#endif
+     const uint8_t *buf = (const uint8_t *)tcp;
+     uint8_t *rb;
+ 
+@@ -2691,6 +2938,9 @@
+     sz = size - TCP_GET_OFFSET(flags);
+     buf += TCP_GET_OFFSET(flags);
+ 
++    if(halo_tcp_test_port && HALO_TCP_WATCHED(s))
++        halo_tcp_note(s, seq, sz, flags);
++
+     /* Data for a socket that has been closed can never be read: reset the
+        connection (RFC 9293 3.6.1) */
+     if(sz && (s->intflags & TCP_IFLAG_CANBEDEL)) {
+@@ -2713,13 +2963,25 @@
+                 bad_pkt = 1;
+         }
+         else {
++#ifdef HALO_TCP_RECV
++            /* (any of it in [rcv.nxt, rcv.nxt+wnd): the rest is trimmed off
++               below) */
++            if(!(SEQ_LT(seq, s->data.rcv.nxt + s->data.rcv.wnd) &&
++                    SEQ_GT(seq + (uint32_t)sz, s->data.rcv.nxt)))
++                bad_pkt = 1;
++#else
+             /* Accept data segments anywhere in [rcv.nxt, rcv.nxt+wnd).
+                In-order segments (seq == rcv.nxt) go straight to the app.
+                Out-of-order segments are buffered for reassembly. */
+             if(!(SEQ_GE(seq, s->data.rcv.nxt) &&
+                     SEQ_LT(seq, s->data.rcv.nxt + s->data.rcv.wnd)))
+                 bad_pkt = 1;
++#endif
+         }
++
++        if(SEQ_LT(seq, s->data.rcv.nxt) &&
++                SEQ_GT(seq + (uint32_t)sz, s->data.rcv.nxt))
++            HALO_TCP_COUNT(s, overlap, 1);
+     }
+ 
+     /* If the sequence number isn't valid, check the RST bit. If its not set,
+@@ -2790,7 +3052,31 @@
+         s->data.snd.una = ack;
+         s->poll_pending |= (POLLWRNORM | POLLWRBAND);
+         cond_signal(&s->data.send_cv);
++#ifdef HALO_TCP_RTO
++        s->data.timer = timer_ms_gettime64();
+ 
++        if(s->data.rtt_timing && SEQ_GE(ack, s->data.rtt_seq)) {
++            int32_t sample = (int32_t)(timer_ms_gettime64() - s->data.rtt_sent);
++            int32_t rto;
++
++            if(!s->data.rtt_valid) {
++                s->data.srtt = sample;
++                s->data.rttvar = sample / 2;
++                s->data.rtt_valid = 1;
++            }
++            else {
++                int32_t error = s->data.srtt - sample;
++
++                s->data.rttvar = (3 * s->data.rttvar + (error < 0 ? -error : error)) / 4;
++                s->data.srtt = (7 * s->data.srtt + sample) / 8;
++            }
++
++            rto = s->data.srtt + MAX(TCP_POLL_PERIOD_MS, 4 * s->data.rttvar);
++            s->data.rto = (uint16_t)MIN(MAX(rto, HALO_TCP_RTO_MIN), TCP_DEFAULT_RTTO);
++            s->data.rtt_timing = 0;
++        }
++#endif
++
+         if(s->data.sndbuf_acked >= s->sndbuf_sz)
+             s->data.sndbuf_acked -= s->sndbuf_sz;
+ 
+@@ -2860,12 +3146,43 @@
+ 
+     if(s->state == TCP_STATE_ESTABLISHED || s->state == TCP_STATE_FIN_WAIT_1 ||
+             s->state == TCP_STATE_FIN_WAIT_2) {
++        if(halo_tcp_test_cut && sz > 1 && seq == s->data.rcv.nxt && HALO_TCP_WATCHED(s) &&
++                ++halo_tcp_test_count % halo_tcp_test_cut == 0) {
++            sz /= 2;
++            bad_pkt = 1;
++            ++halo_tcp_rx_past;
++#ifdef HALO_TCP_RECV
++            trimmed = 1;
++#endif
++        }
++
++#ifdef HALO_TCP_RECV
++        /* (what is before rcv.nxt is had already; what is past the right
++           edge is dropped, and the FIN with it. The sequence check left
++           some of it inside) */
++        if(sz && SEQ_LT(seq, s->data.rcv.nxt)) {
++            uint32_t had = s->data.rcv.nxt - seq;
++
++            buf += had;
++            sz -= had;
++            seq = s->data.rcv.nxt;
++            trimmed = 1;
++        }
++
++        if(sz > s->data.rcv.wnd - (uint32_t)(seq - s->data.rcv.nxt)) {
++            sz = s->data.rcv.wnd - (uint32_t)(seq - s->data.rcv.nxt);
++            bad_pkt = trimmed = 1;
++            HALO_TCP_COUNT(s, past, 1);
++        }
++#else
+         /* Next, check the data size versus our window. If its more than the
+            window, truncate the data and copy out what we can. */
+         if(sz > s->data.rcv.wnd) {
+             sz = s->data.rcv.wnd;
+             bad_pkt = 1;
++            HALO_TCP_COUNT(s, past, 1);
+         }
++#endif
+ 
+         /* Copy the data out */
+         if(sz) {
+@@ -2896,6 +3213,10 @@
+                            Advance tail and cur_sz. rcv.wnd was already
+                            decremented when the OOO segment was buffered,
+                            and rcv.nxt was advanced by tcp_ooo_consume. */
++#ifdef HALO_TCP_RECV
++                        /* (here it was not: it is charged now) */
++                        s->data.rcv.wnd -= extra;
++#endif
+                         s->data.rcvbuf_cur_sz += extra;
+                         s->data.rcvbuf_tail =
+                             (s->data.rcvbuf_tail + extra) % s->rcvbuf_sz;
+@@ -2913,19 +3234,31 @@
+                    after consuming OOO segments (big jump in rcv.nxt
+                    tells the sender to stop retransmitting). */
+                 s->data.ack_pending++;
++#ifdef HALO_TCP_RECV
++                /* (and at once after a trimmed segment: a resend, or data
++                   past the window) */
++                if(s->data.ack_pending >= 8 || extra > 0 || trimmed) {
++#else
+                 if(s->data.ack_pending >= 8 || extra > 0) {
++#endif
+                     tcp_send_ack(s);
+                     s->data.ack_pending = 0;
+                 }
+             }
+             else if(SEQ_GT(seq, s->data.rcv.nxt)) {
+                 /* --- Out-of-order segment: buffer for reassembly --- */
++#ifdef HALO_TCP_RECV
++                if(tcp_ooo_add(s, seq, sz, buf) == 0)
++                    HALO_TCP_COUNT(s, ooo, 1);
++#else
+                 if(tcp_ooo_add(s, seq, sz, buf) == 0) {
+                     /* Only shrink window if data was actually buffered.
+                        If table was full, data was dropped — don't account
+                        for phantom bytes or the app gets garbage later. */
+                     s->data.rcv.wnd -= sz;
++                    HALO_TCP_COUNT(s, ooo, 1);
+                 }
++#endif
+ 
+                 /* Send dup ACK (with current rcv.nxt) so the sender
+                    can do fast retransmit after 3 dup ACKs. */
+@@ -2943,6 +3276,11 @@
+ 
+     /* Finally, check the FIN bit. We don't try to ack it if the packet had too
+        much data. */
++#ifdef HALO_TCP_RECV
++    /* (a FIN past data not yet had, out of order, waits for its resend) */
++    if(seq + (uint32_t)sz != s->data.rcv.nxt)
++        bad_pkt = 1;
++#endif
+     if(!bad_pkt && (flags & TCP_FLAG_FIN)) {
+         /* ACK the FIN */
+         ++s->data.rcv.nxt;
+@@ -3152,7 +3490,7 @@
+                 }
+ 
+                 if(i->data.sndbuf_cur_sz &&
+-                        i->data.timer + TCP_DEFAULT_RTTO <= timer) {
++                        i->data.timer + TCP_RTO(i) <= timer) {
+                     tcp_send_data(i, 1);
+                 }
+                 else if(!i->data.sndbuf_cur_sz &&
+--- a/kernel/net/net_dhcp.c	2026-11-18 18:58:11
++++ b/kernel/net/net_dhcp.c	2026-11-18 18:58:11
+@@ -274,8 +274,13 @@
+ 
+     /* We need to wait til we're either bound to an IP address, or until we give
+        up all hope of doing so (give us 60 seconds). */
++    /* (Halo port, task W5: HALO_DHCP_WAIT_MS bounds it. A dead network held the
++       menu for the whole minute; the queue goes on asking after this returns -1) */
++#ifndef HALO_DHCP_WAIT_MS
++#define HALO_DHCP_WAIT_MS (60 * 1000)
++#endif
+     if(!in_wq) {
+-        rv = genwait_wait(&dhcp_sock, "net_dhcp_request", 60 * 1000);
++        rv = genwait_wait(&dhcp_sock, "net_dhcp_request", HALO_DHCP_WAIT_MS);
+     }
+ 
+     return rv;

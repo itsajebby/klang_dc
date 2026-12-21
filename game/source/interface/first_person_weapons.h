@@ -50,6 +50,8 @@ short first_person_weapon_get_marker_by_name(
 	short maximum_marker_count);
 void first_person_weapon_render_update(
 	void);
+long first_person_weapon_render_weapon_index(
+	void);
 short first_person_weapon_get_marker_by_name_render(
 	long weapon_index,
 	char const *name,

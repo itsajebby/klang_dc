@@ -475,6 +475,9 @@ symbols in this file:
 #include "interface/player_ui.h"
 #include "tag_files/tag_files.h"
 #include "map_share.h" /* port: port/linux/game/map_share.c */
+#if defined(HALO_DC_ONE_PROGRAM)
+#include "dc_one_program.h" /* port: Dreamcast Live's ready (phase LUI item 7) */
+#endif
 
 /* port: internet play's Discord presence (port/linux/src/p2p.c), and the
 server browser's listing of a public game (p2p_lobby.c) */
@@ -1802,6 +1805,17 @@ boolean network_game_server_start_network_game(
 		struct message_server_begin_game begin_game = { 0 };
 		void *message;
 
+#if defined(HALO_DC_ONE_PROGRAM)
+		/* port: Dreamcast Live's ready (phase LUI item 7) is a lobby's: every player is not ready in the next one */
+		if (halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE)
+		{
+			long index;
+
+			for (index = 0; index < MAXIMUM_NETWORK_PLAYER_COUNT; index++)
+				server->game.players[index].icon_index = NONE;
+		}
+#endif
+
 		/* the settings record goes out in pieces */
 		/* port: once the settings are out, the start is sent once: a machine
 		that missed it (its connection failed, and is closed) is dropped, and
@@ -2256,6 +2270,14 @@ void network_game_server_all_machines_have_loaded(
 	long client_machine_index;
 
 	network_event("all machines have successfully loaded");
+#if defined(HALO_DC_NETWORK_MP)
+	{
+		/* port: the map's load ends (dc_kos_net.c) */
+		extern void dc_kos_net_load_mark(int finished);
+
+		dc_kos_net_load_mark(1);
+	}
+#endif
 
 	server->state = _network_game_server_state_ingame;
 	server->time_of_first_client_loading_completion = 0;
@@ -3309,10 +3331,33 @@ boolean server_has_enough_machines(
 }
 
 /* port: a game's one player, with no one else in it yet, may start it:
-a system link or internet game's host, or split screen's first player */
+a system link or internet game's host, or split screen's first player.
+Dreamcast Live's lobby too, with every player on one console (a host's two or
+more local players, no one else in yet): its countdown starts by itself once
+they are all ready (a console of 2 to 4 players never started: more than one
+player is not "alone", and one machine is not "more than one machine") */
 static boolean server_alone(
 	struct network_game_server *server)
 {
+#if defined(HALO_DC_ONE_PROGRAM)
+	if (halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE && server->game.player_count > 1)
+	{
+		long index, machine = NONE;
+
+		for (index = 0; index < MAXIMUM_NETWORK_PLAYER_COUNT; index++)
+		{
+			struct network_player const *player = &server->game.players[index];
+
+			if (!network_player_is_valid(player))
+				continue;
+			if (machine == NONE)
+				machine = player->machine_index;
+			else if (player->machine_index != machine)
+				return FALSE;
+		}
+		return TRUE;
+	}
+#endif
 	return server->game.player_count == 1;
 }
 
@@ -3320,9 +3365,33 @@ static boolean server_alone(
 The countdown used to stop for that, and then start over, so a lobby rarely
 finished. The players already in the game decide. A machine with no player
 can join the game in progress. */
+boolean network_game_server_port_all_ready(
+	struct network_game_server *server)
+{
+#if defined(HALO_DC_ONE_PROGRAM)
+	long index;
+
+	if (halo_dc_net_mode != HALO_DC_MODE_DREAMCAST_LIVE)
+		return TRUE;
+	for (index = 0; index < MAXIMUM_NETWORK_PLAYER_COUNT; index++)
+	{
+		struct network_player const *player = &server->game.players[index];
+
+		if (network_player_is_valid(player) && player->icon_index != NETWORK_PLAYER_PORT_READY)
+			return FALSE;
+	}
+#else
+	(void)server;
+#endif
+	return TRUE;
+}
+
 boolean server_ok_to_countdown(
 	struct network_game_server *server)
 {
+	/* port: Dreamcast Live's lobby: every player ready (phase LUI item 7) */
+	if (!network_game_server_port_all_ready(server))
+		return FALSE;
 	if (server_has_enough_machines(server) &&
 		(!server_needs_more_teams(server) || server_alone(server)) &&
 		(server->game.player_count >= server->game.minimum_players || server_alone(server)))
@@ -4876,6 +4945,18 @@ static boolean network_game_server_idle_pregame_tasks(
 			}
 		}
 
+#if defined(HALO_DC_ONE_PROGRAM)
+		/* port: Dreamcast Live's lobby (phase LUI item 7; the user, 2026-12-01: "match auto starting the countdown to
+		match start when all other players are ready"): every player ready, the host's too, starts the countdown, as
+		the host's A did (its start request's own event); the countdown's messages are the game's own */
+		if (halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE && server->countdown_state.active != TRUE &&
+			server->countdown_state.paused == FALSE && server->game.player_count > 0 &&
+			server_ok_to_countdown(server))
+		{
+			network_event("dreamcast live: every player is ready: the countdown starts");
+			network_game_server_update_countdown(server, _network_game_server_countdown_event_player_joined);
+		}
+#endif
 		if (server->countdown_state.active == TRUE)
 		{
 			boolean send_countdown_update = FALSE;

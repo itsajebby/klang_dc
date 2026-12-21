@@ -102,6 +102,9 @@ symbols in this file:
 #include "math/real_math.h"
 #include "render/render_cameras.h"
 #include "rasterizer/rasterizer.h"
+#ifdef HALO_DREAMCAST
+#include "dc_xbox_native.h" /* port: the mask drawn natively */
+#endif
 #include "rasterizer/rasterizer_cinematics.h"
 #include "rasterizer/rasterizer_console_vars.h"
 #include <stddef.h>
@@ -514,6 +517,27 @@ void _rasterizer_screen_effect(
 				pass_count *= (short)steps;
 			}
 		}
+
+#ifdef HALO_DREAMCAST
+		/* port: the Dreamcast draws only the mask, in the one pass Bungie
+		left for it: the screen darkened through the mask (the pistol's round
+		scope border). The convolution (the zoom's warp),
+		the filters and the video effect read a copy of the screen in a
+		texture, which the PVR path doesn't keep: the copy reads as black */
+		if (!parameters->convolution_mask || parameters->video_on)
+		{
+			rasterizer_profile_end(_rasterizer_profile_screen_effect);
+			return;
+		}
+		scaled_parameters = *parameters;
+		scaled_parameters.convolution_type = _rasterizer_screen_effect_convolution_type_none;
+		scaled_parameters.convolution_extra_passes = 0;
+		scaled_parameters.convolution_radius = 0.0f;
+		scaled_parameters.filter_light_enhancement_intensity = 0.0f;
+		scaled_parameters.filter_desaturation_intensity = 0.0f;
+		parameters = &scaled_parameters;
+		pass_count = 1;
+#endif
 
 		if (parameters->video_on)
 		{
@@ -989,7 +1013,18 @@ void _rasterizer_screen_effect(
 						global_d3d_device,
 						D3DRS_SRCBLEND,
 						D3DBLEND_ZERO);
+#ifdef HALO_DREAMCAST
+					/* port: the frame times (1 - the mask), read from the
+					color: the final combiner's alpha (G, 0x08) is the
+					mask's blue, its luminance (the scope's ring; its own
+					alpha is the warp's weight), and the PVR takes a
+					texture's alpha only from its alpha: the alpha was
+					sampled at the corners, a dimming of the whole screen.
+					The color is the same luminance */
+					SetRenderStateSmart(D3DRS_DESTBLEND, D3DBLEND_INVSRCCOLOR);
+#else
 					SetRenderStateSmart(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+#endif
 					SetRenderStateSmart(D3DRS_BLENDOP, D3DBLENDOP_ADD);
 				}
 				else if (pass == pass_count - 1)
@@ -1022,6 +1057,18 @@ void _rasterizer_screen_effect(
 				vertex_bounds.x0 = vertex_bounds.y1 = -1.0f;
 				vertex_bounds.x1 = vertex_bounds.y0 = 1.0f;
 			}
+
+#ifdef HALO_DREAMCAST
+			/* port: the mask drawn natively (dreamcast/src/dc_xbox_native.c):
+			the console build runs no vertex programs, and this Begin/End fan's
+			had no native path since the cutover (the scope's ring and the
+			darkening were gone) */
+			if (dc_native_screen_mask_draw(vertex_bounds.x0, vertex_bounds.y0, vertex_bounds.x1, vertex_bounds.y1,
+				viewport_width, viewport_height))
+			{
+				continue;
+			}
+#endif
 
 			if (IDirect3DDevice8_Begin(
 				global_d3d_device,
@@ -1214,6 +1261,25 @@ void _rasterizer_screen_flash(
 
 	rasterizer_profile_begin(_rasterizer_profile_screen_flash);
 
+#ifdef HALO_DC_TEST_FLASH
+	/* port: DIAGNOSTIC (build.py --test-flash): from frame 300, each flash
+type in turn for 150 frames, lighten first (a hit's), a red one at half
+intensity, for the bench */
+	{
+		extern volatile unsigned long halo_dc_frames_presented; /* dc_bench.c */
+
+		if (halo_dc_frames_presented >= 300 && halo_dc_frames_presented < 300 + 150 * 6)
+		{
+			global_window_parameters.screen_flash.type =
+				(short)(_render_screen_flash_type_lighten + (halo_dc_frames_presented - 300) / 150);
+			global_window_parameters.screen_flash.intensity = 0.5f;
+			global_window_parameters.screen_flash.color.alpha = 1.0f;
+			global_window_parameters.screen_flash.color.red = 1.0f;
+			global_window_parameters.screen_flash.color.green = 0.0f;
+			global_window_parameters.screen_flash.color.blue = 0.0f;
+		}
+	}
+#endif
 	if (rasterizer_debug_options.screen_flash_enabled &&
 		global_window_parameters.screen_flash.type != _render_screen_flash_type_none)
 	{
@@ -1421,6 +1487,16 @@ void _rasterizer_screen_flash(
 		viewport_height = global_window_parameters.camera.viewport_bounds.y1 -
 			global_window_parameters.camera.viewport_bounds.y0;
 
+#ifdef HALO_DREAMCAST
+		/* port: the flash drawn natively (dreamcast/src/dc_xbox_native.c):
+		the console build runs no vertex programs, and this fan drew nothing
+		since the cutover */
+		if (dc_native_screen_flash_draw(global_window_parameters.screen_flash.type, flash_pixel))
+		{
+			rasterizer_profile_end(_rasterizer_profile_screen_flash);
+			return;
+		}
+#endif
 		IDirect3DDevice8_Begin(global_d3d_device, D3DPT_TRIANGLEFAN);
 		IDirect3DDevice8_SetVertexData2s(global_d3d_device, 0, 0, 0);
 		IDirect3DDevice8_SetVertexData2s(global_d3d_device, 0, viewport_width, 0);

@@ -1228,6 +1228,23 @@ void rasterizer_set_model_lighting(
 	return;
 }
 
+#ifdef HALO_DREAMCAST
+/* port: a point light's model constants as rasterizer_set_model_lighting
+gives them the vertex shader (position, 1/radius squared, forward, falloff
+scale, color, falloff offset), for the native models' lighting
+(dreamcast/src/dc_xbox_native.c, model_point_lights) */
+void rasterizer_model_point_light_constants(
+	long light_index,
+	real constants[12])
+{
+	struct rasterizer_model_lighting_constants lighting_constants;
+
+	rasterizer_set_model_lighting_point_light(light_index, 0, &lighting_constants);
+	csmemcpy(constants, &lighting_constants.point_lights[0], sizeof(lighting_constants.point_lights[0]));
+	return;
+}
+#endif
+
 /* port: a node's matrix as the vertex shader's three constants */
 static void node_matrix_constants(
 	real (*constants)[4],
@@ -2202,6 +2219,10 @@ void _rasterizer_frame_begin(
 		global_d3d_device);
 	rasterizer_globals.near_clip_distance = rasterizer_get_near_clip_distance();
 	global_frame_parameters.game_time_sec = parameters->game_time_sec;
+#ifdef HALO_DC_WL_TIME_AHEAD
+	/* port: DIAGNOSTIC (phase WL, build.py --wl-time-ahead): a long game's clock */
+	global_frame_parameters.game_time_sec += HALO_DC_WL_TIME_AHEAD;
+#endif
 	rasterizer_profile_frame_begin();
 	rasterizer_frame_statistics_begin();
 	rasterizer_water_set_visibility_for_frame(FALSE);

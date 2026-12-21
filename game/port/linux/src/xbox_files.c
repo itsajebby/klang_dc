@@ -21,12 +21,17 @@ matched case-insensitively, like the Xbox's FATX volumes.
 #include "port_config.h"
 
 #include <ctype.h>
+#include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef HALO_DREAMCAST
+void *memalign(size_t alignment, size_t size); /* port: newlib's (read_at) */
+#endif
 
 /* ---------- paths */
 
@@ -265,6 +270,15 @@ void platform_translate_path(const char *xbox_path, char *host_path, unsigned lo
 		length = strlen(resolved);
 		snprintf(resolved + length, sizeof(resolved) - length, "/%s", on_disk);
 	}
+#ifdef HALO_DC_DCLOAD_CONSOLE
+	{
+		/* port: --dcload-console: a scene's init.txt from the Mac when dcload-ip serves one (dc_stub.c) */
+		extern const char *halo_dc_scene_file(const char *path);
+
+		snprintf(host_path, host_path_size, "%s", halo_dc_scene_file(resolved));
+		return;
+	}
+#endif
 	snprintf(host_path, host_path_size, "%s", resolved);
 }
 
@@ -393,23 +407,130 @@ static BOOL read_at(struct platform_file *file, LPVOID buffer, DWORD count, LPDW
 	faulting. Guest memory is therefore filled through a bounce buffer: the
 	copy faults like any other write, at the moment the data really lands,
 	so a texture uploaded while the read is in flight is refreshed. */
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast protects no page (dc_xbox_memory.c's memory_watch
+	does nothing), so its reads go straight to the guest memory. The 256 KB
+	bounce buffer was the largest block a map's load asked for, while the
+	heap was fullest (an internal note, the load peak). port: but the
+	sound cache is in the AICA's sound RAM (dc_aica_sound.c), which a read
+	can't fill: a read into it goes through a bounce buffer and the store
+	queues (an internal note, "The campaign's heap"). The buffer is 64 KB,
+	a sound of up to that read whole (in 16 KB pieces a sound took longer
+	to load, and the game waits on some: bloodgulch's scripted turn came
+	out a few frames shorter), or 16 KB when the heap has no more */
+	extern int dc_aica_sound_cache_contains(const void *address, unsigned long size);
+	extern void dc_aica_sound_cache_write(void *address, const void *source, unsigned long size);
+	extern void dc_aica_sound_read_begun(const void *buffer);
+	extern void dc_aica_sound_read_ended(const void *buffer);
+	BOOL sound_ram = dc_aica_sound_cache_contains(buffer, count);
+	BOOL bounce = sound_ram;
+	/* port: 16 KB pieces on the network disc (LAN M1) and under HALO_DC_SOUND_BOUNCE_16K: the 64 KB block,
+	taken and freed for a sound read about twice a second in play, broke up the heap (a hosted game's
+	spawn read 405 to 531 KB free) */
+#if defined(HALO_DC_NETWORK_MP) || defined(HALO_DC_SOUND_BOUNCE_16K)
+	unsigned long bounce_size = sound_ram ? 0x4000UL : READ_BOUNCE_SIZE;
+#else
+	unsigned long bounce_size = sound_ram ? 0x10000UL : READ_BOUNCE_SIZE;
+#endif
+#else
 	BOOL bounce = platform_is_contiguous(buffer) ||
 		platform_is_contiguous((char *)buffer + (count ? count - 1 : 0));
-	char *staging = bounce ? malloc(count < READ_BOUNCE_SIZE ? count : READ_BOUNCE_SIZE) : NULL;
+	unsigned long bounce_size = READ_BOUNCE_SIZE;
+#endif
+#ifdef HALO_DREAMCAST
+	/* port: phase SD (an internal note; build.py --no-sound-bounce-kept bisects): a read into
+	sound RAM bounces through one 16 KB block, taken at the first and kept, not one taken from the heap for every
+	read. Late in a match the heap could not give 16 KB at once: the read failed, the sound cache took its pages as
+	loaded (xbox_sound_cache.c) and the AICA played another sound's leftovers as this one, decoded on the CPU as the
+	Xbox's samples: static. (A second reader while it is in use takes its own, as before) */
+#ifndef HALO_DC_SOUND_BOUNCE_FREED
+	static char *sound_staging;
+	static pthread_mutex_t sound_staging_lock = PTHREAD_MUTEX_INITIALIZER;
+	BOOL kept = FALSE;
+#endif
+	/* port: (32-byte aligned: KOS streams a read into it by DMA, dc_posix.c) */
+	char *staging = NULL;
+
+#ifndef HALO_DC_SOUND_BOUNCE_FREED
+	if (sound_ram && pthread_mutex_trylock(&sound_staging_lock) == 0)
+	{
+		if (!sound_staging)
+			sound_staging = memalign(32, 0x4000UL);
+		if (sound_staging)
+		{
+			staging = sound_staging;
+			bounce_size = 0x4000UL;
+			kept = TRUE;
+		}
+		else
+			pthread_mutex_unlock(&sound_staging_lock);
+	}
+#endif
+	if (bounce && !staging)
+		staging = memalign(32, count < bounce_size ? count : bounce_size);
+	if (sound_ram && !staging && count > 0x4000UL)
+	{
+		bounce_size = 0x4000UL;
+		staging = memalign(32, bounce_size);
+	}
+#else
+	char *staging = bounce ? malloc(count < bounce_size ? count : bounce_size) : NULL;
+#endif
 
 	if (bounce && !staging)
 	{
 		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
 		return FALSE;
 	}
+#ifdef HALO_DREAMCAST
+	/* port: (a read into the sound cache timed: dc_aica_sound.c, the
+	underrun log) */
+	if (sound_ram)
+		dc_aica_sound_read_begun(buffer);
+#endif
 	while (total < count)
 	{
 		size_t wanted = count - total;
 		ssize_t result;
 
-		if (bounce && wanted > READ_BOUNCE_SIZE)
-			wanted = READ_BOUNCE_SIZE;
+		if (bounce && wanted > bounce_size)
+			wanted = bounce_size;
 		result = read_some(file, bounce ? staging : (char *)buffer + total, wanted, positioned, offset + total);
+#ifdef HALO_DREAMCAST
+		/* port: a read of the disc refused because the last streamed read's
+		DMA has not cleared its flag ("cdrom_stream_request: Previous DMA
+		request is in progress", errno EIO; a burst of reads, the sound
+		cache reloaded after "SOUND CACHE BLOWN", met it, and the game
+		stopped on the error) waits for that DMA to end (dc_posix.c) and
+		reads again, for as long as the drive needs: 2 or 3 vertical blanks
+		under the model's console-like timing, where five tries 5 ms apart
+		were not enough. A read that still fails after 3 s is a real error,
+		as before */
+		if (result < 0 && errno != EINTR)
+		{
+			extern int halo_dc_wait_disc_dma(unsigned int timeout_ms);
+			static unsigned long refused, longest_ms;
+			struct timespec started, now;
+			long waited_ms = 0;
+			int saved_errno = errno;
+
+			clock_gettime(CLOCK_MONOTONIC, &started);
+			while (result < 0 && errno != EINTR && waited_ms < 3000)
+			{
+				halo_dc_wait_disc_dma(3000);
+				result = read_some(file, bounce ? staging : (char *)buffer + total, wanted, positioned, offset + total);
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				waited_ms = (long)((now.tv_sec - started.tv_sec) * 1000 + (now.tv_nsec - started.tv_nsec) / 1000000);
+			}
+			refused++;
+			if ((unsigned long)waited_ms > longest_ms)
+				longest_ms = (unsigned long)waited_ms;
+			if (refused <= 16 || (refused & 15) == 0)
+				printf("halo: disc read of %lu bytes refused (errno %d), %s after %ld ms (%lu refused, longest %lu ms)\n",
+					(unsigned long)wanted, saved_errno, result < 0 ? "STILL REFUSED" : "read",
+					waited_ms, refused, longest_ms);
+		}
+#endif
 		if (result < 0)
 		{
 			if (errno == EINTR)
@@ -417,6 +538,11 @@ static BOOL read_at(struct platform_file *file, LPVOID buffer, DWORD count, LPDW
 			platform_set_last_error_from_errno(errno);
 			if (bytes_read)
 				*bytes_read = total;
+#if defined(HALO_DREAMCAST) && !defined(HALO_DC_SOUND_BOUNCE_FREED)
+			if (kept)
+				pthread_mutex_unlock(&sound_staging_lock);
+			else
+#endif
 			free(staging);
 			return FALSE;
 		}
@@ -424,6 +550,15 @@ static BOOL read_at(struct platform_file *file, LPVOID buffer, DWORD count, LPDW
 			break;
 		if (bounce)
 		{
+#ifdef HALO_DREAMCAST
+			if (sound_ram)
+			{
+				/* port: (sound RAM, above) */
+				dc_aica_sound_cache_write((char *)buffer + total, staging, (unsigned long)result);
+				total += (DWORD)result;
+				continue;
+			}
+#endif
 			/* (where pages are watched by their hashes, port/web, so that a
 			page long unchanged is checked again in the next frame) */
 			memory_watch_prepare_write((char *)buffer + total, (unsigned long)result);
@@ -431,7 +566,16 @@ static BOOL read_at(struct platform_file *file, LPVOID buffer, DWORD count, LPDW
 		}
 		total += (DWORD)result;
 	}
+#if defined(HALO_DREAMCAST) && !defined(HALO_DC_SOUND_BOUNCE_FREED)
+	if (kept)
+		pthread_mutex_unlock(&sound_staging_lock);
+	else
+#endif
 	free(staging);
+#ifdef HALO_DREAMCAST
+	if (sound_ram)
+		dc_aica_sound_read_ended(buffer);
+#endif
 	if (bytes_read)
 		*bytes_read = total;
 	return TRUE;

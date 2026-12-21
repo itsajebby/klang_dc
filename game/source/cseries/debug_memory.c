@@ -418,6 +418,26 @@ void check_memory_status(
 	return;
 }
 
+/* port: the trailing signature a byte at a time: it follows an allocation
+of any size, so it is often misaligned, which the Xbox's x86 (and OpenCE's
+other targets) tolerate and the SH-4 doesn't (a data address error: the
+console's first crash, in geosphere_new at start-up; Flycast forgives it) */
+static void trailing_signature_write(byte *where)
+{
+	unsigned long value = debug_memory_trailing_signature;
+
+	csmemcpy(where, &value, sizeof(value));
+}
+
+static unsigned long trailing_signature_read(byte const *where)
+{
+	unsigned long value;
+
+	csmemcpy(&value, where, sizeof(value));
+	return value;
+}
+
+
 void debug_check_memory(
 	const char *file,
 	long line)
@@ -432,8 +452,7 @@ void debug_check_memory(
 		match_vassert(
 			"c:\\halo\\SOURCE\\cseries\\debug_memory.c",
 			199,
-			*(unsigned long *)((byte *)(header + 1) + header->size) ==
-				debug_memory_trailing_signature,
+			trailing_signature_read((byte const *)(header + 1) + header->size) == debug_memory_trailing_signature,
 			csprintf(
 				temporary,
 				"Pointer allocated at %s, %d has overrun the end of its buffer. (Size: %d) (%s:%d)",
@@ -473,8 +492,7 @@ void *debug_malloc(
 		header->line = line;
 		header->allocation_id = debug_memory_globals.next_allocation_id++;
 		header->size = size;
-		*(unsigned long *)((byte *)(header + 1) + size) =
-			debug_memory_trailing_signature;
+		trailing_signature_write((byte *)(header + 1) + size);
 		debug_memory_add_pointer(header);
 
 		pointer = header + 1;
@@ -567,8 +585,7 @@ void *debug_realloc(
 		header->file = file;
 		header->allocation_id = debug_memory_globals.next_allocation_id++;
 		header->size = size;
-		*(unsigned long *)((byte *)(header + 1) + size) =
-			debug_memory_trailing_signature;
+		trailing_signature_write((byte *)(header + 1) + size);
 		debug_memory_add_pointer(header);
 
 		result = header + 1;
@@ -695,8 +712,7 @@ static void debug_check_pointer_overrun(
 	match_vassert(
 		"c:\\halo\\SOURCE\\cseries\\debug_memory.c",
 		199,
-		*(unsigned long *)((byte *)(header + 1) + header->size) ==
-			debug_memory_trailing_signature,
+		trailing_signature_read((byte const *)(header + 1) + header->size) == debug_memory_trailing_signature,
 		csprintf(
 			temporary,
 			"Pointer allocated at %s, %d has overrun the end of its buffer. (Size: %d) (%s:%d)",

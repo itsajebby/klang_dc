@@ -32,6 +32,11 @@ struct aim_assist_parameters
 
 /* ---------- prototypes/AIM_ASSIST.C */
 
+/* port: (phase AO, aim_assist.c; built with build.py --aim-order or --aim-players and their checks and A/Bs) */
+boolean autoaim_compute_target_name_angle(long object_index, real_point3d const *position,
+	real_vector3d const *direction);
+boolean autoaim_compute_target_name_check(long object_index, real_point3d const *position,
+	real_vector3d const *direction, long unit_index);
 boolean aim_assist_clear_line_of_sight(
 	real_point3d const *point0,
 	real_point3d const *point1,

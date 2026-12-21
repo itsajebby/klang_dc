@@ -198,6 +198,12 @@ __inline boolean collision_test_line(
 	return collision_test_vector(flags, point0, &vector, ignore_object_index, collision);
 }
 #endif
+#ifdef HALO_DC_PROBE_N151_COUNT
+/* port: PROBE (phase N151, collisions.c's census): a line's ray counted by the line's caller */
+boolean n151_test_line(unsigned long flags, real_point3d const *point0, real_point3d const *point1,
+	long ignore_object_index, struct collision_result *collision);
+#define collision_test_line n151_test_line
+#endif
 
 
 #endif // __COLLISIONS_H

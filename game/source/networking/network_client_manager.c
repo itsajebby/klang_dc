@@ -806,6 +806,10 @@ static struct
 {
 	word version;
 	byte flags;
+#if defined(HALO_DC_NETWORK_MP)
+	/* port: the network disc's maps (LAN M1) */
+	unsigned long maps;
+#endif
 } network_game_client_advertised_versions[MAXIMUM_NETWORK_ADVERTISED_GAMES];
 
 struct network_game_client network_game_client_dont_use_directly;
@@ -1313,6 +1317,14 @@ boolean network_game_client_game_settings_updated(
 				return FALSE;
 			}
 			network_event("precaching map '%s'...", message_packet->map.name);
+#if defined(HALO_DC_NETWORK_MP)
+			{
+				/* port: the map's load, timed from here to the host's "all machines loaded" (dc_kos_net.c) */
+				extern void dc_kos_net_load_mark(int finished);
+
+				dc_kos_net_load_mark(0);
+			}
+#endif
 			main_set_multiplayer_map_name(message_packet->map.name);
 		}
 
@@ -2275,6 +2287,19 @@ struct network_game_client *network_game_client_create(
 	return client;
 }
 
+/* port: the host's kick reached this machine in a lobby (its machine rejected as a kicked one: network_server_manager.c)
+since network_game_client_port_take_kicked last asked */
+static boolean network_game_client_port_kicked = FALSE;
+
+boolean network_game_client_port_take_kicked(
+	void)
+{
+	boolean kicked = network_game_client_port_kicked;
+
+	network_game_client_port_kicked = FALSE;
+	return kicked;
+}
+
 void network_game_client_rejected_by_game(
 	struct network_game_client *client,
 	struct transport_address *source_address,
@@ -2286,6 +2311,9 @@ void network_game_client_rejected_by_game(
 		"c:\\halo\\SOURCE\\networking\\network_client_manager.c",
 		0x35A,
 		client && source_address);
+	/* (a rejection in the lobby, after the join: the host's kick; a refused join is in the joining state) */
+	network_game_client_port_kicked = rejection_code == _rejection_code_blacklisted_machine &&
+		client->state == _network_game_client_state_pregame;
 
 	client->state = _network_game_client_state_searching;
 
@@ -2504,6 +2532,19 @@ static boolean add_advertised_game(
 				(advertisement->__unknown5A[HALO_PORT_ADVERTISED_VERSION_OFFSET + 1] << 8));
 			network_game_client_advertised_versions[game_index].flags =
 				advertisement->__unknown5A[HALO_PORT_ADVERTISED_FLAGS_OFFSET];
+#if defined(HALO_DC_NETWORK_MP)
+			{
+				short byte_index;
+
+				network_game_client_advertised_versions[game_index].maps = 0;
+				for (byte_index = 0; byte_index < 4; byte_index++)
+				{
+					network_game_client_advertised_versions[game_index].maps |=
+						(unsigned long)advertisement->__unknown5A[HALO_PORT_ADVERTISED_MAPS_OFFSET + byte_index] <<
+						(8 * byte_index);
+				}
+			}
+#endif
 		}
 
 		if (advertisement->game_name[0] != L'\0')
@@ -3104,6 +3145,28 @@ boolean network_game_client_advertised_game_compatible(
 	theirs = network_game_client_advertised_versions[game_index].version;
 	distributed = (network_game_client_advertised_versions[game_index].flags &
 		HALO_PORT_ADVERTISED_DISTRIBUTED_FLAG) != 0;
+#if defined(HALO_DC_NETWORK_MP)
+	/* port: the network disc's maps: another conversion's objects are not
+	this one's (LAN M1) */
+	if (theirs == ours && distributed)
+	{
+		unsigned long dc_kos_net_maps_hash(void);
+
+		if (network_game_client_advertised_versions[game_index].maps != dc_kos_net_maps_hash())
+		{
+			if (tell)
+			{
+				csprintf(message,
+					"The host's maps are not the ones on this disc.\n\n"
+					"Make both discs from the same build and the same maps to play together.");
+				platform_show_message("Halo: cannot join this game", message);
+			}
+			network_event("not joining: the host's maps are %08lx, this disc's %08lx",
+				network_game_client_advertised_versions[game_index].maps, dc_kos_net_maps_hash());
+			return FALSE;
+		}
+	}
+#endif
 	if (theirs == ours && distributed)
 	{
 		network_event("joining a host of network version %u", theirs);

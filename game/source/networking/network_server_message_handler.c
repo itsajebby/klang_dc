@@ -1695,6 +1695,20 @@ static boolean network_game_server_handle_message_client_broadcast_game_search(
 	searches no more */
 	static unsigned long last_advertised_time = 0;
 	unsigned long now = system_milliseconds();
+#if defined(HALO_DC_NETWORK_MP)
+	/* port (the network disc, the LAN menus task, 2026-11-10): the advertisement is also sent to the machine that
+	searched, at the address the search came from: the broadcast reaches only this machine's own network, so a joiner
+	behind a router, behind Flycast's NAT or typing this host's address (join by IP) never heard it. An address is
+	answered no more than once in SEARCH_ANSWER_INTERVAL, and no more than SEARCH_ANSWER_ADDRESSES at a time */
+	enum { SEARCH_ANSWER_INTERVAL = 500, SEARCH_ANSWER_ADDRESSES = 8 };
+	static struct
+	{
+		unsigned long address;
+		unsigned short port;
+		unsigned long time;
+	} answered[SEARCH_ANSWER_ADDRESSES];
+	boolean answer_searcher = FALSE;
+#endif
 
 	match_assert(
 		"c:\\halo\\SOURCE\\networking\\network_server_message_handler.c",
@@ -1704,8 +1718,40 @@ static boolean network_game_server_handle_message_client_broadcast_game_search(
 	{
 		struct network_game *game = network_game_server_get_game(server);
 
+#if defined(HALO_DC_NETWORK_MP)
+		if (game && source_address->address_length == IPV4_ADDRESS_LENGTH)
+		{
+			short slot, free_slot = NONE, oldest_slot = 0;
+
+			for (slot = 0; slot < SEARCH_ANSWER_ADDRESSES; slot++)
+			{
+				if (answered[slot].time && answered[slot].address == source_address->address.long_words[0] &&
+					answered[slot].port == source_address->port)
+					break;
+				if (!answered[slot].time && free_slot == NONE)
+					free_slot = slot;
+				if (answered[slot].time < answered[oldest_slot].time)
+					oldest_slot = slot;
+			}
+			if (slot == SEARCH_ANSWER_ADDRESSES)
+				slot = (free_slot != NONE) ? free_slot : oldest_slot;
+			else if (now - answered[slot].time < SEARCH_ANSWER_INTERVAL)
+				slot = NONE;
+			if (slot != NONE)
+			{
+				answered[slot].address = source_address->address.long_words[0];
+				answered[slot].port = source_address->port;
+				answered[slot].time = now ? now : 1;
+				answer_searcher = TRUE;
+			}
+		}
+#endif
 		/* (the time taken only by a search answered) */
-		if (game && last_advertised_time && now - last_advertised_time < GAME_ADVERTISEMENT_INTERVAL)
+		if (game && last_advertised_time && now - last_advertised_time < GAME_ADVERTISEMENT_INTERVAL
+#if defined(HALO_DC_NETWORK_MP)
+			&& !answer_searcher
+#endif
+			)
 			return TRUE;
 		if (game)
 		{
@@ -1760,6 +1806,17 @@ static boolean network_game_server_handle_message_client_broadcast_game_search(
 			advertisement.reserved[HALO_PORT_ADVERTISED_VERSION_OFFSET + 1] = (byte)(HALO_PORT_NETWORK_VERSION >> 8);
 			advertisement.reserved[HALO_PORT_ADVERTISED_FLAGS_OFFSET] =
 				HALO_PORT_ADVERTISED_DISTRIBUTED_FLAG;
+#if defined(HALO_DC_NETWORK_MP)
+			/* port: the network disc's maps (LAN M1) */
+			{
+				unsigned long dc_kos_net_maps_hash(void);
+				unsigned long maps = dc_kos_net_maps_hash();
+				short byte_index;
+
+				for (byte_index = 0; byte_index < 4; byte_index++)
+					advertisement.reserved[HALO_PORT_ADVERTISED_MAPS_OFFSET + byte_index] = (byte)(maps >> (8 * byte_index));
+			}
+#endif
 			if (network_game_server_get_state(server, NULL) != _network_game_server_state_pregame ||
 				network_game_server_game_is_loading(server))
 			{
@@ -1797,6 +1854,34 @@ static boolean network_game_server_handle_message_client_broadcast_game_search(
 					network_event(
 						"network_game_server_write() failed in handle_message_client_broadcast_game_search()");
 				}
+#if defined(HALO_DC_NETWORK_MP)
+				if (answer_searcher)
+				{
+					/* (the answer to the searcher itself: the address and port the search came from; a message of
+					its own, as a write byte-swaps the header in place) */
+					struct network_message *searcher_reply = create_network_game_message(
+						_message_server_game_advertise,
+						&advertisement,
+						sizeof(advertisement));
+
+					if (searcher_reply)
+					{
+						/* (a router's or Flycast's forwarding gives the search's source port as 0: the client port
+						then, where a client listens) */
+						struct transport_address searcher = *source_address;
+
+						if (!searcher.port)
+							searcher.port = NETWORK_GAME_CLIENT_PORT;
+						network_event("answering a search from %s", transport_address_to_string(&searcher));
+						network_game_server_write(
+							connection,
+							searcher_reply,
+							GET_MESSAGE_SIZE(searcher_reply->header),
+							&searcher,
+							0);
+					}
+				}
+#endif
 			}
 			else
 			{
@@ -2494,6 +2579,14 @@ static boolean network_game_server_handle_message_client_game_start_request(
 			else
 			{
 				network_event("ignoring a game start request (#%d) from a client machine", countdown_event);
+			}
+			/* port: Dreamcast Live's lobby (phase LUI item 7): said when a start request waits for a player's ready (the
+			countdown starts by itself once every player is) */
+			if ((countdown_event == _network_game_server_countdown_event_player_joined ||
+					countdown_event == _network_game_server_countdown_event_start_immediately) &&
+				!network_game_server_port_all_ready(server))
+			{
+				network_event("dreamcast live: the start waits until every player is ready");
 			}
 		}
 		else

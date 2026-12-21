@@ -1489,6 +1489,195 @@ void vehicle_preprocess_node_orientations(
 	return;
 }
 
+#if defined(HALO_DC_PARKED_NODES) || defined(HALO_DC_PARKED_NODES_AB)
+/* port: a parked vehicle's node matrices kept (build.py --parked-nodes;
+phase N5's Deferred list). A vehicle's node matrices come only from what
+the key below holds (object_compute_node_matrices, the unit's and the
+vehicle's preprocess) and its tags, so a vehicle whose key is the one it had
+when they were last made keeps them, and they are the same matrices. Kept
+only where nothing else enters: no parent (its node matrix), no animation
+interpolating or animating automatically and no scale overlay (each reads
+the tick), no grenade throw (it reads the tick), and a postprocess that
+changes nothing (no inverse kinematics: no parent, and no seat, weapon or
+weapon class with points). The far,
+resting deferral (objects.c) leaves the vehicles near a local player's unit
+computed every tick: at 4 views, 2.2 of bloodgulch's 8 a tick */
+struct vehicle_node_key
+{
+	unsigned long flags;
+	real_point3d position;
+	real_vector3d translational_velocity;
+	real_vector3d forward;
+	real_vector3d up;
+	real_point3d bounding_sphere_center;
+	real bounding_sphere_radius;
+	real scale;
+	struct object_animation_state animation;
+	real outgoing_function_values[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS];
+	struct unit_animation unit_animation;
+	real_vector3d aiming_vector;
+	real_vector3d looking_vector;
+	real_vector3d seat_acceleration;
+	real mouth_aperture;
+	long player_index;
+	short current_weapon_index;
+	short override_emotion_animation_index;
+	real speed;
+	real turn;
+	real wheel;
+	byte suspension[8];
+};
+
+#define VEHICLE_NODE_KEYS 16
+
+#ifdef HALO_DC_PHASE_TIMERS
+/* port: PROBE (--phase-timers): why a vehicle's key was not kept (a
+condition 0-5, not its slot 6) and, when it differed, the first field that
+did (by its offset in the key, in 16ths) */
+unsigned long halo_dc_parked_why[8];
+unsigned long halo_dc_parked_field[16];
+#define PARKED_WHY(why) (halo_dc_parked_why[why]++)
+#else
+#define PARKED_WHY(why) ((void)0)
+#endif
+
+static struct
+{
+	long vehicle_index;
+	struct vehicle_node_key key;
+} vehicle_node_keys[VEHICLE_NODE_KEYS];
+
+static boolean vehicle_node_key_get(
+	long vehicle_index,
+	struct vehicle_node_key *key)
+{
+	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
+	struct vehicle_definition *definition = vehicle_specific_definition_get(vehicle->definition_index);
+
+	if (vehicle->object.parent_object_index != NONE)
+		return PARKED_WHY(0), FALSE;
+	if (vehicle->object.animation.interpolation_frame_count != 0)
+		return PARKED_WHY(1), FALSE;
+	if (TEST_FLAG(vehicle->object.flags, _object_animates_automatically_bit))
+		return PARKED_WHY(2), FALSE;
+	if (vehicle->unit.animation.state == _unit_state_throw_grenade)
+		return PARKED_WHY(3), FALSE;
+	if (definition->unit.object.animation_graph.index != NONE)
+	{
+		struct animation_graph *graph = animation_graph_definition_get(definition->unit.object.animation_graph.index);
+		short overlay_index;
+
+		/* (the postprocess's weapon inverse kinematics: its seat's weapon
+		class's points, unit_postprocess_node_matrices) */
+		if (vehicle->unit.animation.seat_index != NONE && vehicle->unit.current_weapon_index != NONE)
+		{
+			struct animation_graph_unit_seat *unit_seat;
+
+			if (!VALID_INDEX(vehicle->unit.animation.seat_index, graph->unit_seats.count))
+				return PARKED_WHY(4), FALSE;
+			unit_seat = TAG_BLOCK_GET_ELEMENT(&graph->unit_seats, vehicle->unit.animation.seat_index,
+				struct animation_graph_unit_seat);
+			if (!VALID_INDEX(vehicle->unit.animation.weapon_index, unit_seat->weapon_classes.count) ||
+				TAG_BLOCK_GET_ELEMENT(&unit_seat->weapon_classes, vehicle->unit.animation.weapon_index,
+					struct animation_graph_weapon_class)->ik_points.count > 0)
+			{
+				return PARKED_WHY(4), FALSE;
+			}
+		}
+
+		for (overlay_index = 0; overlay_index < graph->object_overlays.count; overlay_index++)
+		{
+			if (TAG_BLOCK_GET_ELEMENT(&graph->object_overlays, overlay_index,
+					struct animation_graph_object_overlay)->mode == _object_overlay_mode_scale)
+			{
+				return PARKED_WHY(5), FALSE;
+			}
+		}
+	}
+
+	memset(key, 0, sizeof(*key));
+	key->flags = vehicle->object.flags;
+	key->position = vehicle->object.position;
+	key->translational_velocity = vehicle->object.translational_velocity;
+	key->forward = vehicle->object.forward;
+	key->up = vehicle->object.up;
+	key->bounding_sphere_center = vehicle->object.bounding_sphere_center;
+	key->bounding_sphere_radius = vehicle->object.bounding_sphere_radius;
+	key->scale = vehicle->object.scale;
+	key->animation = vehicle->object.animation;
+	memcpy(key->outgoing_function_values, vehicle->object.outgoing_function_values, sizeof(key->outgoing_function_values));
+	key->unit_animation = vehicle->unit.animation;
+	key->aiming_vector = vehicle->unit.aiming_vector;
+	key->looking_vector = vehicle->unit.looking_vector;
+	key->seat_acceleration = vehicle->unit.seat_acceleration;
+	key->mouth_aperture = vehicle->unit.mouth_aperture;
+	key->player_index = vehicle->unit.player_index;
+	key->current_weapon_index = vehicle->unit.current_weapon_index;
+	key->override_emotion_animation_index = vehicle->unit.override_emotion_animation_index;
+	key->speed = vehicle->vehicle.speed;
+	key->turn = vehicle->vehicle.turn;
+	key->wheel = vehicle->vehicle.wheel;
+	memcpy(key->suspension, vehicle->vehicle.suspension, sizeof(key->suspension));
+	return TRUE;
+}
+
+/* (TRUE: the vehicle's node matrices are the ones its key would make) */
+boolean vehicle_node_matrices_kept(
+	long vehicle_index)
+{
+	struct vehicle_node_key key;
+	long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index) % VEHICLE_NODE_KEYS;
+
+#ifdef HALO_DC_PHASE_TIMERS
+	if (vehicle_node_keys[slot].vehicle_index != vehicle_index)
+		return PARKED_WHY(6), FALSE;
+	if (!vehicle_node_key_get(vehicle_index, &key))
+		return FALSE;
+	if (memcmp(&key, &vehicle_node_keys[slot].key, sizeof(key)))
+	{
+		unsigned long offset = 0;
+
+		while (((byte *)&key)[offset] == ((byte *)&vehicle_node_keys[slot].key)[offset])
+			offset++;
+		halo_dc_parked_field[offset * 16 / sizeof(key)]++;
+		return PARKED_WHY(7), FALSE;
+	}
+	return TRUE;
+#else
+	return vehicle_node_keys[slot].vehicle_index == vehicle_index &&
+		vehicle_node_key_get(vehicle_index, &key) &&
+		!memcmp(&key, &vehicle_node_keys[slot].key, sizeof(key));
+#endif
+}
+
+/* (after object_update computed them: the key they were made from) */
+void vehicle_node_matrices_made(
+	long vehicle_index)
+{
+	long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index) % VEHICLE_NODE_KEYS;
+
+	vehicle_node_keys[slot].vehicle_index =
+		vehicle_node_key_get(vehicle_index, &vehicle_node_keys[slot].key) ? vehicle_index : NONE;
+}
+
+/* (any other computation of an object's node matrices, and a map's load) */
+void vehicle_node_matrices_forget(
+	long object_index)
+{
+	if (object_index == NONE)
+	{
+		long slot;
+
+		for (slot = 0; slot < VEHICLE_NODE_KEYS; slot++)
+			vehicle_node_keys[slot].vehicle_index = NONE;
+	}
+	else if (vehicle_node_keys[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index) % VEHICLE_NODE_KEYS].vehicle_index == object_index)
+	{
+		vehicle_node_keys[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index) % VEHICLE_NODE_KEYS].vehicle_index = NONE;
+	}
+}
+#endif
+
 static void update_human_plane_physics(
 	long vehicle_index,
 	struct powered_mass_point_datum *state,

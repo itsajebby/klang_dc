@@ -113,8 +113,298 @@ symbols in this file:
 #include "scenario/scenario.h"
 #include "structures/structure_bsp_definitions.h"
 #include "units/bipeds.h"
+#ifdef HALO_DC_PROBE_N151_COUNT
+/* port: PROBE (phase N151, build.py --probe-define HALO_DC_PROBE_N151_COUNT; never a play build): every collision ray
+by the call site that cast it (the outermost collision_test_vector's or collision_bsp_test_vector's return address,
+kind 0 and 1), the bench line it ran in, the nodes its walks entered (the structure bsp's, the objects'), the objects it
+tested, its length, its flags, and whether its inputs (flags, origin, vector, the ignored object, the bsp and its
+maximum t) were already asked this tick (a tick line's ray) or frame (any other line's), or in the previous one, and
+with the same answer. Printed every 300 ticks (game.c) */
+#include "dc_bench.h"
+#include <stdio.h>
+struct n151_site
+{
+	unsigned long site, kind, calls, lines[DC_BENCH_LINE_COUNT], nodes[2], objects, hits, len[6], structure_only,
+		flags_first, flags_mixed, now, now_out, prev, prev_out;
+};
+#define N151_SITES 384
+static struct n151_site n151_sites[N151_SITES];
+static struct n151_site *n151_cur;
+/* (an intermediate's caller: collision_test_line's, structure_test_vector's, collision_get_features_in_sphere's) */
+static unsigned long n151_hint;
+unsigned long n151_hint_enter(unsigned long site) { unsigned long was = n151_hint; if (!was) n151_hint = site; return was; }
+void n151_hint_leave(unsigned long was) { n151_hint = was; }
+static unsigned long n151_ticks, n151_frames, n151_stamp[2] = { 1, 1 }, n151_lost;
+struct n151_key { unsigned long key, stamp, out; };
+#define N151_KEYS 16384
+static struct n151_key n151_keys[N151_KEYS];
+static struct n151_key *n151_pending;
+static int n151_pending_kind;
+
+static unsigned long n151_hash(void const *data, unsigned long size, unsigned long hash)
+{
+	unsigned char const *p = (unsigned char const *)data;
+	unsigned long i;
+
+	for (i = 0; i < size; i++)
+		hash = (hash ^ p[i]) * 16777619UL;
+	return hash;
+}
+
+void n151_tick(void) { n151_ticks++; n151_stamp[0]++; }
+void n151_frame(void) { n151_frames++; n151_stamp[1]++; }
+
+boolean n151_active(void) { return n151_cur != NULL; }
+void n151_node(int object_bsp) { if (n151_cur) n151_cur->nodes[object_bsp ? 1 : 0]++; }
+
+void n151_begin(unsigned long site, unsigned long kind, unsigned long flags, void const *bsp,
+	real_point3d const *point, real_vector3d const *vector, long ignore_object_index, real maximum_t)
+{
+	struct n151_site *record = NULL;
+	unsigned long slot;
+	int line = dc_bench_current_line();
+	int tick_side = line == DC_BENCH_LINE_TICK;
+	unsigned long stamp = n151_stamp[tick_side ? 0 : 1];
+	unsigned long key;
+	real length;
+
+	if (n151_hint)
+		site = n151_hint;
+	slot = ((site >> 1) * 2654435761UL + kind) % N151_SITES;
+	{
+	unsigned long n;
+
+	for (n = 0; n < N151_SITES; n++, slot = (slot + 1) % N151_SITES)
+	{
+		if (n151_sites[slot].site == site && n151_sites[slot].kind == kind)
+			break;
+		if (!n151_sites[slot].site)
+		{
+			n151_sites[slot].site = site;
+			n151_sites[slot].kind = kind;
+			n151_sites[slot].flags_first = flags;
+			break;
+		}
+	}
+	if (n == N151_SITES)
+	{
+		n151_lost++;
+		return;
+	}
+	}
+	record = &n151_sites[slot];
+	record->calls++;
+	if (line >= 0 && line < DC_BENCH_LINE_COUNT)
+		record->lines[line]++;
+	record->flags_mixed += flags != record->flags_first;
+	if (kind == 0)
+		record->structure_only += !TEST_FLAG(flags, _collision_test_objects_bit);
+	length = vector ? sqrtf(vector->i * vector->i + vector->j * vector->j + vector->k * vector->k) : maximum_t;
+	if (kind == 1 && maximum_t < 1.f)
+		length *= maximum_t > 0.f ? maximum_t : 0.f;
+	record->len[length < 0.25f ? 0 : length < 1.f ? 1 : length < 4.f ? 2 : length < 16.f ? 3 : length < 64.f ? 4 : 5]++;
+
+	key = n151_hash(&flags, sizeof(flags), 2166136261UL);
+	key = n151_hash(point, sizeof(*point), key);
+	if (vector)
+		key = n151_hash(vector, sizeof(*vector), key);
+	key = n151_hash(&ignore_object_index, sizeof(ignore_object_index), key);
+	key = n151_hash(&bsp, sizeof(bsp), key);
+	key = n151_hash(&maximum_t, sizeof(maximum_t), key);
+	key = n151_hash(&kind, sizeof(kind), key) ^ (tick_side ? 0x9e3779b9UL : 0);
+	if (!key)
+		key = 1;
+	{
+		unsigned long k = key % N151_KEYS, m;
+		struct n151_key *entry = &n151_keys[k];
+
+		n151_pending_kind = 1;
+		for (m = 0; m < 8; m++)
+		{
+			struct n151_key *e = &n151_keys[(k + m) % N151_KEYS];
+
+			if (e->key == key)
+			{
+				entry = e;
+				if (e->stamp == stamp)
+				{
+					record->now++;
+					n151_pending_kind = 2;
+				}
+				else if (e->stamp + 1 == stamp)
+				{
+					record->prev++;
+					n151_pending_kind = 3;
+				}
+				break;
+			}
+			if (!e->key || e->stamp + 2 <= stamp)
+			{
+				entry = e;
+				break;
+			}
+		}
+		if (n151_pending_kind == 1)
+		{
+			entry->key = key;
+			entry->out = 0;
+		}
+		entry->stamp = stamp;
+		n151_pending = entry;
+	}
+	n151_cur = record;
+}
+
+void n151_end(boolean hit, unsigned long out)
+{
+	if (n151_cur)
+	{
+		n151_cur->hits += hit != 0;
+		if (n151_pending)
+		{
+			if (n151_pending_kind == 2 && n151_pending->out == out)
+				n151_cur->now_out++;
+			if (n151_pending_kind == 3 && n151_pending->out == out)
+				n151_cur->prev_out++;
+			n151_pending->out = out;
+		}
+	}
+	n151_cur = NULL;
+	n151_pending = NULL;
+}
+
+void n151_report(long time)
+{
+	short i;
+
+	printf("halo: n151: tick %ld ticks %lu frames %lu lost %lu\n", time, n151_ticks, n151_frames, n151_lost);
+	{
+		extern unsigned long n151_occlusion[2][4];
+		extern unsigned long n151_sound_callers[8][3];
+		int c;
+
+		for (c = 0; c < 8; c++)
+			if (n151_sound_callers[c][0])
+				printf("halo: n151: sound caller %08lx rays %lu beyond %lu\n", n151_sound_callers[c][0],
+					n151_sound_callers[c][1], n151_sound_callers[c][2]);
+
+		printf("halo: n151: occlusion small: evictions %lu fresh %lu rays %lu %lu; grid: evictions %lu fresh %lu rays %lu "
+			"%lu\n", n151_occlusion[0][0], n151_occlusion[0][1], n151_occlusion[0][2], n151_occlusion[0][3],
+			n151_occlusion[1][0], n151_occlusion[1][1], n151_occlusion[1][2], n151_occlusion[1][3]);
+	}
+	for (i = 0; i < N151_SITES; i++)
+	{
+		struct n151_site const *r = &n151_sites[i];
+
+		if (!r->site)
+			continue;
+		printf("halo: n151: site %08lx %lu calls %lu lines %lu %lu %lu %lu %lu %lu %lu %lu nodes %lu %lu objects %lu "
+			"hits %lu len %lu %lu %lu %lu %lu %lu so %lu flags %lx %lu now %lu %lu prev %lu %lu\n", r->site, r->kind,
+			r->calls, r->lines[0], r->lines[1], r->lines[2], r->lines[3], r->lines[4], r->lines[5], r->lines[6],
+			r->lines[7], r->nodes[0], r->nodes[1], r->objects, r->hits, r->len[0], r->len[1], r->len[2], r->len[3],
+			r->len[4], r->len[5], r->structure_only, r->flags_first, r->flags_mixed, r->now, r->now_out, r->prev,
+			r->prev_out);
+	}
+}
+#ifdef HALO_DC_PROBE_HITCH
+#error "N151's count and WH's hitch both wrap collision_test_vector"
+#endif
+static boolean collision_test_vector_counted(unsigned long flags, real_point3d const *point, real_vector3d const *vector, long ignore_object_index, struct collision_result *collision);
+__attribute__((noinline)) boolean collision_test_vector(unsigned long flags, real_point3d const *point,
+	real_vector3d const *vector, long ignore_object_index, struct collision_result *collision)
+{
+	boolean outer = n151_cur == NULL, hit;
+
+	if (outer)
+		n151_begin((unsigned long)__builtin_return_address(0), 0, flags, NULL, point, vector, ignore_object_index, 1.f);
+	hit = collision_test_vector_counted(flags, point, vector, ignore_object_index, collision);
+	if (outer)
+	{
+		unsigned long out = n151_hash(&hit, sizeof(hit), 2166136261UL);
+
+		out = n151_hash(&collision->type, sizeof(collision->type), out);
+		out = n151_hash(&collision->t, sizeof(collision->t), out);
+		out = n151_hash(&collision->object_index, sizeof(collision->object_index), out);
+		out = n151_hash(&collision->surface_index, sizeof(collision->surface_index), out);
+		out = n151_hash(&collision->location.cluster_index, sizeof(collision->location.cluster_index), out);
+		n151_end(hit, out);
+	}
+	return hit;
+}
+#undef collision_test_line
+__attribute__((noinline)) boolean n151_test_line(unsigned long flags, real_point3d const *point0,
+	real_point3d const *point1, long ignore_object_index, struct collision_result *collision)
+{
+	unsigned long was = n151_hint_enter((unsigned long)__builtin_return_address(0));
+	real_vector3d vector;
+	boolean hit;
+
+	vector_from_points3d(point0, point1, &vector);
+	hit = collision_test_vector(flags, point0, &vector, ignore_object_index, collision);
+	n151_hint_leave(was);
+	return hit;
+}
+#define collision_test_line n151_test_line
+static boolean collision_get_features_in_sphere_counted(unsigned long flags, real_point3d const *center, real radius,
+	real height, real width, long ignore_object_index, struct collision_feature_list *features);
+__attribute__((noinline)) boolean collision_get_features_in_sphere(unsigned long flags, real_point3d const *center,
+	real radius, real height, real width, long ignore_object_index, struct collision_feature_list *features)
+{
+	boolean outer = n151_cur == NULL, found;
+
+	if (outer)
+	{
+		real_vector3d shape = { radius, height, width };
+
+		n151_begin((unsigned long)__builtin_return_address(0), 2, flags, NULL, center, &shape, ignore_object_index,
+			radius);
+	}
+	found = collision_get_features_in_sphere_counted(flags, center, radius, height, width, ignore_object_index,
+		features);
+	if (outer)
+	{
+		unsigned long out = n151_hash(features->count, sizeof(features->count), found);
+		short n = features->count[_collision_feature_sphere];
+
+		out = n151_hash(features->spheres, (unsigned long)MAX(0, MIN(n, MAXIMUM_COLLISION_FEATURES_PER_TEST)) *
+			sizeof(features->spheres[0]), out);
+		n151_end(found, out);
+	}
+	return found;
+}
+#define collision_get_features_in_sphere collision_get_features_in_sphere_counted
+#define collision_test_vector collision_test_vector_counted
+#endif
 /* port: object_bounds_cache.c's */
 boolean object_bounds_cache_out_of_reach(long object_index, real_point3d const *point, real radius);
+#if defined(HALO_DC_BOUNDS_FIRST) || defined(HALO_DC_BOUNDS_FIRST_AB)
+#include "dc_bench.h"
+#if defined(HALO_DC_BOUNDS_FIRST_AB)
+#define DC_BOUNDS_FIRST_ON DC_AB3(DC_AB3_BOUNDS_FIRST)
+#else
+#define DC_BOUNDS_FIRST_ON 1
+#endif
+boolean object_bounds_cache_missed_by_vector(long object_index, real_point3d const *point, real_vector3d const *vector);
+#endif
+#if defined(HALO_DC_BOUNDS_FIRST_CHECK)
+/* port: (N107, --bounds-first-check) every object the cache passes over tested anyway: it must not hit
+and must leave the result as it was */
+static unsigned long bounds_first_checked, bounds_first_differs;
+static boolean object_test_vector(long object_index, unsigned long flags, unsigned long bsp_flags,
+	real_point3d const *point, real_vector3d const *vector, long ignore_object_index, struct collision_result *collision);
+static void bounds_first_check(long object_index, unsigned long flags, unsigned long bsp_flags,
+	real_point3d const *point, real_vector3d const *vector, long ignore_object_index, struct collision_result const *collision)
+{
+	struct collision_result copy = *collision;
+
+	bounds_first_checked++;
+	if (object_test_vector(object_index, flags, bsp_flags, point, vector, ignore_object_index, &copy) ||
+		memcmp(&copy, collision, sizeof(copy)))
+		bounds_first_differs++;
+	if (!(bounds_first_checked % 20000))
+		printf("halo: bounds-first: %lu passed over, %lu differ\n", bounds_first_checked, bounds_first_differs);
+}
+#endif
 
 #undef REAL_MATH_EXTERNAL_POINT_FROM_LINE3D
 
@@ -475,6 +765,24 @@ collision:
 	return TRUE;
 }
 
+#ifdef HALO_DC_PROBE_HITCH
+/* port: PROBE (phase WH): collision_test_vector's time, inclusive (dc_bench.c's hitch, slot 7) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static boolean collision_test_vector_untimed(unsigned long flags, real_point3d const *point, real_vector3d const *vector, long ignore_object_index, struct collision_result *collision);
+boolean collision_test_vector(unsigned long flags, real_point3d const *point, real_vector3d const *vector, long ignore_object_index, struct collision_result *collision)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(7);
+	boolean probe_r = collision_test_vector_untimed(flags, point, vector, ignore_object_index, collision);
+
+	halo_dc_probe_part_end(7, probe_t);
+	return probe_r;
+}
+#define collision_test_vector collision_test_vector_untimed
+#endif
+#ifdef HALO_DC_PROBE_N151_COUNT
+static
+#endif
 boolean collision_test_vector(
 	unsigned long flags,
 	real_point3d const *point,
@@ -667,6 +975,26 @@ boolean collision_test_vector(
 						object_index != NONE;
 						object_index = cluster_get_next_collideable_object(&reference_index))
 					{
+#if defined(HALO_DC_BOUNDS_FIRST) || defined(HALO_DC_BOUNDS_FIRST_AB)
+						/* port: (phase N107, build.py --bounds-first; upstream OpenCE c4872c5e) an object
+						the vector misses is passed over on the packed copy of its bounding sphere
+						(object_bounds_cache.c) before it is marked, which reads it: object_test_vector's
+						own sphere test on the same values, which would have returned FALSE having touched
+						nothing (a cluster's objects are roots without siblings; children are tested only
+						on a hit). One met again in another cluster is passed over again. The visit mark is
+						not game state */
+						if (DC_BOUNDS_FIRST_ON && object_bounds_cache_missed_by_vector(object_index, point, vector))
+						{
+#if defined(HALO_DC_BOUNDS_FIRST_CHECK)
+							bounds_first_check(object_index, flags, bsp_flags, point, vector, ignore_object_index, collision);
+#endif
+							continue;
+						}
+#endif
+#ifdef HALO_DC_PROBE_N151_COUNT
+						if (n151_cur)
+							n151_cur->objects++;
+#endif
 						if (object_mark_function(object_index) &&
 							object_test_vector(
 								object_index,
@@ -733,6 +1061,9 @@ boolean collision_test_vector(
 
 	return hit;
 }
+#if defined(HALO_DC_PROBE_HITCH) || defined(HALO_DC_PROBE_N151_COUNT)
+#undef collision_test_vector
+#endif
 
 boolean collision_test_pill(
 	unsigned long flags,
@@ -872,6 +1203,9 @@ boolean collision_test_vector_exit(
 	return found;
 }
 
+#ifdef HALO_DC_PROBE_N151_COUNT
+static
+#endif
 boolean collision_get_features_in_sphere(
 	unsigned long flags,
 	real_point3d const *center,
@@ -953,8 +1287,17 @@ boolean collision_get_features_in_sphere(
 					{
 						/* port: (the far ones passed over on a packed copy
 						of their bounding spheres: object_bounds_cache.c) */
+#if defined(HALO_DC_BOUNDS_FIRST) || defined(HALO_DC_BOUNDS_FIRST_AB)
+						/* port: (phase N107, --bounds-first; upstream OpenCE 61fb747b) the cache's test
+						before the mark, which reads and writes the object: the same objects passed over and
+						the same features gathered, in order; only the far ones' visit marks are not written */
+						if (DC_BOUNDS_FIRST_ON
+							? !object_bounds_cache_out_of_reach(object_index, center, radius) && object_mark_function(object_index)
+							: object_mark_function(object_index) && !object_bounds_cache_out_of_reach(object_index, center, radius))
+#else
 						if (object_mark_function(object_index) &&
 							!object_bounds_cache_out_of_reach(object_index, center, radius))
+#endif
 						{
 							object_get_features_in_sphere(
 								flags,
@@ -1616,7 +1959,11 @@ static boolean object_test_point(
 {
 	do
 	{
+#if defined(HALO_DC_TOUCH_PEEK)
+		struct object_datum const *object = (struct object_datum const *)object_header_get(object_index)->datum; /* port: (N107) reads */
+#else
 		struct object_datum const *object = object_get(object_index);
+#endif
 
 		if (object_index != ignore_object_index &&
 			!(object->object.flags & FLAG(_object_invisible_bit)))
@@ -1681,7 +2028,11 @@ static boolean object_test_vector(
 
 	do
 	{
+#if defined(HALO_DC_TOUCH_PEEK)
+		struct object_datum const *object = (struct object_datum const *)object_header_get(object_index)->datum; /* port: (N107) reads */
+#else
 		struct object_datum const *object = object_get(object_index);
+#endif
 
 		if (object_index != ignore_object_index &&
 			!TEST_FLAG(object->object.flags, _object_invisible_bit) &&

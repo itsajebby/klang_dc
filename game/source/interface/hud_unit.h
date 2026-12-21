@@ -22,6 +22,10 @@ void hud_update_unit(
 	void);
 void hud_render_unit_interface(
 	struct player_datum *player);
+/* port: (phase HA, dc_hud_half.h) what hud_render_unit_interface writes that outlives the frame (the unit the panel
+last showed, its state made new for a new unit; the motion sensor's history), on a frame its draws are sent again */
+void hud_unit_interface_lasting(
+	struct player_datum *player);
 void hud_render_damage_indicators(
 	short local_player_index);
 void hud_play_unit_sounds(

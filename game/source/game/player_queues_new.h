@@ -48,6 +48,10 @@ boolean update_client_dequeue(
 	struct player_action *actions);
 long update_client_get_maximum_possible_server_time(
 	void);
+/* port: the updates the host can build now that its own client's ring
+takes (game_time.c caps a network host's ticks a frame at it) */
+long update_client_ring_room(
+	void);
 void update_client_local_ticks(
 	short ticks);
 void update_client_build_client_update(

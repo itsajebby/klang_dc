@@ -77,6 +77,7 @@ symbols in this file:
 #include "effects/particles.h"
 
 #include "bitmaps/bitmap_group.h"
+#include "camera/observer.h" /* port: the particle budget's cameras */
 #include "bitmaps/bitmaps.h"
 #include "cseries/errors.h"
 #include "cseries/profile.h"
@@ -94,6 +95,29 @@ symbols in this file:
 #include "scenario/scenario.h"
 #include "sound/game_sound.h"
 #include "sound/sound_definitions.h"
+#include "tag_files/tag_groups.h" /* port: (D226) tag_loaded */
+#include "tag_files/tag_files.h" /* port: (tag_get_name: the shell casings found by name) */
+#ifdef HALO_DREAMCAST
+#include <stdint.h>
+#include "dc_material_types.h" /* port: the particle budget's effects tier */
+#include "dc_xbox_native.h"
+#include "dc_bench.h" /* port: PROBE (phase N148): DC_N148_AT2 */
+#if defined(HALO_DC_PROBE_N154) && defined(HALO_DC_DROP_CASINGS)
+static boolean particle_is_casing(long definition_index); /* port: PROBE (phase N154's CN) */
+/* port: PROBE (phase N154): whether a particle's landing makes its material effect (its sound): not a casing's at 2 views
+under CN; under CF a casing's first contact only (bit 15 of the particle's flags, unused by the game, marks it) */
+static boolean n154_casing_landing_heard(
+	struct particle_datum *particle)
+{
+	if (!(DC_N154(DC_N154_CASINGS_SILENT | DC_N154_CASINGS_FIRST)) || !particle_is_casing(particle->definition_index))
+		return TRUE;
+	if (DC_N154(DC_N154_CASINGS_SILENT) || (particle->flags & (1u << 15)))
+		return FALSE;
+	particle->flags |= (1u << 15);
+	return TRUE;
+}
+#endif
+#endif
 
 /* ---------- constants */
 
@@ -240,10 +264,18 @@ void particles_initialize(
 	return;
 }
 
+#ifdef HALO_DC_IMPACT_SMOKE_HALF
+/* port: (phase N135's IS, the project plan D226) the impact smoke's definition, found once a map (render_particles.c) */
+long halo_dc_impact_smoke_definition = NONE;
+#endif
+
 void particles_initialize_for_new_map(
 	void)
 {
 	data_make_valid(particle_data);
+#ifdef HALO_DC_IMPACT_SMOKE_HALF
+	halo_dc_impact_smoke_definition = tag_loaded(PARTICLE_TAG, "effects\\particles\\air\\smoke impact");
+#endif
 
 	return;
 }
@@ -686,6 +718,10 @@ static boolean particle_update_physics(
 					}
 
 					if (definition->collision_material_effects.index != NONE &&
+#if defined(HALO_DC_PROBE_N154) && defined(HALO_DC_DROP_CASINGS)
+						/* port: PROBE (phase N154's CN, CF): a casing's landing, its material effect, at 2 views */
+						n154_casing_landing_heard(particle) &&
+#endif
 						material_effect_visible(&particle->position))
 					{
 						material_effect_new(
@@ -807,6 +843,128 @@ static boolean particle_update_physics(
 	return TRUE;
 }
 
+#ifdef HALO_DREAMCAST
+/* port: the Dreamcast's particle budget, a new particle's admission (not
+one on the local player's first-person weapon: the muzzle's), by the
+effects tier the map was converted at (dc_native_effects:
+convert_map/tiers.py's EFFECTS; xbox's 160, 80 and 2 pixels, every view
+count alike):
+- none past its maximum alive;
+- past its thinning alive, every other one (a vehicle's tyre gravel and
+  dust, an explosion's debris: as many again, thinner);
+- both scaled by its share for the views drawn (a view's particles cost
+  in proportion: split screen gets proportionally fewer each);
+- none that would be under its minimum pixels across, at its largest,
+  from every local player's camera (640 pixels across its field of view):
+  distant dust render_particles would have drawn as a speck */
+static boolean particle_budget_admits(
+	struct particle_definition const *definition,
+	real_point3d const *position,
+	real scale)
+{
+	static unsigned long thinned;
+	struct dc_material_effects const *tier = dc_native_effects();
+	short views = (short)PIN(local_player_count(), 1, 4);
+	short alive = particle_data->actual_count;
+	short maximum = (short)(tier->particles_maximum * tier->view_share[views - 1] / 100);
+	short thinning = (short)(tier->particles_thinning * tier->view_share[views - 1] / 100);
+	real radius = MAX(definition->radius_lower_bound, definition->radius_upper_bound) * scale;
+	short local_player_index;
+
+	if (alive >= maximum)
+		return FALSE;
+	if (alive >= thinning && (thinned++ & 1))
+		return FALSE;
+	for (local_player_index = 0; local_player_index < local_player_count(); local_player_index++)
+	{
+		struct observer_result const *camera = observer_get_camera(local_player_index);
+		real distance = distance3d(&camera->position, position);
+		real half_width = tanf(camera->field_of_view * 0.5f);
+
+		/* (its diameter over the view's width at that distance, in pixels) */
+		if (distance <= 0.0f || half_width <= 0.0f ||
+			radius * 320.0f >= tier->particles_minimum_pixels * 0.5f * distance * half_width)
+			return TRUE;
+	}
+	return FALSE;
+}
+#endif
+
+/* port: (build.py --drop-casings, user 2026-10-30: "just turn them off or have them despawn very
+quickly, like a few seconds. I lean towards turning them off and we can reassess later if we have
+headroom": PLAN.md section 3) no shell casing particle at 3 or 4 local players: none made, so no
+physics, no collision rays and no landing sound. A casing is a particle whose tag's name holds
+"casing" ("casing h ar bullet"); the answer is kept for each particle definition. N40 sized it at
+-3.6 ms at 4 views in a fight (an internal note). 1 and 2 players are as they were. */
+#if defined(HALO_DC_DROP_CASINGS)
+static boolean particle_is_casing(
+	long definition_index)
+{
+	static struct
+	{
+		long definition;
+		boolean casing;
+	} known[64];
+	static short known_count = 0;
+	static long last_definition = NONE;
+	static boolean last_casing = FALSE;
+	char const *name;
+	short index;
+	boolean casing;
+
+	if (definition_index == last_definition)
+		return last_casing;
+	for (index = 0; index < known_count; index++)
+	{
+		if (known[index].definition == definition_index)
+		{
+			last_definition = definition_index;
+			last_casing = known[index].casing;
+			return last_casing;
+		}
+	}
+	name = tag_get_name(definition_index);
+	casing = name && strstr(name, "casing") != NULL;
+	if (known_count < (short)NUMBEROF(known))
+	{
+		known[known_count].definition = definition_index;
+		known[known_count].casing = casing;
+		known_count++;
+	}
+	last_definition = definition_index;
+	last_casing = casing;
+
+	return casing;
+}
+#endif
+
+#if defined(HALO_DC_PROBE_N154) && defined(HALO_DC_DROP_CASINGS)
+/* port: PROBE (phase N154's gallery, render_particles.c): is the definition a shell casing's */
+boolean halo_dc_n154_particle_is_casing(
+	long definition_index)
+{
+	return particle_is_casing(definition_index);
+}
+
+/* (the gallery's count: live particles and live casings) */
+void halo_dc_n154_casings_count(
+	long *particles,
+	long *casings)
+{
+	long particle_index;
+
+	*particles = *casings = 0;
+	for (particle_index = data_next_index(particle_data, NONE);
+		particle_index != NONE;
+		particle_index = data_next_index(particle_data, particle_index))
+	{
+		(*particles)++;
+		if (particle_is_casing(particle_get(particle_index)->definition_index))
+			(*casings)++;
+	}
+}
+#endif
+
 void particle_new(
 	struct new_particle_data const *data)
 {
@@ -831,6 +989,33 @@ void particle_new(
 
 	if (data->definition_index == NONE)
 		return;
+#if defined(HALO_DC_DROP_CASINGS)
+	/* port: (build.py --drop-casings-2v, the project plan D249; user, 2026-12-01: "Turn shell casings off if tests confirm
+	savings") at 2 local players too: N154's console A/B */
+#if defined(HALO_DC_DROP_CASINGS_2V)
+#define DC_DROP_CASINGS_MIN_PLAYERS 2
+#else
+#define DC_DROP_CASINGS_MIN_PLAYERS 3
+#endif
+	if ((local_player_count() >= DC_DROP_CASINGS_MIN_PLAYERS || DC_N148_AT2(DC_N148_CASINGS_OUT)) &&
+		particle_is_casing(data->definition_index))
+		return;
+#ifdef HALO_DC_PROBE_N154
+	/* port: PROBE (phase N154's CA2): no casing at 2 views either */
+	if (DC_N154(DC_N154_CASINGS_OUT) && particle_is_casing(data->definition_index))
+		return;
+#endif
+#endif
+#ifdef HALO_DC_FIGHT_SKIP
+	/* port: PROBE (build.py --fight-skip, phase N40): a part of a shot left
+	out, to size it (dc_game_test.c) */
+	{
+		extern int halo_dc_fight_skip_tag(long definition_index, int decal);
+
+		if (halo_dc_fight_skip_tag(data->definition_index, FALSE))
+			return;
+	}
+#endif
 
 	definition = particle_definition_get(data->definition_index);
 
@@ -864,6 +1049,13 @@ void particle_new(
 		return;
 	}
 
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast's particle budget (render_particles' sprites and
+	their physics were a fifth of the Warthog bench's frame) */
+	if (!data->attached_to_local_player && !particle_budget_admits(definition, &position, data->radius))
+		return;
+#endif
+
 	particle_index = datum_new(particle_data);
 
 	if (particle_index == NONE)
@@ -893,6 +1085,9 @@ void particle_new(
 		data->dont_draw_third_person);
 	SET_FLAG(particle->flags, _particle_datum_attached_to_local_player_bit,
 		data->attached_to_local_player);
+#if defined(HALO_DC_PARTICLE_QUARTER) || defined(HALO_DC_GT_AB)
+	SET_FLAG(particle->flags, PARTICLE_DC_WEAPON_BIT, data->dc_weapon); /* (port: phase GT's C) */
+#endif
 
 	particle->definition_index = data->definition_index;
 	particle->local_player_index = (byte)data->local_player_index;
@@ -909,6 +1104,21 @@ void particle_new(
 		particle->lifespan = (particle->lifespan - PARTICLE_SHARED_LIFESPAN) /
 			local_player_count() + PARTICLE_SHARED_LIFESPAN;
 	}
+#if defined(HALO_DC_PROBE_N154) && defined(HALO_DC_DROP_CASINGS)
+	/* port: PROBE (phase N154's CQ): a casing at 2 views lives a quarter of its life */
+	if (DC_N154(DC_N154_CASINGS_QUARTER) && particle_is_casing(data->definition_index))
+		particle->lifespan *= 0.25f;
+#endif
+#if defined(HALO_DC_FIGHT_SKIP) && (HALO_DC_FIGHT_SKIP & 64)
+	/* port: PROBE (build.py --fight-skip 64, phase N40): the casings live a
+	quarter of their life, to size it (dc_game_test.c) */
+	{
+		extern int halo_dc_fight_casing(long definition_index);
+
+		if (halo_dc_fight_casing(data->definition_index))
+			particle->lifespan *= 0.25f;
+	}
+#endif
 
 	particle->frame_span = definition->frames_per_second_upper_bound != 0.0f
 		? 1.0f / real_local_random_range(

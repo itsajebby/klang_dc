@@ -184,7 +184,145 @@ symbols in this file:
 #include "tag_files/tag_groups.h"
 #include "units/units.h"
 #include "cache/cache_files.h" /* port: (tag_iterator: light_port_glow_definition_get) */
+#if defined(HALO_DC_MODEL_LIGHTS_OUT) || defined(HALO_DC_PROBE_SW1)
+#include "dc_bench.h" /* (DC_SW1) */
+#include "game/players.h"
+/* port: (phase ML, N168's ML, N164's CB-B; the user, 2026-12-07 "yes on ML for 4 views"; cut tier 2; build.py --model-lights-out) at 4 views no
+point light (a muzzle flash, an impact, a plasma bolt) is given to an object's lighting, so no model takes one; the first person's weapon
+keeps its lights (lights_prepare_for_object_dynamic_lit), and effects, particles and the structure are lit as before. Rendering only:
+the lights are the same to the game; 1-3 views as before */
+#define MODEL_LIGHTS_OUT_ON (DC_SW1(DC_SW1_MODEL_LIGHTS_OUT) && local_player_count() >= DC_N171_VIEWS(DC_N171_ML, 4))
+#else
+#define MODEL_LIGHTS_OUT_ON 0
+#endif
+#if (defined(HALO_DC_LIGHT_LISTS_DIRECT) || defined(HALO_DC_PROBE_SW1)) && !defined(HALO_DC_OBJECTS_WALKED_ONCE)
+#include "dc_bench.h" /* port: SW1 (DC_SW1) */
+#include "objects/reference_lists.h"
+#define LIGHT_LISTS_DIRECT_BUILT
+#endif
+#include "physics/breakable_surfaces.h" /* port: (N88 L1: the memo's key) */
+
+/* port: phase N57's G2 (build.py --lights-once, or the A/B window of --small-wins-8-ab): a light's colour (its object's
+function value, interpolated and scaled) and its bounding sphere made once a frame, not once a view: the views of a split
+screen share the frame's tick, so the numbers are the same in each. --lights-once-check makes them again and compares */
+#if defined(HALO_DC_LIGHTS_ONCE) || defined(HALO_DC_LIGHTS_ONCE_CHECK)
+#define LIGHTS_ONCE_BUILT 1
+#define LIGHTS_ONCE 1
+#elif defined(HALO_DC_SMALL_WINS_8_AB)
+#include "dc_bench.h"
+#define LIGHTS_ONCE_BUILT 1
+#define LIGHTS_ONCE DC_AB3(DC_AB3_LIGHTS_ONCE)
+#endif
+
+/* port: phase N106's FS (build.py --flares-prep-off, or the A/B window of --flares-prep-off-ab;
+an internal note): where the views' lens flares are not drawn (DC_SPLIT_FLARES_OFF, the project plan D68: at
+2 views and more), the flares' parameters are not made: the BSP's flare markers per rendered cluster, each flared
+light's markers, colour, scale and axes, and the queued flares' submits. Only the flares' occlusion tests and draw read
+them (rasterizer_lights.c), and render.c skips both there, so the picture is the same. 0 where the flares are drawn */
+#if defined(HALO_DC_FLARES_PREP_OFF)
+#include "dc_bench.h"
+#define FLARES_PREP_OFF (DC_SPLIT_FLARES_OFF)
+#elif defined(HALO_DC_FLARES_PREP_OFF_AB)
+#include "dc_bench.h"
+#define FLARES_PREP_OFF (DC_AB3(DC_AB3_FLARES_PREP_OFF) != 0 && DC_SPLIT_FLARES_OFF)
+#else
+#define FLARES_PREP_OFF 0
+#endif
+
+/* port: phase LDB's LD2 (build.py --flare-lights-off, off; an internal note, LD's design
+an internal note): where the views' lens flares are not drawn (DC_SPLIT_FLARES_OFF, the project plan D68:
+2 views and more), an object's light whose definition is not dynamic is not made. Such a light exists only for its
+lens flare: it is no rasterizer light (lights_preprocess_scene submits only dynamic ones), so no object's light list
+takes it (find_point_light_for_object), and lights_illumination_at_point adds only dynamic ones. Its one other reader,
+object_get_self_illumination, feeds only the units' debug print (units.c, phase N39's find 2). When the flares come
+back (the postgame's single screen, or an A/B window) the lights are made again (objects_flare_lights_set), so a
+flare is never missing where it is drawn. --flare-lights-off-check makes them anyway and counts every read of one past
+the flares' skipped paths: 'halo: flare-lights-off-check: ... reads=0' */
+#if defined(HALO_DC_FLARE_LIGHTS_OFF) || defined(HALO_DC_FLARE_LIGHTS_OFF_CHECK) || defined(HALO_DC_FLARE_LIGHTS_OFF_AB)
+#include "dc_bench.h"
+#include "objects/object_definitions.h"
+#define FLARE_LIGHTS_OFF_BUILT 1
+#if defined(HALO_DC_FLARE_LIGHTS_OFF_AB)
+#define FLARE_LIGHTS_OFF_ON (DC_AB5(DC_AB5_FLARE_LIGHTS_OFF) != 0)
+#else
+#define FLARE_LIGHTS_OFF_ON 1
+#endif
+#define FLARE_LIGHTS_OFF (FLARE_LIGHTS_OFF_ON && DC_SPLIT_FLARES_OFF)
+static void objects_flare_lights_set(boolean off);
+boolean light_flare_only(long light_index);
+static long flare_lights_applied; /* (the state the objects' lights were last made for: bit 0 LD2's, bit 1 the held
+weapons' flares') */
+#ifdef HALO_DC_FLARE_LIGHTS_OFF_CHECK
+static struct
+{
+	unsigned long frames, lights, reads, read_kinds[4];
+} flare_lights_check;
+#define FLARE_LIGHT_READ(kind) ((kind) < 2 ? flare_lights_check.reads++ : 0, flare_lights_check.read_kinds[(kind)]++)
+#endif
+#endif
+
+/* port: the held weapons' glows (build.py --held-weapon-flares, off; the maintainer, 2026-11-20, the user's E: "Needler glow
+back as well"; dc_bench.h's DC_HELD_WEAPON_FLARES): where the views' lens flares are not drawn (D68), a weapon's
+flare-only lights (a light whose definition is not dynamic: the plasma pistol's charge and prongs, the plasma rifle's
+heat, the needler's) keep their flares while a unit holds the weapon, in every view, as at 1 view. With LD2 such a
+weapon's lights are made when a unit takes it (object_attach_to_node) and let go when it is dropped (object_detach);
+its flares are the only ones made (lights_preprocess_scene) and render.c tests and draws them. Every other flare stays
+cut */
+#if defined(HALO_DC_HELD_WEAPON_FLARES) || defined(HALO_DC_HELD_WEAPON_FLARES_AB)
+#include "dc_bench.h"
+#include "objects/object_definitions.h"
+#include "render/render_cameras_internal.h" /* (M: render_frustum_sphere_visible) */
+#endif
+#ifndef DC_HELD_WEAPON_FLARES
+#define DC_HELD_WEAPON_FLARES 0
+#endif
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+/* (E: the held weapon's lights made, and their flares; the A/B's decomposition makes the lights alone; C,
+--held-weapon-flares-fp, makes no light: each view's own first-person weapon's flares are drawn from its attachments,
+held_weapon_flares_first_person) */
+#define HELD_WEAPON_LIGHTS (DC_HELD_WEAPON_FLARES && !DC_HELD_WEAPON_FLARES_FP && !DC_HELD_WEAPON_FLARES_MARKERS)
+#define HELD_WEAPON_LIGHT_FLARES (HELD_WEAPON_LIGHTS && !DC_HELD_WEAPON_LIGHTS_ONLY)
+#define HELD_WEAPON_FIRST_PERSON_FLARES (DC_HELD_WEAPON_FLARES && (DC_HELD_WEAPON_FLARES_FP || DC_HELD_WEAPON_FLARES_MARKERS))
+/* (M, --held-weapon-flares-markers: as C in the view's own first person, and every other held weapon's flares from its
+markers: held_weapon_flares_third_person) */
+#define HELD_WEAPON_THIRD_PERSON_FLARES (DC_HELD_WEAPON_FLARES && DC_HELD_WEAPON_FLARES_MARKERS)
+#else
+#define HELD_WEAPON_LIGHTS 0
+#endif
+
+/* port: phase N5's tick work (build.py --tick-work, or a window of
+--tick-work-ab: an internal note) */
+#if defined(HALO_DC_TICK_WORK) || defined(HALO_DC_TICK_WORK_AB)
+#include "dc_bench.h"
+#define TICK_WORK_BUILT 1
+#ifdef HALO_DC_TICK_WORK
+#define TICK_WORK 1
+#else
+#define TICK_WORK DC_AB(DC_AB_TICK_LIGHTS)
+#endif
+#endif
+/* port: phase N23's T2 (build.py --tick-kernels: dc_node_kernel.h), with
+N5's keep (it keeps the connection; T2 the light's place before it) */
+#ifdef HALO_DREAMCAST
+#include "dc_node_kernel.h"
+#if defined(TICK_KERNELS_BUILT) && defined(TICK_WORK_BUILT)
+#define LIGHTS_KEPT_BUILT 1
+static void light_keys_clear(void);
+#endif
+#endif
+/* port: phase N39 (build.py --resting-skip, --dark-lights-skip: dc_resting.h) */
+#include "dc_resting.h"
 void shield_glow_update(void); /* port: port/linux/game/shield_glow.c */
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h" /* port: (DC_PREP_COUNT, phase N7's probe) */
+#ifdef HALO_DREAMCAST
+#include "dc_highwater.h" /* port: (HIGHWATER) */
+#endif
+#else
+#define DC_PREP_COUNT(item, amount) ((void)0)
+#define DC_PREP_BEGIN(name) ((void)0)
+#define DC_PREP_END(item, name) ((void)0)
+#endif
 
 /* port: port/linux/src (halo.log) */
 void platform_log(const char *format, ...);
@@ -255,15 +393,16 @@ enum
 		(shader), \
 		_shader_type_environment))
 
+/* port: a material's vertices read through its GEOM block when the trim
+made one (dc_xbox_native.c, FORMAT.md "GEOM"), else where the map has them */
+void const *dc_geometry_environment_vertex(struct structure_material const *material, long index);
+void const *dc_geometry_environment_lightmap_vertex(struct structure_material const *material, long index);
 #define structure_material_get_vertex(material, vertex_index) \
-	((struct environment_vertex_compressed const *)(material)->compressed_vertex_data.address \
-		+ (vertex_index))
+	((struct environment_vertex_compressed const *)dc_geometry_environment_vertex((material), (vertex_index)))
 
 #define structure_material_get_lightmap_vertex(material, vertex_index) \
 	((struct environment_lightmap_vertex_compressed const *) \
-		((struct environment_vertex_compressed const *)(material)->compressed_vertex_data.address \
-			+ (material)->vertices.count) \
-		+ (vertex_index))
+		dc_geometry_environment_lightmap_vertex((material), (vertex_index)))
 
 /* ---------- structures */
 
@@ -411,6 +550,10 @@ static void light_marker_end(
 	void);
 static boolean light_unmarked(
 	long light_index);
+#ifdef LIGHT_LISTS_DIRECT_BUILT
+static short light_find_direct(
+	void);
+#endif
 static boolean light_mark(
 	long light_index);
 static long cluster_get_first_light(
@@ -503,12 +646,34 @@ boolean debug_lights;
 boolean debug_object_lights;
 struct data_array *light_data;
 struct cluster_partition light_cluster_partition;
+#ifdef DC_RESTING_SKIP_BUILT
+/* port: (phase N39) the generation of a light's connection, below: by the
+light's absolute index, and the epoch of all */
+static unsigned short light_generations[MAXIMUM_LIGHTS_PER_MAP];
+static unsigned long light_epoch;
+#define LIGHT_GENERATION_BUMP(light_index) (light_generations[DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index)]++)
+#endif
+#ifdef DC_DARK_LIGHTS_BUILT
+/* port: (phase N39, find 1) below */
+static boolean light_is_dark(long light_index);
+#ifdef HALO_DC_RESTING_CHECK
+static byte light_dark_flags[MAXIMUM_LIGHTS_PER_MAP];
+static unsigned long light_dark_counts[3];
+#endif
+#endif
 
 /* port: the clusters' lights kept for lighting objects (lights_port_cluster):
 as many as the light partition's lists can hold */
 enum
 {
+#if defined(HALO_DREAMCAST) && !defined(HALO_DC_DISC_CAMPAIGN) && !defined(HALO_DC_NETWORK)
+	/* the multiplayer disc's 256 (build.py --highwater, 2026-10-30: at most 22
+	in a frame, CTF at 4 views and the six heaviest maps; 11x); a frame that
+	needs more walks the rest of its clusters' lights without keeping them */
+	LIGHTS_PORT_MAXIMUM_ENTRIES = 256,
+#else
 	LIGHTS_PORT_MAXIMUM_ENTRIES = HALO_PORT_MAXIMUM_CLUSTER_REFERENCES,
+#endif
 };
 struct lights_port_entry
 {
@@ -775,10 +940,49 @@ boolean light_port_glow_set(
 	return TRUE;
 }
 
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+/* (M's held weapons: the weapons a unit holds that have flare-only attachments, kept as they are taken and dropped
+(light_held_weapon_flares_update); each entry owns HELD_FLARE_SLOTS of the BSP flare marker slots from the top, for its
+flares' occlusion and fade in each view) */
+#define HELD_FLARE_WEAPONS 16
+#define HELD_FLARE_SLOTS 4
+static long held_flare_weapons[HELD_FLARE_WEAPONS];
+
+static long held_flare_slot_base(
+	short entry)
+{
+	return rasterizer_lens_flare_marker_slot_count() - (long)(entry + 1) * HELD_FLARE_SLOTS;
+}
+
+static void held_flare_weapons_clear(
+	void)
+{
+	short entry;
+
+	for (entry = 0; entry < HELD_FLARE_WEAPONS; entry++)
+		held_flare_weapons[entry] = NONE;
+}
+#endif
+
 void lights_initialize_for_new_map(
 	void)
 {
 	light_port_glow_definition = NONE - 1; /* port: (looked for again) */
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+	held_flare_weapons_clear();
+#endif
+#ifdef FLARE_LIGHTS_OFF_BUILT
+	flare_lights_applied = FALSE; /* port: (phase LDB's LD2) the map's objects made their lights for today's views */
+#endif
+#ifdef DC_RESTING_SKIP_BUILT
+	light_epoch++; /* port: (phase N39) every light's connection forgotten */
+#endif
+#if defined(DC_DARK_LIGHTS_BUILT) && defined(HALO_DC_RESTING_CHECK)
+	memset(light_dark_flags, 0, sizeof(light_dark_flags));
+#endif
+#ifdef LIGHTS_KEPT_BUILT
+	light_keys_clear(); /* port: (phase N23) no light's key kept */
+#endif
 	data_make_valid(light_data);
 	lights_game_globals->render_lights = TRUE;
 	cluster_partition_make_valid(&light_cluster_partition);
@@ -848,6 +1052,220 @@ boolean lights_enable(
 	return enable;
 }
 
+#ifdef DC_FIXTURES_CENSUS_BUILT
+/* port: (phase LDB's census, device_light_fixtures.c) whether a light definition is dynamic */
+boolean light_definition_port_dynamic(
+	long definition_index)
+{
+	return TEST_FLAG(light_definition_get(definition_index)->flags, _light_definition_dynamic_bit);
+}
+
+/* (--inert-fixtures-check: what a light's readers read of it, its place and colour) */
+void light_port_reader_state(
+	long light_index,
+	real *state)
+{
+	struct light_datum *light = datum_try_and_get(light_data, light_index);
+
+	csmemset(state, 0, 13 * sizeof(real));
+	if (!light)
+		return;
+	csmemcpy(&state[0], &light->position, sizeof(light->position));
+	csmemcpy(&state[3], &light->forward, sizeof(light->forward));
+	csmemcpy(&state[6], &light->up, sizeof(light->up));
+	csmemcpy(&state[9], &light->color, sizeof(light->color));
+	state[12] = light->radius;
+}
+#endif
+
+#if defined(FLARE_LIGHTS_OFF_BUILT) || defined(DC_HELD_WEAPON_FLARES_BUILT)
+/* port: (phase LDB's LD2, above) a light made only for its lens flare: an object's light whose definition is not
+dynamic (light_new_unattached's are all dynamic, a glow's too) */
+boolean light_flare_only(
+	long light_index)
+{
+	struct light_datum *light = datum_try_and_get(light_data, light_index);
+
+	return light && !TEST_FLAG(light->flags, _point_light_dynamic_bit) && light->parent_light_index == NONE &&
+		!TEST_FLAG(light->flags, _point_light_port_glow_bit);
+}
+
+/* (a definition light_new makes only for its lens flare) */
+boolean light_definition_flare_only(
+	long definition_index)
+{
+	struct point_light_definition *definition = light_definition_get(definition_index);
+
+	return !TEST_FLAG(definition->flags, _light_definition_dynamic_bit) && definition->lens_flare.index != NONE;
+}
+#endif
+
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+/* (a weapon a unit holds) */
+static boolean object_held_weapon(
+	struct object_datum const *object)
+{
+	return object && object->object.type == _object_type_weapon && object->object.parent_object_index != NONE;
+}
+
+/* (a light of a weapon a unit holds, made only for its flare: the held weapons' flares, above) */
+static boolean light_held_weapon_flare(
+	struct light_datum const *light,
+	struct object_datum const *object)
+{
+	return object_held_weapon(object) && !TEST_FLAG(light->flags, _point_light_dynamic_bit) &&
+		light->parent_light_index == NONE;
+}
+#endif
+
+#if defined(FLARE_LIGHTS_OFF_BUILT) && !defined(HALO_DC_FLARE_LIGHTS_OFF_CHECK)
+/* (an object's flare-only lights let go (off), or made again where light_new would make them now (on), as
+attachments_new made them: the same marker, function and change colour; an invisible object's left out of the map, as
+object_set_visibility leaves them) */
+static unsigned long object_flare_lights_set(
+	long object_index,
+	struct object_datum *object,
+	boolean off)
+{
+	struct object_definition *definition = object_definition_get(object->definition_index);
+	short attachment_count = (short)MIN(definition->object.attachments.count, MAXIMUM_NUMBER_OF_ATTACHMENTS_PER_OBJECT);
+	short attachment_index;
+	unsigned long changed = 0;
+
+	for (attachment_index = 0; attachment_index < attachment_count; attachment_index++)
+	{
+		struct object_attachment_definition *attachment;
+		long light_index;
+
+		if (object->object.attachment_types[attachment_index] != _object_attachment_type_light)
+			continue;
+		light_index = object->object.attachment_indices[attachment_index];
+		if (off)
+		{
+			if (light_index != NONE && light_flare_only(light_index))
+			{
+				light_delete(light_index);
+				object->object.attachment_indices[attachment_index] = NONE;
+				changed++;
+			}
+			continue;
+		}
+		attachment = TAG_BLOCK_GET_ELEMENT(&definition->object.attachments, attachment_index,
+			struct object_attachment_definition);
+		if (light_index != NONE || attachment->type.index == NONE ||
+			attachment->type.group_tag != LIGHT_DEFINITION_TAG ||
+			!light_definition_flare_only(attachment->type.index))
+			continue;
+		light_index = light_new(attachment->type.index, object_index, attachment_index,
+			attachment->primary_scale_function_reference - 1, attachment->change_color_reference - 1);
+		if (light_index == NONE)
+			continue;
+		object->object.attachment_indices[attachment_index] = light_index;
+		SET_FLAG(object->object.flags, _object_has_attached_lights_bit, TRUE);
+		if (TEST_FLAG(object->object.flags, _object_invisible_bit) && definition->object.model.index != NONE)
+			light_disconnect_from_map(light_index);
+		changed++;
+	}
+
+	return changed;
+}
+
+/* (every object's flare-only lights let go (off) or made again (on); off keeps a held weapon's where its flares are
+drawn (the held weapons' flares, above)) */
+static void objects_flare_lights_set(
+	boolean off)
+{
+	struct object_iterator iterator;
+	struct object_datum *object;
+	unsigned long changed = 0;
+
+	object_iterator_new(&iterator, _object_mask_all, 0);
+	while ((object = object_iterator_next(&iterator)) != NULL)
+	{
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+		if (off && HELD_WEAPON_LIGHTS && object_held_weapon(object))
+			continue;
+#endif
+		changed += object_flare_lights_set(iterator.index, object, off);
+	}
+#ifndef HALO_DC_AB
+	/* (not in an A/B program, whose windows flip it every few frames: a print over dcload stalls the frame) */
+	printf("halo: flare-lights-off: %s, %lu lights %s\n", off ? "on" : "off", changed, off ? "let go" : "made again");
+#endif
+}
+#endif
+
+/* port: (the held weapons' flares, above) a weapon taken by a unit or dropped: its flare-only lights made or let go
+where the views' flares are not drawn (objects.c's object_attach_to_node and object_detach) */
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+/* (a weapon definition with a flare-only light attached) */
+static boolean weapon_definition_flare_lights(
+	long definition_index)
+{
+	struct object_definition *definition = object_definition_get(definition_index);
+	short attachment_index;
+
+	for (attachment_index = 0; attachment_index < definition->object.attachments.count; attachment_index++)
+	{
+		struct object_attachment_definition *attachment = TAG_BLOCK_GET_ELEMENT(&definition->object.attachments,
+			attachment_index, struct object_attachment_definition);
+
+		if (attachment->type.index != NONE && attachment->type.group_tag == LIGHT_DEFINITION_TAG &&
+			light_definition_flare_only(attachment->type.index))
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* (M's list: a weapon taken in, a dropped one let go; a free entry's slots cleared for its new owner) */
+static void held_flare_weapons_update(
+	long object_index,
+	struct object_datum const *object)
+{
+	boolean held = object->object.parent_object_index != NONE;
+	short entry, free_entry = NONE;
+
+	for (entry = 0; entry < HELD_FLARE_WEAPONS; entry++)
+	{
+		if (held_flare_weapons[entry] == object_index)
+		{
+			if (!held)
+				held_flare_weapons[entry] = NONE;
+			return;
+		}
+		if (free_entry == NONE && (held_flare_weapons[entry] == NONE ||
+			!object_held_weapon(object_try_and_get(held_flare_weapons[entry]))))
+		{
+			free_entry = entry;
+		}
+	}
+	if (!held || free_entry == NONE || !weapon_definition_flare_lights(object->definition_index))
+		return;
+	held_flare_weapons[free_entry] = object_index;
+	rasterizer_lens_flare_marker_slots_clear(held_flare_slot_base(free_entry), HELD_FLARE_SLOTS);
+}
+#endif
+
+void light_held_weapon_flares_update(
+	long object_index)
+{
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+	struct object_datum *object = object_try_and_get(object_index);
+
+	if (!object || object->object.type != _object_type_weapon)
+		return;
+	held_flare_weapons_update(object_index, object);
+#if defined(FLARE_LIGHTS_OFF_BUILT) && !defined(HALO_DC_FLARE_LIGHTS_OFF_CHECK)
+	if (FLARE_LIGHTS_OFF && HELD_WEAPON_LIGHTS)
+		object_flare_lights_set(object_index, object, object->object.parent_object_index == NONE);
+#endif
+#else
+	(void)object_index;
+#endif
+}
+
 long light_new(
 	long definition_index,
 	long object_index,
@@ -858,6 +1276,17 @@ long light_new(
 	struct point_light_definition *definition = light_definition_get(definition_index);
 	long light_index = NONE;
 
+#if defined(FLARE_LIGHTS_OFF_BUILT) && !defined(HALO_DC_FLARE_LIGHTS_OFF_CHECK)
+	/* port: (phase LDB's LD2, above) a light only for its flare, where no flare is drawn: not made */
+	if (!TEST_FLAG(definition->flags, _light_definition_dynamic_bit) && FLARE_LIGHTS_OFF)
+	{
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+		/* (but a held weapon's, where its flares are drawn: the held weapons' flares, above) */
+		if (!HELD_WEAPON_LIGHTS || !object_held_weapon(object_try_and_get(object_index)))
+#endif
+		return NONE;
+	}
+#endif
 	if (TEST_FLAG(definition->flags, _light_definition_dynamic_bit)
 		|| definition->lens_flare.index != NONE)
 	{
@@ -958,17 +1387,447 @@ long light_new_unattached(
 	return light_index;
 }
 
+#ifdef LIGHTS_ONCE_BUILT
+struct light_once
+{
+	long handle;
+	long color_frame, sphere_frame;
+	real_rgb_color color;
+	real intensity;
+	real_point3d position;
+	real radius;
+};
+/* (direct-mapped by the light's slot: a light is found by its handle, and the entry of another light that
+shares the slot is emptied, as a different light's would be; 256 entries, 11 KB of the image's room, not
+MAXIMUM_LIGHTS_PER_MAP's 39 KB: a map's lights lit at once are far fewer than that) */
+#define LIGHT_ONCE_ENTRIES 256
+static struct light_once light_once[LIGHT_ONCE_ENTRIES];
+
+/* (the entry for LIGHT_INDEX, emptied if it was the entry of another light) */
+static struct light_once *light_once_get(
+	long light_index)
+{
+	struct light_once *entry = &light_once[DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index) & (LIGHT_ONCE_ENTRIES - 1)];
+
+	if (entry->handle != light_index)
+	{
+		entry->handle = light_index;
+		entry->color_frame = 0;
+		entry->sphere_frame = 0;
+	}
+	return entry;
+}
+#endif
+
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+/* (a held weapon's flare-only attachments drawn as their flares, as the light loop draws a held weapon's light's (its
+function, change colour, camouflage), with no light made: no cluster connection a tick, no other view's or object's walk
+of it. first_person: the view's own first-person weapon, from its first-person markers, the flares taking the queued
+flares' occlusion slots from the top (no queued flare is submitted where they are drawn); else a weapon seen in the third
+person, from its own markers, in the BSP marker slots from slot (M's)) */
+static void held_weapon_flares_submit(
+	long weapon_index,
+	struct object_datum *weapon,
+	boolean first_person,
+	long slot,
+	long slot_end)
+{
+	struct object_definition *definition = object_definition_get(weapon->definition_index);
+	short attachment_count, attachment_index;
+	real camouflage_scale = 1.0f;
+	real camera_distance_squared = 0.0f;
+
+	{
+		long unit_index = object_get_ultimate_parent(weapon_index);
+		struct object_datum const *unit = object_peek(unit_index);
+
+		if (TEST_FLAG(_object_mask_unit, unit->object.type) && unit_get(unit_index)->unit.active_camouflage > 0.0f)
+			camouflage_scale = 1.0f - unit_get(unit_index)->unit.active_camouflage;
+	}
+	if (!first_person)
+		camera_distance_squared = distance_squared3d(&render.camera.position, &weapon->object.bounding_sphere_center);
+	attachment_count = (short)MIN(definition->object.attachments.count, MAXIMUM_NUMBER_OF_ATTACHMENTS_PER_OBJECT);
+	for (attachment_index = 0; attachment_index < attachment_count; attachment_index++)
+	{
+		struct object_attachment_definition *attachment = TAG_BLOCK_GET_ELEMENT(&definition->object.attachments,
+			attachment_index, struct object_attachment_definition);
+		struct point_light_definition *light_definition;
+		struct rasterizer_lens_flare_submit_parameters lens_flare_parameters;
+		struct object_marker markers[MAXIMUM_LENS_FLARES_PER_LIGHT];
+		short function_index = attachment->primary_scale_function_reference - 1;
+		short color_index = attachment->change_color_reference - 1;
+		real_rgb_color color;
+		real intensity, lens_flare_scale = 1.0f;
+		short marker_count, marker_index;
+
+		if (attachment->type.index == NONE || attachment->type.group_tag != LIGHT_DEFINITION_TAG ||
+			!light_definition_flare_only(attachment->type.index))
+			continue;
+		light_definition = light_definition_get(attachment->type.index);
+		lens_flare_parameters.definition = lens_flare_definition_get(light_definition->lens_flare.index);
+		/* (a third-person weapon past its flare's fade distance, with its weapon's radius: its markers not looked up;
+		rasterizer_lens_flare_submit would drop the flare) */
+		if (!first_person)
+		{
+			real fade = rasterizer_lens_flare_far_fade_distance(lens_flare_parameters.definition);
+			real reach = fade + weapon->object.bounding_sphere_radius;
+
+			if (fade > 0.0f && camera_distance_squared > reach * reach)
+				continue;
+		}
+		if (function_index != NONE && !VALID_INDEX(function_index, NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS))
+			function_index = NONE;
+		if (color_index != NONE && !VALID_INDEX(color_index, NUMBER_OF_OBJECT_CHANGE_COLORS))
+			color_index = NONE;
+		object_get_function_value(weapon_index, function_index, &intensity);
+		rgb_colors_interpolate_and_scale(&color, light_definition->color_interpolation_flags,
+			&light_definition->color_lower_bound, &light_definition->color_upper_bound,
+			color_index == NONE ? global_real_rgb_white : &weapon->object.outgoing_change_colors[color_index], intensity);
+		if (camouflage_scale < 1.0f &&
+			!TEST_FLAG(light_definition->flags, _light_definition_dont_fade_active_camouflage_bit))
+		{
+			lens_flare_scale = camouflage_scale;
+			color.red *= lens_flare_scale;
+			color.green *= lens_flare_scale;
+			color.blue *= lens_flare_scale;
+		}
+		if (color.red == 0.0f && color.green == 0.0f && color.blue == 0.0f)
+			continue;
+		marker_count = first_person ?
+			first_person_weapon_get_marker_by_name_render(weapon_index,
+				object_get_attachment_marker_name(weapon_index, attachment_index), markers, MAXIMUM_LENS_FLARES_PER_LIGHT) :
+			object_get_marker_by_name(weapon_index,
+				object_get_attachment_marker_name(weapon_index, attachment_index), markers, MAXIMUM_LENS_FLARES_PER_LIGHT);
+		lens_flare_parameters.compressed_light_color = real_a_rgb_color_to_pixel32(lens_flare_scale, &color);
+		lens_flare_parameters.compressed_light_scale = compress_real_to_int8(intensity);
+		lens_flare_parameters.compressed_window_index = (byte)render.window_index |
+			(first_person ? LENS_FLARE_FIRST_PERSON_MARKER_FLAG : 0);
+		/* (first person: a queued flare's slot (light NONE); third person: a BSP marker's (light 0, the slot its index)) */
+		lens_flare_parameters.light_index = first_person ? NONE : 0;
+		lens_flare_parameters.light_identifier = NONE;
+		for (marker_index = 0; marker_index < marker_count; marker_index++)
+		{
+			if (first_person ? slot < slot_end : slot >= slot_end)
+				return;
+			lens_flare_parameters.position = markers[marker_index].matrix.position;
+			lens_flare_parameters.compressed_direction =
+				compress_real_vector3d_to_int32_clamp(&markers[marker_index].matrix.forward);
+			lens_flare_parameters.compressed_up = compress_real_vector3d_to_int32_clamp(&markers[marker_index].matrix.up);
+			lens_flare_parameters.lens_flare_index = (short)(first_person ? slot-- : slot++);
+			rasterizer_lens_flare_submit(&lens_flare_parameters);
+		}
+	}
+}
+
+/* (C, --held-weapon-flares-fp, and M's own view: this view's own first-person weapon's) */
+static void held_weapon_flares_first_person(
+	void)
+{
+	long weapon_index = first_person_weapon_render_weapon_index();
+	struct object_datum *weapon = weapon_index != NONE ? object_try_and_get(weapon_index) : NULL;
+
+	if (!weapon || weapon->object.type != _object_type_weapon || weapon->object.parent_object_index == NONE)
+		return;
+	held_weapon_flares_submit(weapon_index, weapon, TRUE, MAXIMUM_QUEUED_LENS_FLARES - 1, 0);
+}
+
+/* (M, --held-weapon-flares-markers: every other held weapon with flare-only lights, from its own markers, where this
+view's frustum holds it; what E's lights drew in the views that see them) */
+static void held_weapon_flares_third_person(
+	void)
+{
+	long own_index = first_person_weapon_render_weapon_index();
+	short entry;
+
+	for (entry = 0; entry < HELD_FLARE_WEAPONS; entry++)
+	{
+		long weapon_index = held_flare_weapons[entry];
+		struct object_datum *weapon;
+
+		if (weapon_index == NONE || weapon_index == own_index)
+			continue;
+		weapon = object_try_and_get(weapon_index);
+		if (!object_held_weapon(weapon))
+		{
+			held_flare_weapons[entry] = NONE;
+			continue;
+		}
+		if (!render_frustum_sphere_visible(&render.frustum, &weapon->object.bounding_sphere_center,
+			weapon->object.bounding_sphere_radius))
+		{
+			continue;
+		}
+		held_weapon_flares_submit(weapon_index, weapon, FALSE, held_flare_slot_base(entry),
+			held_flare_slot_base(entry) + HELD_FLARE_SLOTS);
+	}
+}
+#endif
+
+#ifdef DC_LIGHTS_FRAME_ONCE_BUILT
+/* port: (phase PN's LF-1, build.py --lights-frame-once) the frame's lights loop (lights_port_recover, the shield glows, each
+light's transition: deleted past its duration, else moved in the map) is the frame's: its answer the same in each view of
+a frame (the glows by the nearest of every view's camera, the transitions by the game's time). A later view of the frame
+makes only the loop's per-view part: the view index and first-person flag cleared, on the lights the view before it set
+(the scene lights' loop sets them on its scene lights alone). --lights-frame-once-check makes the reset, digests the lights and
+their cluster lists, makes the whole loop, digests again, and compares */
+unsigned long dc_pvr_frames(void);
+static struct
+{
+	unsigned long frame;
+	long game_time;
+	boolean made;
+	short previous_count;
+	long previous[MAXIMUM_RENDERED_LIGHTS];
+#ifdef HALO_DC_LIGHTS_FRAME_ONCE_CHECK
+	unsigned long checked, differ;
+#endif
+} lights_frame_once;
+
+static void lights_frame_once_reset(
+	void)
+{
+	short index;
+
+	for (index = 0; index < lights_frame_once.previous_count; index++)
+	{
+		struct light_datum *light = datum_try_and_get(light_data, lights_frame_once.previous[index]);
+
+		if (!light)
+			continue;
+		SET_FLAG(light->flags, _point_light_attached_to_first_person_weapon_bit, FALSE);
+		light->rasterizer_light_index = NONE;
+	}
+}
+
+#ifdef HALO_DC_LIGHTS_FRAME_ONCE_CHECK
+static unsigned long lights_frame_once_digest_bytes(
+	unsigned long hash,
+	void const *bytes,
+	unsigned long count)
+{
+	unsigned char const *at = (unsigned char const *)bytes;
+
+	while (count--)
+		hash = (hash ^ *at++) * 16777619UL;
+	return hash;
+}
+
+static unsigned long lights_frame_once_digest_array(
+	unsigned long hash,
+	struct data_array const *data)
+{
+	if (!data)
+		return hash;
+	hash = lights_frame_once_digest_bytes(hash, &data->first_free_absolute_index,
+		sizeof(data->first_free_absolute_index) + sizeof(data->count) + sizeof(data->actual_count) + sizeof(data->next_identifier));
+	return lights_frame_once_digest_bytes(hash, data->data, (unsigned long)data->maximum_count * (unsigned long)data->size);
+}
+
+/* (the lights and their cluster lists, as the find reads them) */
+static unsigned long lights_frame_once_digest(
+	void)
+{
+	unsigned long hash = 2166136261UL;
+
+	hash = lights_frame_once_digest_array(hash, light_data);
+	hash = lights_frame_once_digest_array(hash, light_cluster_partition.data_reference_data);
+	hash = lights_frame_once_digest_array(hash, light_cluster_partition.cluster_reference_data);
+	if (light_cluster_partition.cluster_first_data_references)
+		hash = lights_frame_once_digest_bytes(hash, light_cluster_partition.cluster_first_data_references,
+			MAXIMUM_CLUSTERS_PER_STRUCTURE * sizeof(*light_cluster_partition.cluster_first_data_references));
+	return hash;
+}
+#endif
+#endif
+#ifdef HALO_DC_PROBE_LF
+/* PROBE (phase PN's LF, build.py --probe-define HALO_DC_PROBE_LF; never a play build): lights_preprocess_scene a view by
+stage (us), told every 300 frames */
+unsigned long dc_pvr_frames(void);
+static struct
+{
+	unsigned long long us[8], t;
+	unsigned long n[8], frame;
+} lf_probe;
+static char const *const lf_probe_names[8] = { "the frame's lights loop (recover, glow, parents)", "the find (lists, marks)",
+	"rasterizer lights begin, clusters' flares", "the scene lights' set-up and submit", "held flares, queued flares, end",
+	"whole", "scene lights", "" };
+static void lights_preprocess_scene_timed(void);
+#define LF_LAP(k) do { unsigned long long lf_now = dc_bench_now(); lf_probe.us[k] += lf_now - lf_probe.t; lf_probe.n[k]++; \
+	lf_probe.t = lf_now; } while (0)
+#else
+#define LF_LAP(k) ((void)0)
+#endif
 void lights_preprocess_scene(
 	void)
+#ifdef HALO_DC_PROBE_LF
+{
+	unsigned long frame = dc_pvr_frames();
+	unsigned long long whole = dc_bench_now();
+	int k;
+
+	if (frame / 300 != lf_probe.frame / 300 && lf_probe.frame)
+	{
+		for (k = 0; k < 7; k++)
+			if (lf_probe.n[k])
+				printf("lfprobe: frame=%lu %-46s %8.1f us/frame %6.2f/frame %7.1f us each\n", frame, lf_probe_names[k],
+					lf_probe.us[k] / 300.0, lf_probe.n[k] / 300.0, (double)lf_probe.us[k] / lf_probe.n[k]);
+		memset(lf_probe.us, 0, sizeof(lf_probe.us));
+		memset(lf_probe.n, 0, sizeof(lf_probe.n));
+	}
+	lf_probe.frame = frame;
+	lf_probe.t = whole;
+	lights_preprocess_scene_timed();
+	lf_probe.us[5] += dc_bench_now() - whole;
+	lf_probe.n[5]++;
+	lf_probe.us[6] += (unsigned long long)lights_globals.scene_point_light_count;
+	lf_probe.n[6]++;
+}
+
+static void lights_preprocess_scene_timed(
+	void)
+#endif
 {
 	long current_time = game_time_get();
 	long light_index;
 	short rendered_cluster_index;
 	short scene_light_index;
 	short queued_lens_flare_index;
+	boolean flares = !FLARES_PREP_OFF; /* port: (phase N106's FS, above) */
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+	/* port: (the held weapons' flares, above) where they are in force, theirs are the only flares made */
+	boolean held_flares = HELD_WEAPON_LIGHT_FLARES != 0;
+
+	if (DC_HELD_WEAPON_FLARES)
+		flares = FALSE;
+#endif
 
 	profile_enter(lights_section);
 	debug_rasterizer_light_count = 0;
+	{
+	DC_PREP_BEGIN(lights_start); /* port: (phase N7's probe) */
+#if defined(FLARE_LIGHTS_OFF_BUILT) && !defined(HALO_DC_FLARE_LIGHTS_OFF_CHECK)
+	/* port: (phase LDB's LD2, above) the objects' flare-only lights let go or made again when the views' flares
+	went or came back since they were last made */
+	{
+		long state = (FLARE_LIGHTS_OFF != 0) | (HELD_WEAPON_LIGHTS != 0) << 1;
+
+		if (state != flare_lights_applied)
+		{
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+			if ((state ^ flare_lights_applied) == 2 && FLARE_LIGHTS_OFF)
+			{
+				/* (only the held weapons' changed (an A/B window): theirs made or let go, the rest as they are) */
+				struct object_iterator iterator;
+				struct object_datum *weapon;
+
+				object_iterator_new(&iterator, _object_mask_weapon, 0);
+				while ((weapon = object_iterator_next(&iterator)) != NULL)
+				{
+					if (object_held_weapon(weapon))
+						object_flare_lights_set(iterator.index, weapon, !HELD_WEAPON_LIGHTS);
+				}
+				flare_lights_applied = state;
+			}
+			else
+#endif
+			{
+				flare_lights_applied = state;
+				objects_flare_lights_set(FLARE_LIGHTS_OFF != 0);
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+				/* (and the held weapons' made, where their flares are drawn) */
+				if (FLARE_LIGHTS_OFF && HELD_WEAPON_LIGHTS)
+					objects_flare_lights_set(FALSE);
+#endif
+			}
+		}
+	}
+#endif
+#ifdef HALO_DC_FLARE_LIGHTS_OFF_CHECK
+	if (FLARE_LIGHTS_OFF && render.window_index == 0)
+	{
+		/* (the flare-only lights a frame: those the switch would not have made) */
+		flare_lights_check.frames++;
+		for (light_index = data_next_index(light_data, NONE); light_index != NONE;
+			light_index = data_next_index(light_data, light_index))
+		{
+			if (light_flare_only(light_index))
+				flare_lights_check.lights++;
+		}
+		if (flare_lights_check.frames % 240 == 0)
+		{
+			printf("halo: flare-lights-off-check: frames=%lu flare-only lights a frame=%.1f reads=%lu "
+				"(lists %lu, illumination %lu; self-illumination, the units' debug print only, %lu)\n",
+				flare_lights_check.frames, (double)flare_lights_check.lights / flare_lights_check.frames,
+				flare_lights_check.reads, flare_lights_check.read_kinds[0], flare_lights_check.read_kinds[1],
+				flare_lights_check.read_kinds[2]);
+		}
+	}
+#endif
+#ifdef DC_LIGHTS_FRAME_ONCE_BUILT
+	{
+		/* port: (phase PN's LF-1, above) a later view of the frame: the per-view part alone */
+		unsigned long frame = dc_pvr_frames();
+		boolean later = DC_LIGHTS_FRAME_ONCE && lights_frame_once.made && lights_frame_once.frame == frame &&
+			lights_frame_once.game_time == current_time;
+#ifdef HALO_DC_LIGHTS_FRAME_ONCE_CHECK
+		unsigned long reset_digest = 0;
+#endif
+
+		if (later)
+		{
+			lights_frame_once_reset();
+#ifdef HALO_DC_LIGHTS_FRAME_ONCE_CHECK
+			reset_digest = lights_frame_once_digest();
+#else
+			goto lights_frame_made;
+#endif
+		}
+		lights_frame_once.frame = frame;
+		lights_frame_once.game_time = current_time;
+		lights_frame_once.made = TRUE;
+#ifdef HALO_DC_LIGHTS_FRAME_ONCE_CHECK
+		if (later)
+		{
+			/* (the whole loop after the reset: the digest the same where the reset was the loop's whole effect) */
+			lights_port_recover();
+			shield_glow_update();
+			for (light_index = data_next_index(light_data, NONE); light_index != NONE;
+				light_index = data_next_index(light_data, light_index))
+			{
+				struct light_datum *light = light_get(light_index);
+
+				SET_FLAG(light->flags, _point_light_attached_to_first_person_weapon_bit, FALSE);
+				light->rasterizer_light_index = NONE;
+				if (light->parent_light_index != NONE)
+				{
+					struct point_light_definition *definition = light_definition_get(light->definition_index);
+					real elapsed = (real)(current_time - light->parent_light_index);
+
+					if (elapsed > definition->transition_duration)
+					{
+						cluster_partition_disconnect(&light_cluster_partition, light_index,
+							&light_get(light_index)->cluster_reference);
+						datum_delete(light_data, light_index);
+					}
+					else if (object_try_and_get(light->object_index))
+					{
+						light_disconnect_from_map(light_index);
+						light_reconnect_to_map(light_index);
+					}
+				}
+			}
+			lights_frame_once.checked++;
+			if (lights_frame_once_digest() != reset_digest && lights_frame_once.differ++ < 8)
+				printf("halo: lights frame once check: frame %lu view %d: the whole loop's lights DIFFER from the reset's\n",
+					frame, (int)render.local_player_index);
+			if (!(lights_frame_once.checked & 511))
+				printf("halo: lights frame once check: %lu later views compared, %lu differ\n", lights_frame_once.checked,
+					lights_frame_once.differ);
+			goto lights_frame_made;
+		}
+#endif
+	}
+#endif
 	/* port: the lights in order before they are drawn (a frame can come
 	between ticks: lights_port_recover) */
 	lights_port_recover();
@@ -979,6 +1838,14 @@ void lights_preprocess_scene(
 	{
 		struct light_datum *light = light_get(light_index);
 
+#if defined(DC_DARK_LIGHTS_BUILT) && defined(HALO_DC_RESTING_CHECK)
+		/* (the check: a light the tick left out as dark is dark now) */
+		if (light_dark_flags[DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index)])
+		{
+			if (!light_is_dark(light_index))
+				light_dark_counts[1]++;
+		}
+#endif
 		SET_FLAG(
 			light->flags,
 			_point_light_attached_to_first_person_weapon_bit,
@@ -1006,8 +1873,22 @@ void lights_preprocess_scene(
 			}
 		}
 	}
+#ifdef DC_LIGHTS_FRAME_ONCE_BUILT
+lights_frame_made: __attribute__((unused));
+#endif
+	DC_PREP_END(DC_PREP_LIGHTS_FRAME, lights_start);
+	}
+	LF_LAP(0);
 
 	light_marker_begin();
+#if defined(HALO_DC_OBJECTS_WALKED_ONCE) || defined(HALO_DC_SMALL_WINS_20_AB)
+	structure_visibility_find_objects_kept(&light_cluster_partition); /* port: (--objects-walked-once) */
+#endif
+#ifdef LIGHT_LISTS_DIRECT_BUILT
+	if (DC_SW1(DC_SW1_LIGHT_LISTS))
+		lights_globals.scene_point_light_count = light_find_direct();
+	else
+#endif
 	lights_globals.scene_point_light_count = structure_visibility_find_objects(
 		lights_globals.scene_point_lights,
 		MAXIMUM_RENDERED_LIGHTS,
@@ -1017,15 +1898,18 @@ void lights_preprocess_scene(
 		light_unmarked,
 		light_mark);
 	light_marker_end();
+	DC_PREP_COUNT(DC_PREP_SCENE_LIGHTS, lights_globals.scene_point_light_count); /* port: (phase N7's probe) */
+	LF_LAP(1);
 	rasterizer_lights_begin();
 	for (rendered_cluster_index = 0;
-		rendered_cluster_index < render.rendered_cluster_count;
+		flares && rendered_cluster_index < render.rendered_cluster_count; /* port: (phase N106's FS) */
 		rendered_cluster_index++)
 	{
 		rasterizer_lens_flare_submit_for_cluster(
 			rendered_cluster_get(rendered_cluster_index)->cluster_index);
 	}
 
+	LF_LAP(2);
 	for (scene_light_index = 0;
 		scene_light_index < lights_globals.scene_point_light_count;
 		scene_light_index++)
@@ -1040,9 +1924,16 @@ void lights_preprocess_scene(
 		real lens_flare_scale = 1.0f;
 
 		render_debug_light(scene_light_handle);
+#if defined(HALO_DC_TOUCH_PEEK)
+		/* port: (N107, the probe's --touch-peek) the renderer reads */
+		object = light->object_index != NONE && object_header_try_and_get(light->object_index)
+			? (struct object_datum *)object_header_try_and_get(light->object_index)->datum
+			: NULL;
+#else
 		object = light->object_index != NONE
 			? object_try_and_get(light->object_index)
 			: NULL;
+#endif
 		if (TEST_FLAG(light->flags, _point_light_port_glow_bit))
 		{
 			/* port: a glow's color is as set (light_port_glow_set) */
@@ -1056,20 +1947,64 @@ void lights_preprocess_scene(
 				"c:\\halo\\SOURCE\\objects\\object_lights.c",
 				0x1AC,
 				object);
-			object_get_function_value(
-				light->object_index,
-				light->function_index,
-				&intensity);
-			color = light->color_function_index == NONE
-				? global_real_rgb_white
-				: &object->object.outgoing_change_colors[light->color_function_index];
-			rgb_colors_interpolate_and_scale(
-				&light->color,
-				definition->color_interpolation_flags,
-				&definition->color_lower_bound,
-				&definition->color_upper_bound,
-				color,
-				intensity);
+#ifdef LIGHTS_ONCE_BUILT
+			struct light_once *once = LIGHTS_ONCE ? light_once_get(scene_light_handle) : NULL;
+
+			if (once != NULL && once->color_frame == render.frame_index)
+			{
+				/* (this frame's, made by an earlier view) */
+				light->color = once->color;
+				intensity = once->intensity;
+#ifdef HALO_DC_LIGHTS_ONCE_CHECK
+				{
+					static unsigned long differences, reused;
+					real_rgb_color again;
+
+					if (++reused % 500 == 1)
+					{
+						printf("lights-once: %lu colours reused, %lu differences\n", reused, differences);
+					}
+					real again_intensity;
+
+					object_get_function_value(light->object_index, light->function_index, &again_intensity);
+					color = light->color_function_index == NONE
+						? global_real_rgb_white
+						: &object->object.outgoing_change_colors[light->color_function_index];
+					rgb_colors_interpolate_and_scale(&again, definition->color_interpolation_flags,
+						&definition->color_lower_bound, &definition->color_upper_bound, color, again_intensity);
+					if ((memcmp(&again, &once->color, sizeof(again)) != 0 || again_intensity != intensity) && differences++ < 8)
+					{
+						printf("lights-once: DIFFERENCE colour of light %ld\n", scene_light_handle);
+					}
+				}
+#endif
+			}
+			else
+#endif
+			{
+				object_get_function_value(
+					light->object_index,
+					light->function_index,
+					&intensity);
+				color = light->color_function_index == NONE
+					? global_real_rgb_white
+					: &object->object.outgoing_change_colors[light->color_function_index];
+				rgb_colors_interpolate_and_scale(
+					&light->color,
+					definition->color_interpolation_flags,
+					&definition->color_lower_bound,
+					&definition->color_upper_bound,
+					color,
+					intensity);
+#ifdef LIGHTS_ONCE_BUILT
+				if (once != NULL)
+				{
+					once->color = light->color;
+					once->intensity = intensity;
+					once->color_frame = render.frame_index;
+				}
+#endif
+			}
 		}
 		else
 		{
@@ -1104,7 +2039,7 @@ void lights_preprocess_scene(
 		{
 			long ultimate_parent_index = object_get_ultimate_parent(
 				light->object_index);
-			struct object_datum *ultimate_parent = object_get(
+			struct object_datum const *ultimate_parent = object_peek( /* port: (phase W) reads */
 				ultimate_parent_index);
 
 			if (TEST_FLAG(_object_mask_unit, ultimate_parent->object.type))
@@ -1220,7 +2155,11 @@ void lights_preprocess_scene(
 				lights_port.radius_writes++;
 			}
 
-			if (definition->lens_flare.index != NONE)
+			if ((flares /* port: (phase N106's FS) */
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+				|| (held_flares && light_held_weapon_flare(light, object))
+#endif
+				) && definition->lens_flare.index != NONE)
 			{
 				struct rasterizer_lens_flare_submit_parameters lens_flare_parameters;
 
@@ -1305,8 +2244,15 @@ void lights_preprocess_scene(
 		}
 	}
 
+	LF_LAP(3);
+#ifdef DC_HELD_WEAPON_FLARES_BUILT
+	if (HELD_WEAPON_FIRST_PERSON_FLARES)
+		held_weapon_flares_first_person();
+	if (HELD_WEAPON_THIRD_PERSON_FLARES)
+		held_weapon_flares_third_person();
+#endif
 	for (queued_lens_flare_index = 0;
-		queued_lens_flare_index < lights_globals.queued_lens_flare_count;
+		flares && queued_lens_flare_index < lights_globals.queued_lens_flare_count; /* port: (phase N106's FS) */
 		queued_lens_flare_index++)
 	{
 		rasterizer_lens_flare_submit(
@@ -1314,6 +2260,13 @@ void lights_preprocess_scene(
 	}
 	lights_globals.queued_lens_flare_count = 0;
 	rasterizer_lights_end();
+#ifdef DC_LIGHTS_FRAME_ONCE_BUILT
+	/* (LF-1: the lights this view set, for the next view's reset) */
+	lights_frame_once.previous_count = (short)MIN(lights_globals.scene_point_light_count, MAXIMUM_RENDERED_LIGHTS);
+	csmemcpy(lights_frame_once.previous, lights_globals.scene_point_lights,
+		lights_frame_once.previous_count * sizeof(lights_frame_once.previous[0]));
+#endif
+	LF_LAP(4);
 	profile_exit(lights_section);
 
 	return;
@@ -1359,7 +2312,15 @@ real object_get_self_illumination(
 
 				/* (port: not one let go of: lights_port_recover) */
 				if (light)
+				{
+#ifdef HALO_DC_FLARE_LIGHTS_OFF_CHECK
+					/* (phase LDB's LD2: read by the units' debug print only) */
+					if (FLARE_LIGHTS_OFF && light_flare_only(object->object.attachment_indices[attachment_index]) &&
+						real_rgb_color_brightness(&light->color) != 0.0f)
+						FLARE_LIGHT_READ(2);
+#endif
 					illumination += real_rgb_color_brightness(&light->color);
+				}
 			}
 			attachment_index++;
 		}
@@ -1496,11 +2457,303 @@ void light_particle(
 	return;
 }
 
+#ifdef TICK_WORK_BUILT
+/* port: the sphere and cluster a light was last connected to the map with,
+by its absolute index, and the light's index then (NONE: none kept): see
+light_refresh_connection */
+static struct
+{
+	long light_index;
+	real_point3d center;
+	real radius;
+	short cluster_index;
+} light_connections[MAXIMUM_LIGHTS_PER_MAP];
+#endif
+#ifdef LIGHTS_KEPT_BUILT
+/* port: (phase N23 T2) what a light's place was last made of: its object's
+node matrix the light hangs on (by its marker or its node), bit for bit,
+the object's region permutations (which pick the marker's node) and
+mirroring, and its ultimate parent's cluster. With them the same, the
+marker's matrix, the light's frame and its sphere are too, so
+light_connect_to_map has nothing to redo: exact by construction. A table
+of LIGHT_KEYS by the light's absolute index; a light another holds is
+made, as before */
+enum
+{
+	LIGHT_KEYS = 128,
+};
+/* (a key's flags: bit 0 the node read by object_get_node_matrices, as
+object_get_marker_by_name reads it, not object_get_node_matrix; bit 1 the
+object mirrored) */
+static struct light_key
+{
+	long light_index; /* NONE: none */
+	short node_index;
+	short cluster_index;
+	byte region_permutations[MAXIMUM_REGIONS_PER_OBJECT];
+	unsigned long flags;
+	unsigned long node_matrix[sizeof(real_matrix4x3) / sizeof(unsigned long)];
+} light_keys[LIGHT_KEYS];
+
+static void light_keys_clear(
+	void)
+{
+	memset(light_keys, 0, sizeof(light_keys));
+}
+
+static struct light_key *light_key_get(
+	long light_index)
+{
+	return &light_keys[DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index) & (LIGHT_KEYS - 1)];
+}
+
+static real_matrix4x3 const *light_key_node_matrix(
+	long object_index,
+	short node_index,
+	unsigned long flags)
+{
+	return TEST_FLAG(flags, 0) ? &object_get_node_matrices(object_index)[node_index] :
+		object_get_node_matrix(object_index, node_index);
+}
+
+/* the key the light's place would be made of now, its node and source
+those of its last */
+static boolean light_key_same(
+	long light_index,
+	struct light_datum const *light)
+{
+	struct light_key const *key = light_key_get(light_index);
+	struct object_datum const *object;
+	struct location location;
+
+	if (key->light_index != light_index || light->object_index == NONE ||
+		!(object = object_try_and_get(light->object_index)))
+	{
+		return FALSE;
+	}
+	if (key->flags != ((key->flags & FLAG(0)) | (TEST_FLAG(object->object.flags, _object_mirrored_bit) ? FLAG(1) : 0)) ||
+		memcmp(key->region_permutations, object->object.region_permutations, sizeof(key->region_permutations)) ||
+		memcmp(key->node_matrix, light_key_node_matrix(light->object_index, key->node_index, key->flags),
+			sizeof(key->node_matrix)))
+	{
+		return FALSE;
+	}
+	object_get_location(light->object_index, &location);
+	return location.cluster_index == key->cluster_index;
+}
+
+static void light_key_set(
+	long light_index,
+	struct light_datum const *light,
+	short node_index,
+	unsigned long flags,
+	short cluster_index)
+{
+	struct light_key *key = light_key_get(light_index);
+	struct object_datum const *object = object_get(light->object_index);
+
+	key->light_index = light_index;
+	key->node_index = node_index;
+	key->cluster_index = cluster_index;
+	key->flags = flags | (TEST_FLAG(object->object.flags, _object_mirrored_bit) ? FLAG(1) : 0);
+	memcpy(key->region_permutations, object->object.region_permutations, sizeof(key->region_permutations));
+	memcpy(key->node_matrix, light_key_node_matrix(light->object_index, node_index, flags), sizeof(key->node_matrix));
+}
+
+static void light_key_forget(
+	long light_index)
+{
+	struct light_key *key = light_key_get(light_index);
+
+	if (key->light_index == light_index)
+		key->light_index = NONE;
+}
+
+#ifdef HALO_DC_TICK_KERNELS_CHECK
+/* (the check: a kept light made again, its frame and connection compared) */
+static struct
+{
+	long light_index;
+	real_point3d position;
+	real_vector3d forward;
+	real_vector3d up;
+} light_kept_check;
+
+static void light_kept_compare(
+	long light_index,
+	boolean connection_kept)
+{
+	struct light_datum *light;
+
+	if (light_kept_check.light_index != light_index)
+		return;
+	light_kept_check.light_index = NONE;
+	light = light_get(light_index);
+	dc_node_checks[DC_NODE_CHECK_LIGHT][0]++;
+	if (!connection_kept || memcmp(&light_kept_check.position, &light->position, sizeof(real_point3d)) ||
+		memcmp(&light_kept_check.forward, &light->forward, sizeof(real_vector3d)) ||
+		memcmp(&light_kept_check.up, &light->up, sizeof(real_vector3d)))
+	{
+		dc_node_check_differs(DC_NODE_CHECK_LIGHT, "a kept light", (unsigned long)DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index));
+	}
+}
+#endif
+#endif
+
+#ifdef DC_RESTING_SKIP_BUILT
+/* port: (phase N39) the generation of a light's connection (its entry in
+light_connections and light_keys, its place in the partition): bumped where
+any of it is made or undone, and with it the epoch when all are forgotten.
+A resting object's record holds them (dc_resting.c) */
+void light_resting_digest(
+	long light_index,
+	unsigned long digest[DC_DIGEST_WORDS])
+{
+	struct light_datum const *light = (struct light_datum const *)datum_try_and_get(light_data, light_index);
+	unsigned long const *w = (unsigned long const *)light;
+	unsigned long head[2];
+
+	if (!light)
+	{
+		head[0] = 0x1BADL;
+		head[1] = (unsigned long)light_index;
+		dc_digest_words(digest, head, 2);
+		return;
+	}
+	/* (without the mark, the word after rasterizer_light_index: a frame's finding of lights writes it) */
+	head[0] = (unsigned long)light_generations[DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index)] | (light_epoch << 16);
+	head[1] = (unsigned long)light_index;
+	dc_digest_words(digest, head, 2);
+	dc_digest_words(digest, w, offsetof(struct light_datum, marker) / 4);
+	dc_digest_words(digest, w + offsetof(struct light_datum, marker) / 4 + 1,
+		sizeof(struct light_datum) / 4 - offsetof(struct light_datum, marker) / 4 - 1);
+}
+
+#ifdef HALO_DC_RESTING_CHECK
+/* (the check's: every light's mark put aside and zeroed, or put back, and the
+statics a light's connection is made of hashed) */
+void light_resting_marks(
+	boolean save_and_zero)
+{
+	static long saved[MAXIMUM_LIGHTS_PER_MAP];
+	long light_index;
+
+	for (light_index = data_next_index(light_data, NONE);
+		light_index != NONE;
+		light_index = data_next_index(light_data, light_index))
+	{
+		struct light_datum *light = light_get(light_index);
+		short absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index);
+
+		if (save_and_zero)
+		{
+			saved[absolute_index] = light->marker;
+			light->marker = 0;
+		}
+		else
+		{
+			light->marker = saved[absolute_index];
+		}
+	}
+}
+
+void light_resting_tables_digest(
+	unsigned long digest[2])
+{
+	unsigned long const *w = (unsigned long const *)light_connections;
+	unsigned long i;
+
+	for (i = 0; i < sizeof(light_connections) / 4; i++)
+	{
+		digest[0] = (digest[0] ^ w[i]) * 16777619UL;
+		digest[1] = (digest[1] ^ w[i]) * 0x9E3779B1UL;
+		digest[1] ^= digest[1] >> 15;
+	}
+	digest[0] ^= light_cluster_partition.port_modification_count * 31UL + light_epoch;
+}
+#endif
+#endif
+#ifndef DC_RESTING_SKIP_BUILT
+#define LIGHT_GENERATION_BUMP(light_index) ((void)0)
+#endif
+
+#ifdef DC_DARK_LIGHTS_BUILT
+/* port: (phase N39, find 1) the renderer's colour for the light, from its
+object's function value and change colour as lights_preprocess_scene makes it
+(before the active camouflage scales it: a light that scaling leaves black
+is not found dark here): all three channels 0 and the light is not drawn, not
+lit, no lens flare, nothing in a unit's illumination. It is then left out of
+the partition's refresh; the first tick its colour is not black, it is
+refreshed as it was. Timed lights (parent_light_index) and glows are not
+tested */
+static boolean light_is_dark(
+	long light_index)
+{
+	struct light_datum const *light = light_get(light_index);
+	struct point_light_definition const *definition;
+	struct object_datum const *object;
+	real_rgb_color color;
+	real_rgb_color const *change_color;
+	real intensity;
+
+	if (light->parent_light_index != NONE || TEST_FLAG(light->flags, _point_light_port_glow_bit) ||
+		light->object_index == NONE || !(object = object_try_and_get(light->object_index)))
+	{
+		return FALSE;
+	}
+	definition = light_definition_get(light->definition_index);
+	object_get_function_value(light->object_index, light->function_index, &intensity);
+	change_color = light->color_function_index == NONE
+		? global_real_rgb_white
+		: &object->object.outgoing_change_colors[light->color_function_index];
+	rgb_colors_interpolate_and_scale(
+		&color,
+		definition->color_interpolation_flags,
+		&definition->color_lower_bound,
+		&definition->color_upper_bound,
+		change_color,
+		intensity);
+	return color.red == 0.0f && color.green == 0.0f && color.blue == 0.0f;
+}
+
+#ifdef HALO_DC_RESTING_CHECK
+/* (the check: a light left out is flagged until it is refreshed; the render
+then finds whether it is lit) */
+void light_dark_report(
+	unsigned long counts[3])
+{
+	counts[0] = light_dark_counts[0];
+	counts[1] = light_dark_counts[1];
+	counts[2] = light_dark_counts[2];
+	memset(light_dark_counts, 0, sizeof(light_dark_counts));
+}
+#endif
+
+boolean light_dark_skip(
+	long light_index)
+{
+	boolean dark = light_is_dark(light_index);
+
+#ifdef HALO_DC_RESTING_CHECK
+	light_dark_flags[DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index)] = dark;
+	light_dark_counts[dark ? 0 : 2]++;
+#endif
+	return dark;
+}
+#endif
+
 void light_disconnect_from_map(
 	long light_index)
 {
 	struct light_datum *light = light_get(light_index);
 
+	LIGHT_GENERATION_BUMP(light_index);
+#ifdef TICK_WORK_BUILT
+	light_connections[DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index)].light_index = NONE;
+#endif
+#ifdef LIGHTS_KEPT_BUILT
+	light_key_forget(light_index);
+#endif
 	if (TEST_FLAG(light->flags, _point_light_connects_to_map_bit))
 	{
 		match_assert(
@@ -1589,6 +2842,244 @@ static boolean light_mark(
 
 	return FALSE;
 }
+
+#ifdef LIGHT_LISTS_DIRECT_BUILT
+/* port: SW1 (G4's LK; build.py --light-lists-direct, off): structure_visibility_find_objects for the lights' partition with its
+five callbacks called directly, and the clusters' reference lists walked as cluster_partition_get_first_datum and
+reference_list_get_next_datum_index do (the first reference of a cluster index outside the lists is NONE). The same lights in
+the same order, marked and tested in the same order: a light unmarked, its sphere asked (light_get_bounding_sphere, with its
+per-frame memo), then the frustum's test, then the mark */
+#ifdef DC_NATIVE_LIGHTS_BUILT
+/* port: (phase LPN, N242's R-lights; build.py --native-lights, off; an internal note row 42) the find as a native
+loop. A cluster's lights (its reference list's datum indices, in order) kept in one array while the light partition's
+lists are as they were (port_modification_count, light_epoch): the frame's first view to reach a cluster walks its list,
+the later views read the kept indices. And a light passed over by its mark, as light_unmarked does, from a bit a light
+cleared at the find's start: between light_marker_begin and light_marker_end only this find marks, a light made since the
+last find holds marker - 1 (light_new), and one marked by an earlier find an older marker, so a light's marker is the
+find's own exactly where it was marked in this find. The same lights in the same order, marked and their spheres asked as
+light_find_direct does */
+enum
+{
+	LIGHTS_NATIVE_MAXIMUM_ENTRIES = 2048,
+	LIGHTS_NATIVE_SEEN_WORDS = (MAXIMUM_LIGHTS_PER_MAP + 31) / 32
+};
+#ifdef DC_RESTING_SKIP_BUILT
+#define LIGHTS_NATIVE_EPOCH light_epoch
+#else
+#define LIGHTS_NATIVE_EPOCH 0
+#endif
+static struct
+{
+	unsigned long modification_count, epoch;
+	struct data_array *references;
+	unsigned short stamp;
+	short entry_count;
+	unsigned short cluster_stamps[MAXIMUM_CLUSTERS_PER_STRUCTURE];
+	short cluster_first[MAXIMUM_CLUSTERS_PER_STRUCTURE];
+	short cluster_counts[MAXIMUM_CLUSTERS_PER_STRUCTURE];
+	long entries[LIGHTS_NATIVE_MAXIMUM_ENTRIES];
+	unsigned long seen[LIGHTS_NATIVE_SEEN_WORDS];
+} lights_native;
+
+/* (a cluster's kept lights: FALSE where more than are kept, the list then walked) */
+static boolean lights_native_cluster(
+	short cluster_index,
+	long const **entries,
+	short *count)
+{
+	if (lights_native.modification_count != light_cluster_partition.port_modification_count ||
+		lights_native.epoch != LIGHTS_NATIVE_EPOCH || lights_native.references != light_cluster_partition.data_reference_data ||
+		lights_native.stamp == 0)
+	{
+		lights_native.modification_count = light_cluster_partition.port_modification_count;
+		lights_native.epoch = LIGHTS_NATIVE_EPOCH;
+		lights_native.references = light_cluster_partition.data_reference_data;
+		lights_native.entry_count = 0;
+		if (++lights_native.stamp == 0)
+		{
+			csmemset(lights_native.cluster_stamps, 0, sizeof(lights_native.cluster_stamps));
+			lights_native.stamp = 1;
+		}
+	}
+	if (lights_native.cluster_stamps[cluster_index] != lights_native.stamp)
+	{
+		struct data_array *references = light_cluster_partition.data_reference_data;
+		long reference_index = light_cluster_partition.cluster_first_data_references[cluster_index];
+		short first = lights_native.entry_count;
+		short entry = first;
+
+		while (reference_index != NONE)
+		{
+			struct data_reference const *reference = (struct data_reference const *)datum_get(references, reference_index);
+
+			if (entry >= LIGHTS_NATIVE_MAXIMUM_ENTRIES)
+			{
+				first = NONE;
+				entry = lights_native.entry_count;
+				break;
+			}
+			lights_native.entries[entry++] = reference->datum_index;
+			reference_index = reference->next_reference_index;
+		}
+		HIGHWATER("lights_native_entries", entry);
+		lights_native.entry_count = entry;
+		lights_native.cluster_stamps[cluster_index] = lights_native.stamp;
+		lights_native.cluster_first[cluster_index] = first;
+		lights_native.cluster_counts[cluster_index] = (short)(first == NONE ? 0 : entry - first);
+	}
+	if (lights_native.cluster_first[cluster_index] == NONE)
+		return FALSE;
+	*entries = &lights_native.entries[lights_native.cluster_first[cluster_index]];
+	*count = lights_native.cluster_counts[cluster_index];
+	return TRUE;
+}
+
+/* (mark: TRUE in play, the found lights marked; FALSE for the check, which runs it after light_find_direct into lights) */
+static short light_find_native(
+	long *lights,
+	boolean mark)
+{
+	struct data_array *references = light_cluster_partition.data_reference_data;
+	unsigned long *const seen = lights_native.seen;
+	short const maximum_count = MAXIMUM_RENDERED_LIGHTS;
+	short found_count = 0;
+	short rendered_cluster_index;
+
+	csmemset(seen, 0, sizeof(lights_native.seen));
+	for (rendered_cluster_index = 0;
+		rendered_cluster_index < render.rendered_cluster_count;
+		rendered_cluster_index++)
+	{
+		struct rendered_cluster *rendered_cluster = rendered_cluster_get(rendered_cluster_index);
+		short cluster_index = rendered_cluster->cluster_index;
+		long const *entries;
+		short count;
+		short entry;
+
+		if (cluster_index < 0 || cluster_index >= MAXIMUM_CLUSTERS_PER_STRUCTURE)
+			continue;
+		if (lights_native_cluster(cluster_index, &entries, &count))
+		{
+			for (entry = 0; entry < count; entry++)
+			{
+				long light_index = entries[entry];
+				unsigned long absolute_index = (unsigned short)DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index);
+				unsigned long bit = 1ul << (absolute_index & 31);
+				real_point3d center;
+				real radius;
+
+				if (seen[absolute_index >> 5] & bit)
+					continue;
+				light_get_bounding_sphere(light_index, &center, &radius);
+				if (found_count < maximum_count &&
+					(render.cluster_index == NONE ||
+					render_frustum_sphere_visible(&rendered_cluster->frustum, &center, radius)))
+				{
+					lights[found_count++] = light_index;
+					seen[absolute_index >> 5] |= bit;
+					if (mark)
+						light_mark(light_index);
+				}
+			}
+		}
+		else
+		{
+			long reference_index = light_cluster_partition.cluster_first_data_references[cluster_index];
+
+			while (reference_index != NONE)
+			{
+				struct data_reference const *reference = (struct data_reference const *)datum_get(references, reference_index);
+				long light_index = reference->datum_index;
+				unsigned long absolute_index = (unsigned short)DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index);
+				unsigned long bit = 1ul << (absolute_index & 31);
+				real_point3d center;
+				real radius;
+
+				reference_index = reference->next_reference_index;
+				if (seen[absolute_index >> 5] & bit)
+					continue;
+				light_get_bounding_sphere(light_index, &center, &radius);
+				if (found_count < maximum_count &&
+					(render.cluster_index == NONE ||
+					render_frustum_sphere_visible(&rendered_cluster->frustum, &center, radius)))
+				{
+					lights[found_count++] = light_index;
+					seen[absolute_index >> 5] |= bit;
+					if (mark)
+						light_mark(light_index);
+				}
+			}
+		}
+	}
+
+	return found_count;
+}
+#endif
+
+static short light_find_direct(
+	void)
+{
+	struct data_array *references = light_cluster_partition.data_reference_data;
+	short const maximum_count = MAXIMUM_RENDERED_LIGHTS;
+	short found_count = 0;
+	short rendered_cluster_index;
+
+#if defined(DC_NATIVE_LIGHTS_BUILT) && !defined(HALO_DC_NATIVE_LIGHTS_CHECK)
+	if (DC_NATIVE_LIGHTS)
+		return light_find_native(lights_globals.scene_point_lights, TRUE);
+#endif
+	for (rendered_cluster_index = 0;
+		rendered_cluster_index < render.rendered_cluster_count;
+		rendered_cluster_index++)
+	{
+		struct rendered_cluster *rendered_cluster = rendered_cluster_get(rendered_cluster_index);
+		short cluster_index = rendered_cluster->cluster_index;
+		long reference_index = cluster_index < 0 || cluster_index >= MAXIMUM_CLUSTERS_PER_STRUCTURE ? NONE :
+			light_cluster_partition.cluster_first_data_references[cluster_index];
+
+		while (reference_index != NONE)
+		{
+			struct data_reference const *reference = (struct data_reference const *)datum_get(references, reference_index);
+			long light_index = reference->datum_index;
+			real_point3d center;
+			real radius;
+
+			reference_index = reference->next_reference_index;
+			if (!light_unmarked(light_index))
+				continue;
+			light_get_bounding_sphere(light_index, &center, &radius);
+			if (found_count < maximum_count &&
+				(render.cluster_index == NONE ||
+				render_frustum_sphere_visible(&rendered_cluster->frustum, &center, radius)))
+			{
+				lights_globals.scene_point_lights[found_count++] = light_index;
+				light_mark(light_index);
+			}
+		}
+	}
+#ifdef HALO_DC_NATIVE_LIGHTS_CHECK
+	{
+		/* (the check: the native find after this one, its lights and their order the same) */
+		static unsigned long views, differ, lights;
+		static long native_lights[MAXIMUM_RENDERED_LIGHTS];
+		short native_count = light_find_native(native_lights, FALSE);
+
+		views++;
+		lights += found_count;
+		if ((native_count != found_count ||
+			memcmp(native_lights, lights_globals.scene_point_lights, found_count * sizeof(native_lights[0])) != 0) &&
+			differ++ < 8)
+			printf("halo: native-lights-check: view %d: the native find's %d lights DIFFER from the find's %d\n",
+				(int)render.local_player_index, (int)native_count, (int)found_count);
+		if (!(views & 1023))
+			printf("halo: native-lights-check: views=%lu lights=%lu differ=%lu kept=%d\n", views, lights, differ,
+				(int)lights_native.entry_count);
+	}
+#endif
+
+	return found_count;
+}
+#endif
 
 static boolean light_unmarked(
 	long light_index)
@@ -1801,6 +3292,43 @@ static void light_get_bounding_sphere(
 	real_point3d *position,
 	real *radius)
 {
+#ifdef LIGHTS_ONCE_BUILT
+	if (LIGHTS_ONCE)
+	{
+		struct light_once *once = light_once_get(light_index);
+
+		if (once->sphere_frame == render.frame_index)
+		{
+			*position = once->position;
+			*radius = once->radius;
+#ifdef HALO_DC_LIGHTS_ONCE_CHECK
+			{
+				static unsigned long differences, reused;
+				real_point3d again_position;
+
+				if (++reused % 500 == 1)
+				{
+					printf("lights-once: %lu spheres reused, %lu differences\n", reused, differences);
+				}
+				real again_radius;
+
+				light_compute_bounding_sphere(light_index, TRUE, FALSE, TRUE, &again_position, &again_radius);
+				if ((memcmp(&again_position, position, sizeof(again_position)) != 0 || again_radius != *radius) &&
+					differences++ < 8)
+				{
+					printf("lights-once: DIFFERENCE sphere of light %ld\n", light_index);
+				}
+			}
+#endif
+			return;
+		}
+		light_compute_bounding_sphere(light_index, TRUE, FALSE, TRUE, position, radius);
+		once->position = *position;
+		once->radius = *radius;
+		once->sphere_frame = render.frame_index;
+		return;
+	}
+#endif
 	light_compute_bounding_sphere(
 		light_index,
 		TRUE,
@@ -1924,8 +3452,21 @@ void lights_render_specular(
 	return;
 }
 
-void light_reconnect_to_map(
-	long light_index)
+#ifdef HALO_DC_PHASE_TIMERS
+/* port: PROBE (phase N5's levers; --phase-timers): light reconnects, those
+whose sphere and cluster are the ones of its last, and their time in us:
+all, the marker's part, the cluster partition's (dc_phase_timers.c) */
+unsigned long halo_dc_light_counts[5];
+unsigned long long dc_bench_now(void);
+static real_point3d probe_light_center[MAXIMUM_LIGHTS_PER_MAP];
+static real probe_light_radius[MAXIMUM_LIGHTS_PER_MAP];
+static short probe_light_cluster[MAXIMUM_LIGHTS_PER_MAP];
+#endif
+
+/* (refresh: light_refresh_connection's, a light still connected) */
+static void light_connect_to_map(
+	long light_index,
+	boolean refresh)
 {
 	struct light_datum *light = light_get(light_index);
 	struct point_light_definition *definition = light_definition_get(light->definition_index);
@@ -1933,14 +3474,52 @@ void light_reconnect_to_map(
 	struct location location;
 	real_point3d position;
 	real radius;
+#ifdef LIGHTS_KEPT_BUILT
+	short key_node_index = NONE;
+	unsigned long key_flags = 0;
+#endif
+#ifdef HALO_DC_PHASE_TIMERS
+	unsigned long long probe_start = dc_bench_now(), probe_mark;
+
+	halo_dc_light_counts[0]++;
+#endif
+
+#ifdef LIGHTS_KEPT_BUILT
+	/* port: (phase N23 T2) a light whose place is made of what it was last
+	time is where it was, and connected as it was (N5's keep, below,
+	which it passes over); the check makes it again and compares */
+	if (TICK_KERNEL_LIGHTS && TICK_WORK && refresh &&
+		TEST_FLAG(light->flags, _point_light_connects_to_map_bit) &&
+		TEST_FLAG(light->flags, _point_light_connected_to_map_bit) &&
+		light_connections[DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index)].light_index == light_index &&
+		light_key_same(light_index, light))
+	{
+#ifdef HALO_DC_TICK_KERNELS_CHECK
+		light_kept_check.light_index = light_index;
+		light_kept_check.position = light->position;
+		light_kept_check.forward = light->forward;
+		light_kept_check.up = light->up;
+#else
+		return;
+#endif
+	}
+#endif
 
 	if (light->parent_light_index == NONE)
 	{
+#ifdef LIGHTS_KEPT_BUILT
+		short marker_count =
+#endif
 		object_get_marker_by_name(
 			light->object_index,
 			object_get_attachment_marker_name(light->object_index, light->attachment_marker_index),
 			markers,
 			1);
+#ifdef LIGHTS_KEPT_BUILT
+		/* (no marker: node 0, by object_get_node_matrix) */
+		key_node_index = markers[0].node_index;
+		key_flags = marker_count > 0 ? FLAG(0) : 0;
+#endif
 		light->position = markers[0].matrix.position;
 		light->forward = markers[0].matrix.forward;
 		light->up = markers[0].matrix.up;
@@ -1948,12 +3527,19 @@ void light_reconnect_to_map(
 	else if (object_try_and_get(light->object_index))
 	{
 		real_matrix4x3 *node_matrix = object_get_node_matrix(light->object_index, light->attachment_marker_index);
+#ifdef LIGHTS_KEPT_BUILT
+		key_node_index = light->attachment_marker_index;
+#endif
 
 		matrix4x3_transform_point(node_matrix, &light->node.relative_position, &light->position);
 		matrix4x3_transform_normal(node_matrix, &light->node.relative_forward, &light->forward);
 		perpendicular3d(&light->forward, &light->up);
 		normalize3d(&light->up);
 	}
+#ifdef HALO_DC_PHASE_TIMERS
+	probe_mark = dc_bench_now();
+	halo_dc_light_counts[3] += (unsigned long)(probe_mark - probe_start);
+#endif
 
 	if (TEST_FLAG(light->flags, _point_light_connects_to_map_bit))
 	{
@@ -1967,7 +3553,7 @@ void light_reconnect_to_map(
 		match_assert(
 			"c:\\halo\\SOURCE\\objects\\object_lights.c",
 			0x4F9,
-			!TEST_FLAG(light->flags, _point_light_connected_to_map_bit));
+			refresh || !TEST_FLAG(light->flags, _point_light_connected_to_map_bit));
 		if (light->object_index != NONE && object_try_and_get(light->object_index))
 		{
 			object_get_location(light->object_index, &location);
@@ -1976,6 +3562,58 @@ void light_reconnect_to_map(
 		{
 			scenario_location_from_point(&location, &position);
 		}
+#ifdef HALO_DC_PHASE_TIMERS
+		{
+			short absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index);
+
+			if (probe_light_radius[absolute] == radius && probe_light_cluster[absolute] == location.cluster_index &&
+				probe_light_center[absolute].x == position.x && probe_light_center[absolute].y == position.y &&
+				probe_light_center[absolute].z == position.z)
+			{
+				halo_dc_light_counts[1]++;
+			}
+			probe_light_radius[absolute] = radius;
+			probe_light_cluster[absolute] = location.cluster_index;
+			probe_light_center[absolute] = position;
+			probe_mark = dc_bench_now();
+		}
+#endif
+#ifdef TICK_WORK_BUILT
+		if (TICK_WORK && refresh)
+		{
+			short absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index);
+
+			/* port: (phase N5) the clusters a light is in come of its sphere
+			and its object's cluster alone (cluster_partition_reconnect), so a
+			light connected with the same ones keeps its references: a
+			resting weapon's or vehicle's every tick, which it disconnected
+			and reconnected to the same clusters. Only the order of a
+			cluster's lights changes, which the renderer reads (the brightest
+			kept when more reach an object than it takes) */
+			if (TEST_FLAG(light->flags, _point_light_connected_to_map_bit) &&
+				light_connections[absolute_index].light_index == light_index &&
+				light_connections[absolute_index].radius == radius &&
+				light_connections[absolute_index].cluster_index == location.cluster_index &&
+				light_connections[absolute_index].center.x == position.x &&
+				light_connections[absolute_index].center.y == position.y &&
+				light_connections[absolute_index].center.z == position.z)
+			{
+#ifdef LIGHTS_KEPT_BUILT
+				if (TICK_KERNEL_LIGHTS && key_node_index != NONE && light->object_index != NONE &&
+					object_try_and_get(light->object_index))
+					light_key_set(light_index, light, key_node_index, key_flags, location.cluster_index);
+#ifdef HALO_DC_TICK_KERNELS_CHECK
+				light_kept_compare(light_index, TRUE);
+#endif
+#endif
+				return;
+			}
+			if (TEST_FLAG(light->flags, _point_light_connected_to_map_bit))
+			{
+				light_disconnect_from_map(light_index);
+			}
+		}
+#endif
 		cluster_partition_reconnect(
 			&light_cluster_partition,
 			light_index,
@@ -1983,11 +3621,63 @@ void light_reconnect_to_map(
 			&position,
 			radius,
 			&location);
+		LIGHT_GENERATION_BUMP(light_index);
 		SET_FLAG(light->flags, _point_light_connected_to_map_bit, TRUE);
+#ifdef TICK_WORK_BUILT
+		{
+			short absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index);
+
+			light_connections[absolute_index].light_index = light_index;
+			light_connections[absolute_index].center = position;
+			light_connections[absolute_index].radius = radius;
+			light_connections[absolute_index].cluster_index = location.cluster_index;
+		}
+#endif
+#ifdef LIGHTS_KEPT_BUILT
+		if (TICK_KERNEL_LIGHTS && TICK_WORK && key_node_index != NONE && light->object_index != NONE &&
+			object_try_and_get(light->object_index))
+		{
+			light_key_set(light_index, light, key_node_index, key_flags, location.cluster_index);
+		}
+#ifdef HALO_DC_TICK_KERNELS_CHECK
+		light_kept_compare(light_index, FALSE);
+#endif
+#endif
+#ifdef HALO_DC_PHASE_TIMERS
+		halo_dc_light_counts[4] += (unsigned long)(dc_bench_now() - probe_mark);
+#endif
 	}
+#ifdef HALO_DC_PHASE_TIMERS
+	halo_dc_light_counts[2] += (unsigned long)(dc_bench_now() - probe_start);
+#endif
 
 	return;
 }
+
+void light_reconnect_to_map(
+	long light_index)
+{
+	light_connect_to_map(light_index, FALSE);
+}
+
+#ifdef TICK_WORK_BUILT
+/* port: (phase N5) light_disconnect_from_map and light_reconnect_to_map in
+one, for a light that is connected: its references kept when its sphere
+and cluster are the ones it has (light_connect_to_map) */
+void light_refresh_connection(
+	long light_index)
+{
+	if (TICK_WORK)
+	{
+		light_connect_to_map(light_index, TRUE);
+	}
+	else
+	{
+		light_disconnect_from_map(light_index);
+		light_reconnect_to_map(light_index);
+	}
+}
+#endif
 
 /* a light of a cluster, for find_point_lights_for_object_in_cluster: as
 the Xbox's loop does each, marking it (so its other clusters pass it over) */
@@ -2045,6 +3735,11 @@ static void find_point_light_for_object(
 
 				if (index < maximum_light_count)
 				{
+#ifdef HALO_DC_FLARE_LIGHTS_OFF_CHECK
+					/* (phase LDB's LD2: a light the switch would not have made, in an object's list) */
+					if (FLARE_LIGHTS_OFF && light_flare_only(light_index))
+						FLARE_LIGHT_READ(0);
+#endif
 					light_indices[index] = light_index;
 					light_intensities[index] = intensity;
 					light_attenuations[index] = attenuation;
@@ -2104,6 +3799,9 @@ static boolean lights_port_cluster(
 				break;
 			}
 			entry = &lights_port.entries[lights_port.entry_count++];
+#ifdef HALO_DREAMCAST
+			HIGHWATER("lights_port_entries", lights_port.entry_count);
+#endif
 			entry->light_index = light_index;
 			entry->position = light->position;
 			entry->radius = light->radius;
@@ -2264,6 +3962,12 @@ void lights_illumination_at_point(
 		{
 			struct light_datum *light = light_get(light_indices[light_index]);
 
+#ifdef HALO_DC_FLARE_LIGHTS_OFF_CHECK
+			/* (phase LDB's LD2: a light the switch would not have made, lighting a point) */
+			if (FLARE_LIGHTS_OFF && light_flare_only(light_indices[light_index]) &&
+				TEST_FLAG(light->flags, _point_light_dynamic_bit))
+				FLARE_LIGHT_READ(1);
+#endif
 			if (TEST_FLAG(light->flags, _point_light_dynamic_bit))
 			{
 				color->red += light->color.red * light_attenuations[light_index];
@@ -2280,7 +3984,25 @@ void lights_illumination_at_point(
 	return;
 }
 
+boolean lights_model_lights_out(
+	void)
+{
+	return MODEL_LIGHTS_OUT_ON;
+}
+
 void lights_prepare_for_object_dynamic(
+	long object_index,
+	struct render_lighting *lighting)
+{
+	if (MODEL_LIGHTS_OUT_ON) /* port: (phase ML) */
+	{
+		lighting->point_light_count = 0;
+		return;
+	}
+	lights_prepare_for_object_dynamic_lit(object_index, lighting);
+}
+
+void lights_prepare_for_object_dynamic_lit(
 	long object_index,
 	struct render_lighting *lighting)
 {
@@ -2385,10 +4107,294 @@ static void build_distant_lights(
 	return;
 }
 
+#if defined(HALO_DC_STATIC_LIGHT_KEEP) || defined(HALO_DC_PROBE_SW1)
+#define LIGHT_LOAD_LOG_BUILT 1
+/* port: SW2 (--static-light-keep): the loads a call made, kept with its answer (object_lights_rendering.h) */
+struct light_load_log *light_load_log_target = NULL;
+
+static void light_load_log_add(
+	struct bitmap_data *lightmap_bitmap,
+	struct bitmap_data *diffuse_bitmap)
+{
+	struct light_load_log *log = light_load_log_target;
+
+	if (log)
+	{
+		if (log->count + 2 > LIGHT_LOAD_LOG_BITMAPS)
+		{
+			log->failed = TRUE;
+		}
+		else
+		{
+			log->bitmaps[log->count++] = lightmap_bitmap;
+			log->bitmaps[log->count++] = diffuse_bitmap;
+		}
+	}
+}
+
+static void light_load_log_fail(
+	void)
+{
+	if (light_load_log_target)
+	{
+		light_load_log_target->failed = TRUE;
+	}
+}
+
+boolean light_load_log_replay(
+	struct light_load_log const *log)
+{
+	long index;
+
+	for (index = 0; index < log->count; index += 2)
+	{
+		if (texture_cache_bitmap_load(log->bitmaps[index]) == NULL ||
+			texture_cache_bitmap_load(log->bitmaps[index + 1]) == NULL)
+		{
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+#endif
+
+#if defined(HALO_DC_STATIC_LIGHT_MEMO) || defined(HALO_DC_STATIC_LIGHT_MEMO_AB)
+/* port: (N88 L1, build.py --static-light-memo; an internal note) an object's light from the
+lightmap under it (a ray down, the surface's vertices decoded, its lightmap and base map sampled: about 30,000 cycles)
+is a function of the bsp, the breakable surfaces' flags (the ray passes a broken one), the point's bits and the flags
+asked with, and whether the two bitmaps are in the texture cache. An item, a parked vehicle or a standing player asks
+it again from where it asked last, every tick when it is large on the screen: the answers kept by those inputs, and
+the two bitmaps loaded again as the walk loads them (the texture cache sees the same calls; a load that fails gives
+the walk's answer for it). --static-light-memo-check walks too and compares */
+#define STATIC_LIGHT_MEMO_BUILT 1
+#ifdef HALO_DC_STATIC_LIGHT_MEMO_AB
+#include "dc_bench.h"
+#define STATIC_LIGHT_MEMO DC_AB3(DC_AB3_STATIC_LIGHT_MEMO)
+#else
+#define STATIC_LIGHT_MEMO 1
+#endif
+/* port: (phase FO's M, build.py --light-memo-ways; an internal note) the same 32 answers in
+16 sets of two: an asker's answer goes into its set's way no asker has found again, else the one found least lately,
+so a moving player's answers (asked once each) no longer push out a resting item's (asked again every 11 ticks).
+Which answers are kept changes nothing an answer is: the walk's (exact, the check's comparison) */
+#if defined(HALO_DC_LIGHT_MEMO_WAYS_AB)
+#include "dc_bench.h"
+#define LIGHT_MEMO_WAYS (DC_AB4(DC_AB4_LIGHT_MEMO_WAYS) != 0)
+#elif defined(HALO_DC_LIGHT_MEMO_WAYS)
+#define LIGHT_MEMO_WAYS 1
+#else
+#define LIGHT_MEMO_WAYS 0
+#endif
+enum
+{
+	STATIC_LIGHT_MEMO_ENTRIES = 32,
+	STATIC_LIGHT_MEMO_FLAG_BYTES = 32, /* (breakable_surfaces.c's flags a bsp) */
+};
+struct static_light_memo
+{
+	struct structure_bsp *bsp; /* NULL: unused */
+	unsigned long position[3];
+	long flags;
+	boolean result;
+	boolean found_again; /* (--light-memo-ways: found since it was kept) */
+	struct bitmap_data *lightmap_bitmap; /* NULL: the walk loaded none */
+	struct bitmap_data *diffuse_bitmap;
+	struct render_lighting lighting;
+};
+static struct static_light_memo static_light_memos[STATIC_LIGHT_MEMO_ENTRIES];
+static byte static_light_memo_breakable[STATIC_LIGHT_MEMO_FLAG_BYTES];
+static byte static_light_memo_recent[STATIC_LIGHT_MEMO_ENTRIES / 2]; /* (--light-memo-ways: a set's way found last) */
+static byte static_light_memo_misses[STATIC_LIGHT_MEMO_ENTRIES / 2]; /* (and its misses since a find: at 16 the set's
+answers are no longer kept over others, so one no asker wants any more leaves) */
+/* (what the walk below loaded: set as it loads them) */
+static struct bitmap_data *static_light_walk_lightmap, *static_light_walk_diffuse;
+static boolean static_light_walk_loads_failed;
+#ifdef HALO_DC_STATIC_LIGHT_MEMO_CHECK
+static unsigned long static_light_memo_used, static_light_memo_differences, static_light_memo_missed;
+#endif
+
+void lights_static_memo_flush(
+	void)
+{
+	csmemset(static_light_memos, 0, sizeof(static_light_memos));
+}
+
+static boolean lights_distant_lighting_walk(
+	long flags,
+	real_point3d const *position,
+	struct render_lighting *lighting);
+
+static unsigned long static_light_memo_bits(
+	real value)
+{
+	unsigned long bits;
+
+	csmemcpy(&bits, &value, sizeof(bits));
+	return bits;
+}
+
 boolean lights_distant_lighting_at_point(
 	long flags,
 	real_point3d const *position,
 	struct render_lighting *lighting)
+{
+	struct structure_bsp *structure_bsp = global_structure_bsp_get();
+	struct static_light_memo *memo;
+	unsigned long bits[3];
+	boolean result;
+
+	if (!STATIC_LIGHT_MEMO)
+	{
+		return lights_distant_lighting_walk(flags, position, lighting);
+	}
+	{
+		byte const *breakable = breakable_surface_flags_get();
+
+		if (csmemcmp(static_light_memo_breakable, breakable, STATIC_LIGHT_MEMO_FLAG_BYTES))
+		{
+			lights_static_memo_flush();
+			csmemcpy(static_light_memo_breakable, breakable, STATIC_LIGHT_MEMO_FLAG_BYTES);
+		}
+	}
+	bits[0] = static_light_memo_bits(position->x);
+	bits[1] = static_light_memo_bits(position->y);
+	bits[2] = static_light_memo_bits(position->z);
+	{
+		unsigned long hash = (bits[0] ^ (bits[1] * 3) ^ (bits[2] * 5) ^ (unsigned long)flags) >> 4;
+
+		if (LIGHT_MEMO_WAYS)
+		{
+			unsigned long set = hash % (STATIC_LIGHT_MEMO_ENTRIES / 2);
+			struct static_light_memo *ways = &static_light_memos[2 * set];
+			int way;
+
+			for (way = 0; way < 2; way++)
+			{
+				if (ways[way].bsp == structure_bsp && ways[way].flags == flags && ways[way].position[0] == bits[0] &&
+					ways[way].position[1] == bits[1] && ways[way].position[2] == bits[2])
+				{
+					break;
+				}
+			}
+			if (way < 2)
+			{
+				ways[way].found_again = TRUE;
+				static_light_memo_recent[set] = (byte)way;
+				static_light_memo_misses[set] = 0;
+			}
+			else
+			{
+				if (++static_light_memo_misses[set] >= 16)
+				{
+					ways[0].found_again = ways[1].found_again = FALSE;
+					static_light_memo_misses[set] = 0;
+				}
+				/* (the way to fill if the walk is kept: one not found again, the other than the last found first) */
+				int other = !static_light_memo_recent[set];
+
+				way = !ways[other].found_again ? other : !ways[!other].found_again ? !other : other;
+			}
+			memo = &ways[way];
+		}
+		else
+		{
+			memo = &static_light_memos[hash % STATIC_LIGHT_MEMO_ENTRIES];
+		}
+	}
+	if (memo->bsp == structure_bsp && memo->flags == flags &&
+		memo->position[0] == bits[0] && memo->position[1] == bits[1] && memo->position[2] == bits[2])
+	{
+		/* (the walk's loads, in its order; a failed one is its answer without the samples) */
+		result = memo->result;
+#ifdef LIGHT_LOAD_LOG_BUILT
+		if (memo->lightmap_bitmap)
+		{
+			light_load_log_add(memo->lightmap_bitmap, memo->diffuse_bitmap);
+		}
+#endif
+		if (memo->lightmap_bitmap &&
+			(texture_cache_bitmap_load(memo->lightmap_bitmap) == NULL ||
+				texture_cache_bitmap_load(memo->diffuse_bitmap) == NULL))
+		{
+#ifdef LIGHT_LOAD_LOG_BUILT
+			light_load_log_fail();
+#endif
+			/* (the walk's lighting before it samples: the bsp's default, or the objects') */
+			if (structure_bsp->default_lighting.ambient_color.red != 0.0f)
+			{
+				*lighting = structure_bsp->default_lighting;
+				lighting->distant_light_count = 2;
+			}
+			else
+			{
+				*lighting = default_object_lighting;
+			}
+			result = FALSE;
+		}
+		else
+		{
+			*lighting = memo->lighting;
+		}
+#ifdef HALO_DC_STATIC_LIGHT_MEMO_CHECK
+		{
+			struct render_lighting walked;
+			boolean walked_result = lights_distant_lighting_walk(flags, position, &walked);
+
+			static_light_memo_used++;
+			if (walked_result != result || csmemcmp(&walked, lighting, sizeof(walked)))
+			{
+				static_light_memo_differences++;
+				printf("static-light-memo: DIFFERENCE result %d kept %d\n", (int)walked_result, (int)result);
+			}
+			if ((static_light_memo_used & 1023) == 0)
+			{
+				printf("static-light-memo: %lu kept and compared, %lu differences\n", static_light_memo_used,
+					static_light_memo_differences);
+			}
+		}
+#endif
+		return result;
+	}
+#ifdef HALO_DC_STATIC_LIGHT_MEMO_CHECK
+	if ((++static_light_memo_missed & 255) == 0)
+	{
+		printf("static-light-memo: %lu missed, %lu kept\n", static_light_memo_missed, static_light_memo_used);
+	}
+#endif
+	static_light_walk_lightmap = NULL;
+	static_light_walk_diffuse = NULL;
+	static_light_walk_loads_failed = FALSE;
+	result = lights_distant_lighting_walk(flags, position, lighting);
+	if (!static_light_walk_loads_failed)
+	{
+		memo->bsp = structure_bsp;
+		memo->found_again = FALSE;
+		if (LIGHT_MEMO_WAYS)
+		{
+			static_light_memo_recent[(memo - static_light_memos) / 2] = (byte)((memo - static_light_memos) & 1);
+		}
+		memo->flags = flags;
+		memo->position[0] = bits[0];
+		memo->position[1] = bits[1];
+		memo->position[2] = bits[2];
+		memo->result = result;
+		memo->lightmap_bitmap = static_light_walk_lightmap;
+		memo->diffuse_bitmap = static_light_walk_diffuse;
+		memo->lighting = *lighting;
+	}
+	return result;
+}
+
+static boolean lights_distant_lighting_walk(
+	long flags,
+	real_point3d const *position,
+	struct render_lighting *lighting)
+#else
+boolean lights_distant_lighting_at_point(
+	long flags,
+	real_point3d const *position,
+	struct render_lighting *lighting)
+#endif
 {
 	boolean result = FALSE;
 	real s;
@@ -2474,6 +4480,20 @@ boolean lights_distant_lighting_at_point(
 						(short)(material->permutation_index
 							% bitmap_group_get(shader_environment->base_map.index)->bitmaps.count));
 
+#ifdef STATIC_LIGHT_MEMO_BUILT
+					/* port: (N88 L1) what the memo loads again, and whether a load failed (not kept) */
+					if (lightmap_bitmap != NULL && diffuse_bitmap != NULL)
+					{
+						static_light_walk_lightmap = lightmap_bitmap;
+						static_light_walk_diffuse = diffuse_bitmap;
+					}
+#endif
+#ifdef LIGHT_LOAD_LOG_BUILT
+					if (lightmap_bitmap != NULL && diffuse_bitmap != NULL)
+					{
+						light_load_log_add(lightmap_bitmap, diffuse_bitmap);
+					}
+#endif
 					if (lightmap_bitmap != NULL
 						&& diffuse_bitmap != NULL
 						&& texture_cache_bitmap_load(lightmap_bitmap) != NULL
@@ -2561,6 +4581,17 @@ boolean lights_distant_lighting_at_point(
 							lighting);
 						result = TRUE;
 					}
+#if defined(STATIC_LIGHT_MEMO_BUILT) || defined(LIGHT_LOAD_LOG_BUILT)
+					else if (lightmap_bitmap != NULL && diffuse_bitmap != NULL)
+					{
+#ifdef STATIC_LIGHT_MEMO_BUILT
+						static_light_walk_loads_failed = TRUE; /* port: (N88 L1) */
+#endif
+#ifdef LIGHT_LOAD_LOG_BUILT
+						light_load_log_fail();
+#endif
+					}
+#endif
 				}
 			}
 
@@ -2575,7 +4606,7 @@ void lights_prepare_for_object_static(
 	long object_index,
 	struct render_lighting *lighting)
 {
-	struct object_datum *object = object_get(object_index);
+	struct object_datum const *object = object_peek(object_index); /* port: (phase W) reads */
 	long flags = 0;
 	struct render_lighting sample;
 	short sample_count;

@@ -78,6 +78,10 @@ symbols in this file:
 #include "rasterizer/rasterizer_model_types.h"
 #include "render/render_cameras.h"
 #include "shaders/shader_definitions.h"
+#ifdef HALO_DREAMCAST
+/* port: the native paths' material types (dreamcast/src/dc_xbox_native.c) */
+#include "dc_xbox_native.h"
+#endif
 #include "rasterizer_xbox_pixel_shader.h"
 
 /* The January translation unit retains the XDK's out-of-line D3D wrappers.
@@ -418,6 +422,13 @@ void _rasterizer_psuedo_dynamic_screen_quad_draw(
 		SCREEN_GEOMETRY_VERTEX_SHADER_INDEX,
 		SCREEN_GEOMETRY_VERTEX_TYPE,
 		SCREEN_GEOMETRY_VERTEX_SHADER_PERMUTATION);
+
+#ifdef HALO_DREAMCAST
+	/* port: a widget of one map is the native path's material type, screen
+	one map (dreamcast/src/dc_xbox_native.c); its maps and blending are set */
+	if (dc_native_screen_quad_draw(parameters, vertices))
+		return;
+#endif
 
 	meter = parameters->meter_parameters;
 	if (meter)

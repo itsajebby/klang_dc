@@ -402,6 +402,12 @@ symbols in this file:
 #include "tag_files/files.h"
 #include "custom_edition_cache.h" /* port: custom_edition_level_name */
 #include "view_fov.h" /* port: display.fov, before the projection and culling */
+/* port: the bench's budget lines (dreamcast/include/dc_bench.h) */
+#ifdef HALO_DREAMCAST
+#include "dc_bench.h"
+#else
+#define DC_BENCH_LINE(line, ...) do { __VA_ARGS__; } while (0)
+#endif
 
 #if defined(HALO_WINDOWS) || defined(HALO_ANDROID) || defined(__linux__)
 #define HALO_NATIVE_BUILD_INFO 1
@@ -1166,6 +1172,13 @@ void set_window_camera_values(
 				0.75f * render_camera_get_adjusted_field_of_view_tangent(
 					observer->field_of_view),
 				1.0f));
+#ifdef HALO_DC_PROBE_N131_FOV
+		/* port: PROBE (phase N131, --probe-define HALO_DC_PROBE_N131_FOV): what a narrower world view buys at 3 and 4
+		views, its tangent times 0.85 (a gameplay change: sized only, never in a shipping build) */
+		if (main_get_window_count() >= 3)
+			window->rasterizer_camera.vertical_field_of_view = 2.0f * arctangent(
+				tangent(window->rasterizer_camera.vertical_field_of_view * 0.5f) * 0.85f, 1.0f);
+#endif
 
 		if (window->local_player_index != NONE &&
 			!console_is_active() &&
@@ -1558,7 +1571,21 @@ static void main_change_map_name(
 			game_dispose_from_old_map();
 			game_precache_new_map(options.map_name, TRUE);
 			game_unload();
+#ifdef HALO_DC_PLAYTEST
+			/* port: build.py --playtest: the next map (Back with the D-pad,
+			dc_xbox_input.c) as a slayer game with its target, as the boot's
+			(dreamcast/src/dc_game_test.c) */
+			{
+				extern void halo_dc_playtest_before_map(void);
+				extern void halo_dc_playtest_after_map(void);
+
+				halo_dc_playtest_before_map();
+				main_new_map(&options);
+				halo_dc_playtest_after_map();
+			}
+#else
 			main_new_map(&options);
+#endif
 
 			for (local_player_index = 0;
 				local_player_index < player_spawn_count;
@@ -1939,7 +1966,7 @@ void main_pregame_render(
 	static struct render_window window;
 
 	collision_log_continue_period(TRUE);
-	sound_render();
+	DC_BENCH_LINE(DC_BENCH_LINE_SOUND, sound_render()); /* port: (the bench's sound line) */
 	{
 		real_point3d position = { 0.0f, 0.0f, 0.0f };
 		real_vector3d forward = { 0.0f, 0.0f, 1.0f };
@@ -2425,6 +2452,37 @@ static boolean main_framerate_throttle_enabled(
 	return rasterizer_globals.framerate_throttle;
 }
 
+#ifdef HALO_DC_TEST_FIGHT
+/* port: PROBE (build.py --test-fight, phase N40; phase FL, 2026-11-26): the
+fight's frame, pinned so that the game plays the same frame for frame
+whatever the frame's length (Flycast's frames vary run to run). Phase N40
+pinned two ticks a frame, the most a local game's frame takes (the ceiling
+above), which a 4-view frame on the console always takes; a game at the 1-
+and 2-view fight targets runs fewer (37 ms: 1.11 ticks a frame at one view,
+40 ms: 1.2 at two: the project plan section 4), so phase FL pins the frame at the
+target's length by view count (the time left over from a frame's ticks
+carries to the next, game_time_update: 1.2 is a tick or two, five frames in
+a pattern): 3 and 4 views 50 ms, 1.5 ticks. A frame grows with its ticks, so
+a fight pinned at the target's rate reads at or under the target exactly when
+the game would truly run at it. --test-fight-two-ticks: two at
+every view count (phase N40's); --test-fight-one-tick (phase N56): one */
+static real main_test_fight_seconds_elapsed(
+	void)
+{
+#if defined(HALO_DC_TEST_FIGHT_ONE_TICK)
+	return 0.03333333507180214f;
+#elif defined(HALO_DC_TEST_FIGHT_TWO_TICKS)
+	return 0.06666667014360428f;
+#else
+	extern short players_port_local_player_count(void); /* players.c */
+	short views = players_port_local_player_count();
+
+	/* (0 views: before the game's players, two ticks as before) */
+	return views == 1 ? 0.037f : views == 2 ? 0.040f : views >= 3 ? 0.050f : 0.06666667014360428f;
+#endif
+}
+#endif
+
 /* The native ports draw a frame whenever the display can show one, paced
 by vsync, and frames fall between the 30 Hz ticks
 (port/linux/game/render_interpolation.c): no vertical blank throttle, and
@@ -2461,6 +2519,9 @@ static void main_update_time_unthrottled(
 				seconds_elapsed = CEILING(seconds_elapsed, 0.06666667014360428f);
 		}
 	}
+#ifdef HALO_DC_TEST_FIGHT
+	seconds_elapsed = main_test_fight_seconds_elapsed();
+#endif
 
 	main_globals.frame_start_milliseconds = system_milliseconds();
 	main_globals.seconds_elapsed = seconds_elapsed;
@@ -2661,8 +2722,25 @@ static void main_update_time(
 		if (milliseconds_elapsed < 33)
 		{
 			profile_idle_start();
+#ifdef HALO_DREAMCAST
+			/* port: the throttle's wait is the bench's idle line, not present's (dc_bench.h) */
+			{
+				int dc_idle_saved = dc_bench_line_enter(DC_BENCH_LINE_IDLE);
+
+#ifdef HALO_DC_PACING_HOLD
+				/* (phase N132B: at 1 view the display holds 30 instead, dc_pvr.c) */
+				if (global_frame_rate_throttle && !dc_pvr_pacing_hold)
+					Sleep(33 - milliseconds_elapsed);
+#else
+				if (global_frame_rate_throttle)
+					Sleep(33 - milliseconds_elapsed);
+#endif
+				dc_bench_line_leave(dc_idle_saved);
+			}
+#else
 			if (global_frame_rate_throttle)
 				Sleep(33 - milliseconds_elapsed);
+#endif
 			profile_idle_end();
 		}
 		else
@@ -2703,6 +2781,9 @@ static void main_update_time(
 				seconds_elapsed = CEILING(seconds_elapsed, 0.06666667014360428f);
 		}
 	}
+#ifdef HALO_DC_TEST_FIGHT
+	seconds_elapsed = main_test_fight_seconds_elapsed();
+#endif
 
 	main_globals.frame_start_milliseconds = end_milliseconds;
 	main_globals.rasterizer_target_index = target_index;
@@ -2727,6 +2808,9 @@ void main_rasterizer_throttle(
 	boolean did_throttle;
 	boolean synchronized;
 	char const *description;
+#ifdef HALO_DREAMCAST
+	int dc_idle_saved = 0;
+#endif
 
 	entry_index = rasterizer_globals.frame_and_vertical_blank_index;
 	did_throttle = FALSE;
@@ -2736,11 +2820,21 @@ void main_rasterizer_throttle(
 	{
 		target_index = main_globals.rasterizer_target_index;
 		target_index--;
+#ifdef HALO_DC_PACING_HOLD
+		/* port: (phase N132B, N132's NT with its hold) at 1 view no wait for the vertical blank index before present:
+		the frame's lists go to the TA at once, and the display's hold (dc_pvr.c) keeps the game at 30 */
+		if (!dc_pvr_pacing_hold && (__int64)rasterizer_globals.frame_and_vertical_blank_index < target_index)
+#else
 		if ((__int64)rasterizer_globals.frame_and_vertical_blank_index < target_index)
+#endif
 		{
 			start_milliseconds = system_milliseconds();
 			did_throttle = TRUE;
 			profile_idle_start();
+#ifdef HALO_DREAMCAST
+			/* port: the vertical blank wait is the bench's idle line, not present's (dc_bench.h) */
+			dc_idle_saved = dc_bench_line_enter(DC_BENCH_LINE_IDLE);
+#endif
 			while ((__int64)rasterizer_globals.frame_and_vertical_blank_index < target_index)
 			{
 				/* port: a sleep between looks, not only while a map
@@ -2758,6 +2852,9 @@ void main_rasterizer_throttle(
 					break;
 				}
 			}
+#ifdef HALO_DREAMCAST
+			dc_bench_line_leave(dc_idle_saved);
+#endif
 			profile_idle_end();
 		}
 	}
@@ -2831,7 +2928,21 @@ static void main_setup_connection(
 		options.difficulty = global_difficulty_level;
 		game_precache_new_map(options.map_name, TRUE);
 		game_dispose_from_old_map();
+#ifdef HALO_DC_PLAYTEST
+		/* port: build.py --playtest: the map started at boot (init.txt's
+		map_name) as a slayer game, with a target player
+		(dreamcast/src/dc_game_test.c) */
+		{
+			extern void halo_dc_playtest_before_map(void);
+			extern void halo_dc_playtest_after_map(void);
+
+			halo_dc_playtest_before_map();
+			main_new_map(&options);
+			halo_dc_playtest_after_map();
+		}
+#else
 		main_new_map(&options);
+#endif
 	}
 
 	return;
@@ -3110,6 +3221,18 @@ void halt_and_catch_fire(
 	emscripten_cancel_main_loop();
 	abort();
 #endif
+#if defined(HALO_DC_BUG_REPORT)
+	/* port: the bug report's crash screen (phase BR1, dc_bug_report.c): a release stops there; another build logs
+	the report and goes on to the game's own stop; the probe's test returns */
+	{
+		void halo_dc_bug_report_halt(void *caller);
+
+		halo_dc_bug_report_halt(__builtin_return_address(0));
+#if defined(HALO_DC_PROBE_BUG_REPORT)
+		return;
+#endif
+	}
+#endif
 	if (!global_screenshot_count.halt_recursion_lock)
 	{
 		scenario = global_scenario_try_and_get();
@@ -3263,7 +3386,7 @@ static void main_game_render(
 
 	lock_global_random_seed();
 	collision_log_continue_period(TRUE);
-	sound_render();
+	DC_BENCH_LINE(DC_BENCH_LINE_SOUND, sound_render()); /* port: (the bench's sound line) */
 	force_single_screen = game_engine_force_single_screen();
 	last_local_player_index = NONE;
 
@@ -3558,7 +3681,8 @@ static boolean main_loop_iteration(
 			}
 			profile_scope_exit(main_network_start_frame_section)
 
-			profile_scope(main_update_time_section, main_update_time();)
+			/* port: (the bench's present line: the throttle's sleep is in it) */
+			profile_scope(main_update_time_section, DC_BENCH_LINE(DC_BENCH_LINE_PRESENT, main_update_time());)
 			profile_scope_enter(main_ui_update_section)
 			process_ui_widgets();
 			bink_playback_update();
@@ -3625,24 +3749,27 @@ static boolean main_loop_iteration(
 				if (render_frame && !debug_no_drawing)
 				{
 					profile_render_start();
+					/* port: (the bench's preparation line, less the draw lines in it) */
+					DC_BENCH_LINE(DC_BENCH_LINE_PREP,
 					render_interpolation_frame_begin();
 					main_game_render((double)main_globals.seconds_elapsed);
-					render_interpolation_frame_end();
+					render_interpolation_frame_end());
 					profile_render_end();
 				}
 			}
 			else
 			{
 				profile_render_start();
-				main_pregame_render();
+				DC_BENCH_LINE(DC_BENCH_LINE_PREP, main_pregame_render()); /* port: (the bench's lines) */
 				profile_render_end();
 			}
 
-			profile_scope(main_throttle_section, main_rasterizer_throttle();)
+			/* port: (the bench's present line) */
+			profile_scope(main_throttle_section, DC_BENCH_LINE(DC_BENCH_LINE_PRESENT, main_rasterizer_throttle());)
 
 			if (render_frame && !debug_no_drawing)
 			{
-				profile_scope(main_present_section, main_present_frame();)
+				profile_scope(main_present_section, DC_BENCH_LINE(DC_BENCH_LINE_PRESENT, main_present_frame());)
 			}
 		}
 

@@ -662,6 +662,31 @@ boolean local_player_exists(
 	return result;
 }
 
+/* port: as local_player_exists, but not once the player has quit out of the game (a player who left from the pause
+screen keeps its datum, and its viewport: ui_widget.c's ui_check_for_pause_game gave it the pause screen again, cut
+off in the vacated view) */
+boolean local_player_in_game(
+	long local_player_index)
+{
+	boolean result = FALSE;
+	struct player_datum *player;
+	struct data_iterator iterator;
+
+	data_iterator_new(
+		&iterator,
+		player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		if (player->local_player_index == local_player_index)
+		{
+			result = !player->quit_out_of_game;
+			break;
+		}
+	}
+
+	return result;
+}
+
 long find_unused_local_player_index(
 	void)
 {
@@ -1272,6 +1297,28 @@ long player_new(
 	return player_index;
 }
 
+/* port: whether a player's unit stands at a starting location (within a
+world unit): the alone-on-a-multiplayer-map fallback below gives a player
+another one. Split screen's players were started at one location, stacked
+above it (the 4-player bench's two players 40-70 m up) */
+static boolean starting_location_taken(
+	struct player_starting_location const *location)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = data_iterator_next(&iterator)) != NULL)
+	{
+		if (player->unit_index != NONE &&
+			distance_squared3d(&object_get(player->unit_index)->object.position, &location->position) < 1.0f)
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 long find_best_starting_location_index(
 	long player_index)
 {
@@ -1284,6 +1331,17 @@ long find_best_starting_location_index(
 	real starting_location_rating;
 	real best_starting_location_rating;
 
+#ifdef HALO_DC_TEST_SPAWN_SEED
+	/* port: (bench only, build.py --test-spawn-seed N; never a play disc's) the global random seed set, before each
+	pick, from N, the player and the game time alone. The pick's draws (the location ratings' real_random_range, below)
+	read that seed, which every earlier draw of the game moves: scenery_new's animation permutation
+	(animation_choose_random_permutation_internal, the tree's sway) and the updates after it. A map with a different
+	object or animation set, or a binary with different timing, so put the players at other places, and a scene's
+	views and readings were of other rooms (Beaver Creek 4p CTF, 2026-11-21: 3,499 and 6,653 triangles at 4 views from
+	one switch). With the seed fixed the same picks fall whatever the map's bytes. */
+	*get_global_random_seed_address() = (unsigned long)(HALO_DC_TEST_SPAWN_SEED) +
+		(unsigned long)player_index * 0x9E3779B1UL + (unsigned long)game_time_get() * 0x85EBCA6BUL;
+#endif
 	scenario = global_scenario_get();
 	starting_location_count = scenario->players.count;
 	if (ai_debug.selected_squad_index != NONE)
@@ -1322,8 +1380,19 @@ long find_best_starting_location_index(
 	(outside the map, with no pause menu) */
 	if (best_starting_location_index == NONE && !game_engine_running() && starting_location_count > 0)
 	{
-		best_starting_location_index = (short)PIN(
+		short first = (short)PIN(
 			(short)(real_random_range(0.0f, 1.0f) * starting_location_count), 0, starting_location_count - 1);
+		short step;
+
+		/* port: and not one another player stands at (starting_location_taken):
+		the next free one, or the drawn one if none is */
+		for (step = 0; step < starting_location_count; step++)
+		{
+			if (!starting_location_taken(player_get_starting_location((short)((first + step) % starting_location_count))))
+				break;
+		}
+		best_starting_location_index = (short)((first + (step < starting_location_count ? step : 0)) %
+			starting_location_count);
 	}
 
 	return best_starting_location_index;
@@ -1354,6 +1423,33 @@ static void players_coop_color_unit(
 	}
 }
 
+#ifdef HALO_DC_PROBE_N150
+/* port: PROBE (phase N150): player_spawn's time and calls, inclusive (dc_bench.c's hitch, slot 20) */
+unsigned long long halo_dc_probe_part_begin(int slot);
+void halo_dc_probe_part_end(int slot, unsigned long long start);
+static void player_spawn_untimed(long player_index);
+static void player_spawn(long player_index)
+{
+	unsigned long long probe_t = halo_dc_probe_part_begin(20);
+
+	player_spawn_untimed(player_index);
+	halo_dc_probe_part_end(20, probe_t);
+}
+#define player_spawn player_spawn_untimed
+#endif
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+/* port: PROBE (phase N166, dc_bench.h's kinds): player_spawn's time charged to its purpose, inclusive */
+#include "dc_bench.h"
+static void player_spawn_n166(long player_index);
+static void player_spawn(long player_index)
+{
+	int n166_kind = dc_kind_enter(DC_KIND_P_RESPAWN);
+
+	player_spawn_n166(player_index);
+	dc_kind_leave(n166_kind);
+}
+#define player_spawn player_spawn_n166
+#endif
 static void player_spawn(
 	long player_index)
 {
@@ -1527,6 +1623,12 @@ static void player_spawn(
 
 	return;
 }
+#if defined(HALO_DC_PROBE_N166) && defined(HALO_DC_PROBE_KINDS)
+#undef player_spawn
+#endif
+#ifdef HALO_DC_PROBE_N150
+#undef player_spawn
+#endif
 
 /* the distributed netcode (port/linux/game/network_distributed.c): a
 client's player takes the unit the host spawned it with (the host's object,
@@ -3719,9 +3821,9 @@ boolean unit_should_autopick_weapon(
 	if ((unit_approve_weapon_pickup(unit_index, weapon_index) &&
 		TEST_FLAG(weapon_definition->weapon.flags, _weapon_doesnt_count_toward_maximum_bit)) ||
 		weapon_count == 0 ||
-		/* port: and in multiplayer (campaign's only), a second weapon into
-		the empty slot, readied (unit_add_weapon_to_inventory) */
-		(unit_approve_weapon_pickup(unit_index, weapon_index) &&
+		/* port: the Xbox's code (D1: only the campaign picks up a second weapon by walking over it; an internal note) */
+		(!game_engine_running() &&
+			unit_approve_weapon_pickup(unit_index, weapon_index) &&
 			weapon_count < 2) ||
 		game_engine_force_autopickup(unit_index, weapon_index))
 	{
@@ -3781,7 +3883,8 @@ static boolean player_handle_weapon_swap(
 	switch (player->action_result)
 	{
 	case _player_action_result_swap_for_weapon:
-		if (unit_drop_selected_weapon(player->unit_index) &&
+		/* port: the Xbox's code (D1: a swap drops the weapon in hand; an internal note) */
+		if (unit_drop_current_weapon(player->unit_index, TRUE) &&
 			unit_add_weapon_to_inventory(
 				player->unit_index,
 				player->action_object_index,

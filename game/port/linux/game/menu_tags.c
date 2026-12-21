@@ -42,6 +42,7 @@ pause it as its pause menu does.
 
 #include "halo_menus.h"
 
+#include "halo_parse.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -686,9 +687,11 @@ static boolean parse_color(char const *text, real_argb_color *color)
 static void parse_bounds(char const *text, rectangle2d *bounds, char const *file, long line)
 {
 	long top, left, bottom, right;
-	char extra;
+	char const *at = text;
 
-	if (text && sscanf(text, "%ld %ld %ld %ld %c", &top, &left, &bottom, &right, &extra) == 4)
+	/* port: four numbers and nothing after them (sscanf's "%ld %ld %ld %ld %c" read four, not five: halo_parse.h) */
+	if (text && halo_parse_long(&at, &top) && halo_parse_long(&at, &left) && halo_parse_long(&at, &bottom) &&
+		halo_parse_long(&at, &right) && halo_parse_end(at))
 	{
 		bounds->y0 = (short)top;
 		bounds->x0 = (short)left;

@@ -648,6 +648,9 @@ struct widget_instance;
 #include "interface/hud.h"
 #include "interface/hud_definitions.h"
 #include "interface/hud_draw.h"
+#ifdef HALO_DC_NATIVE_HUD
+void dc_native_hud_flush(void); /* port: (phase VIS; dreamcast/src/dc_native_hud.c) */
+#endif
 #include "bitmaps/bitmap_color_conversion.h"
 #include "interface/interface.h"
 #include "interface/player_ui.h"
@@ -679,14 +682,23 @@ struct widget_instance;
 #include "text/text_group.h"
 #include "text/unicode.h"
 #include "ui_widget.h"
+#if defined(HALO_DC_ONE_PROGRAM)
+#include "dc_one_program.h" /* port: the one program's modes, entered from the menus (phase OP2) */
+#endif
 
 /* ---------- constants */
 
 enum
 {
+#ifdef HALO_DREAMCAST
+	/* port: the Xbox's 16 KB on the Dreamcast, which shows ui.map's Xbox
+	screens, not the PC version's (256 KB of its heap) */
+	WIDGET_MEMORY_POOL_SIZE = 0x4000,
+#else
 	/* port: 16 KB on the Xbox; the PC version's screens (port/assets/menus)
 	have many more widgets */
 	WIDGET_MEMORY_POOL_SIZE = 0x40000,
+#endif
 	MAXIMUM_WIDGET_MEMORY_POOL_BLOCKS = 4096
 };
 
@@ -1488,12 +1500,2575 @@ static wchar_t const *ui_widget_port_error_pending_text = NULL;
 static wchar_t const *ui_widget_port_error_text = NULL;
 static struct widget_instance *ui_widget_port_error_text_box = NULL;
 
+/* port: the Dreamcast discs' menus leave out what the disc does not play. The network disc (the LAN menus task,
+an internal note) leaves out the campaign, co-op, split screen and the game demos; every other
+Dreamcast build that is not the campaign disc (the split-screen multiplayer disc and the playtest programs, PLAY,
+an internal note) leaves out the campaign, co-op and the game demos: the campaign is
+not on the disc, and choosing it halts the console ("Out of memory") */
+#if defined(HALO_DC_NETWORK_MP) || (defined(HALO_DREAMCAST) && !defined(HALO_DC_DISC_CAMPAIGN))
+#define HALO_DC_UI_HIDE_ITEMS 1
+#endif
+
+#if defined(HALO_DC_NETWORK_MP)
+/* port: joining a game by its host's address on the network disc (the LAN
+menus task, an internal note): X on the System Link Games
+screen opens the virtual keyboard on the address, and the address it is
+closed with goes to network.broadcast (dc_kos_net.c), so the next search
+reaches that host and its game is listed with the games found. Its screens
+show this machine's own address, for a host to tell a friend */
+void dc_kos_net_join_address(char *text, int size);
+int dc_kos_net_set_join_address(const char *text);
+void dc_kos_net_own_address(char *text, int size);
+extern wchar_t const *virtual_keyboard_port_caption;
+
+static wchar_t ui_widget_port_join_address[16];
+static boolean ui_widget_port_join_pending = FALSE;
+#endif
+
 static struct ui_widget_bss_prefix ui_widget_globals_storage;
 
 #define string_data ui_widget_globals_storage.string_data
 #define widget_globals ui_widget_globals_storage.widget_globals
+
+#if defined(HALO_DC_UI_HIDE_ITEMS) || defined(HALO_DC_CTL_SCREEN) || defined(HALO_DC_BUG_REPORT)
+/* port: whether a screen's tag name ends so (the network disc's menus) */
+static boolean ui_widget_port_screen_is(
+	long tag_index,
+	char const *suffix)
+{
+	char const *name = tag_index != NONE ? tag_get_name(tag_index) : NULL;
+	unsigned long name_length, suffix_length = csstrlen(suffix);
+
+	if (!name)
+		return FALSE;
+	name_length = csstrlen(name);
+	return name_length >= suffix_length && !csstrcmp(name + name_length - suffix_length, suffix);
+}
+#endif
+
+#if defined(HALO_DC_BUG_REPORT)
+/* port: "Press X to report issue" on a multiplayer pause screen (phase BR2, an internal note section 3.2; the
+user, 2026-12-03). No pause list item: a line at the bottom of the pausing player's own view, and X opens a panel in
+that view (dc_bug_report.c: the record of that moment as a code). The other players play on. While the panel is up its
+player's events are taken (B or X closes it), and it closes when the pause screen goes. The card and the text are
+drawn here, in the 2D pass; the code's quad at the frame's end (dc_pvr.c). */
+#include "dc_bug_report.h"
+
+static boolean ui_widget_port_report_screen(
+	struct widget_instance const *widget)
+{
+	return widget && !widget->parent && widget->local_player_index >= 0 &&
+		widget->local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS &&
+		(ui_widget_port_screen_is(widget->definition_tag_index, "pause_game\\1p_pause_game") ||
+		ui_widget_port_screen_is(widget->definition_tag_index, "pause_game\\2p_pause_game") ||
+		ui_widget_port_screen_is(widget->definition_tag_index, "pause_game\\4p_pause_game"));
+}
+
+/* X on the pause screen opens the panel; with it open the player's events are taken, B and X close it. TRUE when the
+event was taken */
+static boolean ui_widget_port_report_event(
+	struct widget_instance const *widget,
+	struct event_record const *event)
+{
+	short view;
+
+	if (!ui_widget_port_report_screen(widget))
+		return FALSE;
+	view = widget->local_player_index;
+	if (halo_dc_bug_report_panel_state(view))
+	{
+		if (event->type == _event_type_button && event->data.button.value == 1 &&
+			(event->data.button.index == _gamepad_analog_button_b || event->data.button.index == _gamepad_analog_button_x))
+		{
+			halo_dc_bug_report_panel_close(view);
+		}
+		return TRUE;
+	}
+	if (event->type == _event_type_button && event->data.button.value == 1 &&
+		event->data.button.index == _gamepad_analog_button_x)
+		return halo_dc_bug_report_panel_open(view) != 0;
+	return FALSE;
+}
+
+/* each update: a panel whose pause screen has gone (Start, the map's end) closes */
+static void ui_widget_port_report_update(
+	void)
+{
+	short view;
+
+	for (view = 0; view < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; view++)
+	{
+		if (halo_dc_bug_report_panel_state(view) && !ui_widget_port_report_screen(widget_globals.active_widgets[view]))
+			halo_dc_bug_report_panel_close(view);
+	}
+}
+
+/* the pause screen's line, or the panel's card and text; window is the view's rectangle on the screen, bounds the same
+with its corner at 0 */
+static void ui_widget_port_report_draw(
+	struct widget_instance const *widget,
+	rectangle2d const *window,
+	rectangle2d const *bounds)
+{
+	real_argb_color line_color = { 1.0f, 1.0f, 1.0f, 1.0f };
+	real_argb_color card_color = { 1.0f, 0.0f, 0.0f, 0.0f };
+	rectangle2d rect;
+	short view, state, width = (short)(bounds->x1 - bounds->x0);
+	long font_index;
+
+	if (!ui_widget_port_report_screen(widget))
+		return;
+	view = widget->local_player_index;
+	halo_dc_bug_report_panel_place(view, window->x0, window->y0, window->x1, window->y1);
+	font_index = tag_loaded(FONT_GROUP_TAG, width >= 480 ? "ui\\large_ui" : "ui\\small_ui");
+	if (font_index == NONE)
+		return;
+	state = (short)halo_dc_bug_report_panel_state(view);
+	if (!state)
+	{
+		rect.x0 = (short)(bounds->x0 + 12);
+		rect.x1 = (short)(bounds->x1 - 6);
+		rect.y1 = (short)(bounds->y1 - 6);
+		rect.y0 = (short)(rect.y1 - (width >= 480 ? 28 : 16));
+		draw_string_set_draw_mode(font_index, NONE, 0, 0, &line_color);
+		draw_string_and_hack_in_icons(&rect, NULL, NULL, 0, L"Press %x-button to report issue", FALSE);
+		return;
+	}
+	/* the card: white, the code's quiet zone with the texture's, and dark text left of the code */
+	rect = *bounds;
+	draw_quad(&rect, 0xffffffff);
+	rect.x0 = (short)(bounds->x0 + 10);
+	rect.y0 = (short)(bounds->y0 + 10);
+	rect.x1 = (short)(bounds->x1 - halo_dc_bug_report_panel_code_width(view) - 10);
+	rect.y1 = (short)(bounds->y1 - 10);
+	draw_string_set_draw_mode(font_index, NONE, 0, 0, &card_color);
+	draw_string_and_hack_in_icons(
+		&rect, NULL, NULL, 0,
+		state == 1 ?
+			/* (the text does not wrap: a view under 480 wide, beside its code, has its lines broken by hand) */
+			(width >= 480 ? L"Scan with a phone to report an issue.\r\n\r\nPress %b-button to go back." :
+			L"Scan with a\r\nphone to\r\nreport an\r\nissue.\r\n\r\nPress %b-button\r\nto go back.") :
+			(width >= 480 ? L"No room to show the code.\r\n\r\nPress %b-button to go back." :
+			L"No room to\r\nshow the code.\r\n\r\nPress %b-button\r\nto go back."),
+		FALSE);
+}
+#endif
+
+#if defined(HALO_DC_CTL_SCREEN)
+/* port: the profile's Controller Setup screen per pad (phase CTL, an internal note; the user,
+2026-12-18). Its thumbstick and button settings are the Xbox pad's layouts, which only a controller with two sticks has
+(dc_xbox_input.c gives it the Xbox's layout button for button; player_ui.c gives any other pad the standard table
+whatever the profile holds). So the screen has two views of its picture, Y between them, and opens on the one of the
+pad whose button opened it (the last button event's controller; the keyboard and mouse are port A's):
+- the Xbox pad's: the game's screen as it is, the rows editable, ACCEPT saving the profile's two choices;
+- the standard Dreamcast pad's: the port's own layout (converter's --ctl-pad-frames: records 9 and 10 of config_controller,
+  drawn in place of the Xbox's frames), both rows fixed at DEFAULT (no arrows, left and right do nothing: the spinners
+  hold 0 while it is up), and ACCEPT writing nothing (the profile's choices are put back first).
+A map without the two records (a ui.map from before the switch) shows the Xbox's picture in both views and offers no Y. */
+#define CTL_SCREEN "controller_edit\\controller_options_screen"
+#define CTL_PICTURE "ui\\shell\\main_menu\\settings_select\\player_setup\\player_profile_edit\\controller_edit\\config_controller"
+#define CTL_FRAME_MOVE 9
+#define CTL_FRAME_BUTTONS 10
+#define CTL_THUMBSTICK_FRAMES 4
+#define CTL_SETTLE_FRAMES 3
+
+static struct
+{
+	short last_controller;		/* the controller of the last button event, whatever the screen */
+	short frames_seen;			/* the frames this screen has been the top widget */
+	boolean ready;				/* the view chosen (the spinners hold the profile's choices by then) */
+	boolean dc;					/* the standard Dreamcast pad's view */
+	boolean has_frames;			/* the map has records 9 and 10 */
+	short saved[2];				/* the spinners' choices while the standard view holds them at 0 */
+} ui_ctl_state;
+
+extern int halo_dc_controller_two_stick(short controller_index); /* dc_xbox_input.c */
+extern void halo_dc_input_log(const char *format, ...); /* dc_maple.c: --log-input and the scripts' log */
+
+static struct bitmap_data *ui_ctl_picture(void)
+{
+	long tag_index = tag_loaded(BITMAP_GROUP_TAG, CTL_PICTURE);
+
+	return tag_index != NONE ? bitmap_group_get_bitmap_from_sequence(tag_index, 0, 0) : NULL;
+}
+
+/* the converted frame INDEX of the picture's tag, or NULL */
+static struct bitmap_data *ui_ctl_frame(
+	struct bitmap_data const *picture,
+	long index)
+{
+	extern struct bitmap_data *texture_cache_port_converted_extra(struct bitmap_data const *bitmap, long bitmap_index);
+
+	return picture ? texture_cache_port_converted_extra(picture, index) : NULL;
+}
+
+/* the screen's two spinners (thumbstick, button), the first spinner of each of its column list's two items */
+static boolean ui_ctl_spinners(
+	struct widget_instance *widget,
+	struct widget_instance *spinners[2])
+{
+	struct widget_instance *child, *item, *spinner;
+	short row;
+
+	if (widget->type == _ui_widget_type_column_list)
+	{
+		for (row = 0, item = widget->child; row < 2; row++, item = item ? item->next : NULL)
+		{
+			for (spinner = item ? item->child : NULL; spinner && spinner->type != _ui_widget_type_spinner_list;
+				spinner = spinner->next)
+				;
+			if (!spinner)
+				return FALSE;
+			spinners[row] = spinner;
+		}
+		return TRUE;
+	}
+	for (child = widget->child; child; child = child->next)
+	{
+		if (ui_ctl_spinners(child, spinners))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* the standard view's rows: CTL_ROWS_TAKE the spinners' choices (the profile's) and hold them at 0 (DEFAULT),
+CTL_ROWS_HOLD at 0 again (what moved them since), or put the choices back (CTL_ROWS_PUT_BACK when the view goes, logged;
+CTL_ROWS_RESTORE before an ACCEPT's event, not) */
+enum { CTL_ROWS_TAKE, CTL_ROWS_HOLD, CTL_ROWS_PUT_BACK, CTL_ROWS_RESTORE };
+
+static void ui_ctl_rows(
+	struct widget_instance *widget,
+	short mode)
+{
+	struct widget_instance *spinners[2];
+	short row;
+
+	if (!ui_ctl_spinners(widget, spinners))
+		return;
+	for (row = 0; row < 2; row++)
+	{
+		if (mode == CTL_ROWS_PUT_BACK || mode == CTL_ROWS_RESTORE)
+		{
+			spinners[row]->parameters.list.selected_index = ui_ctl_state.saved[row];
+		}
+		else
+		{
+			if (mode == CTL_ROWS_TAKE)
+				ui_ctl_state.saved[row] = spinners[row]->parameters.list.selected_index;
+			else if (spinners[row]->parameters.list.selected_index != 0)
+				halo_dc_input_log("input: ctl row %d moved to %d in the standard view: held at 0", (int)row,
+					(int)spinners[row]->parameters.list.selected_index);
+			spinners[row]->parameters.list.selected_index = 0;
+		}
+	}
+	if (mode == CTL_ROWS_TAKE || mode == CTL_ROWS_PUT_BACK)
+		halo_dc_input_log("input: ctl rows %s: thumbstick %d button %d", mode == CTL_ROWS_TAKE ? "taken" : "put back",
+			(int)ui_ctl_state.saved[0], (int)ui_ctl_state.saved[1]);
+}
+
+/* each frame, first: the screen up for a few frames has its spinners set from the profile; the view is chosen then */
+static void ui_widget_port_ctl_update(
+	struct widget_instance *widget)
+{
+	if (!ui_widget_port_screen_is(widget->definition_tag_index, CTL_SCREEN))
+	{
+		ui_ctl_state.frames_seen = 0;
+		ui_ctl_state.ready = FALSE;
+		ui_ctl_state.dc = FALSE;
+		return;
+	}
+	if (ui_ctl_state.ready || ++ui_ctl_state.frames_seen < CTL_SETTLE_FRAMES)
+		return;
+	{
+		struct bitmap_data *picture = ui_ctl_picture();
+
+		ui_ctl_state.has_frames = ui_ctl_frame(picture, CTL_FRAME_MOVE) && ui_ctl_frame(picture, CTL_FRAME_BUTTONS);
+	}
+	ui_ctl_state.saved[0] = ui_ctl_state.saved[1] = 0;
+	ui_ctl_state.dc = !halo_dc_controller_two_stick(ui_ctl_state.last_controller);
+	ui_ctl_state.ready = TRUE;
+	halo_dc_input_log("input: ctl view: %s (controller %d, frames %d)", ui_ctl_state.dc ? "standard pad's" : "Xbox pad's",
+		(int)ui_ctl_state.last_controller, (int)ui_ctl_state.has_frames);
+	if (ui_ctl_state.dc)
+		ui_ctl_rows(widget, CTL_ROWS_TAKE);
+}
+
+/* after the frame's events: the standard view's rows are still at 0, whatever moved them (the stick's left and right) */
+static void ui_widget_port_ctl_enforce(
+	struct widget_instance *widget)
+{
+	if (ui_ctl_state.ready && ui_ctl_state.dc && ui_widget_port_screen_is(widget->definition_tag_index, CTL_SCREEN))
+		ui_ctl_rows(widget, CTL_ROWS_HOLD);
+}
+
+/* an event: Y between the views, ACCEPT in the standard view with the profile's choices back; TRUE when it was Y's or
+the D-pad's left and right in the standard view */
+static boolean ui_widget_port_ctl_event(
+	struct widget_instance *widget,
+	struct event_record const *event)
+{
+	short button;
+
+	if (event->type == _event_type_button)
+		ui_ctl_state.last_controller = event->controller_index;
+	if (!ui_ctl_state.ready || event->type != _event_type_button ||
+		!ui_widget_port_screen_is(widget->definition_tag_index, CTL_SCREEN))
+		return FALSE;
+	button = event->data.button.index;
+	if (button == _gamepad_analog_button_y)
+	{
+		if (event->data.button.value == 1 && ui_ctl_state.has_frames)
+		{
+			ui_ctl_state.dc = !ui_ctl_state.dc;
+			halo_dc_input_log("input: ctl Y: %s view", ui_ctl_state.dc ? "standard pad's" : "Xbox pad's");
+			ui_ctl_rows(widget, ui_ctl_state.dc ? CTL_ROWS_TAKE : CTL_ROWS_PUT_BACK);
+		}
+		return ui_ctl_state.has_frames;
+	}
+	if (ui_ctl_state.dc && (button == _widget_event_dpad_left || button == _widget_event_dpad_right))
+		return TRUE;
+	if (button == _gamepad_analog_button_a || button == _gamepad_binary_button_start)
+	{
+		struct widget_instance *spinners[2];
+
+		/* (ACCEPT in the standard view writes nothing: the profile's choices are put back first) */
+		if (ui_ctl_state.dc)
+			ui_ctl_rows(widget, CTL_ROWS_RESTORE);
+		if (event->data.button.value == 1 && ui_ctl_spinners(widget, spinners))
+			halo_dc_input_log("input: ctl accept (%s view): thumbstick %d button %d",
+				ui_ctl_state.dc ? "standard pad's" : "Xbox pad's", (int)spinners[0]->parameters.list.selected_index,
+				(int)spinners[1]->parameters.list.selected_index);
+	}
+	return FALSE;
+}
+
+/* the standard view's frame in the Xbox pad's place: the picture's tag's record 9 (the thumbstick row's frames 0-3) or
+10 (the button row's); NULL elsewhere */
+static struct bitmap_data *ui_widget_port_ctl_picture(
+	struct bitmap_data const *bitmap,
+	long frame_index)
+{
+	struct bitmap_data *picture;
+
+	if (!ui_ctl_state.ready || !ui_ctl_state.dc || !ui_ctl_state.has_frames || !bitmap || bitmap->tag_index == NONE)
+		return NULL;
+	picture = ui_ctl_picture();
+	if (!picture || picture->tag_index != bitmap->tag_index)
+		return NULL;
+	return ui_ctl_frame(picture, frame_index < CTL_THUMBSTICK_FRAMES ? CTL_FRAME_MOVE : CTL_FRAME_BUTTONS);
+}
+
+/* a spinner of the standard view draws no arrows: its rows are fixed */
+static boolean ui_widget_port_ctl_fixed(
+	struct widget_instance const *widget)
+{
+	if (!ui_ctl_state.ready || !ui_ctl_state.dc)
+		return FALSE;
+	while (widget->parent)
+		widget = widget->parent;
+	return ui_widget_port_screen_is(widget->definition_tag_index, CTL_SCREEN);
+}
+
+/* the bar's prompt: Y and the other view's name, left of B's, as the Dreamcast Live lobby draws its Y */
+static void ui_widget_port_ctl_prompt(
+	struct widget_instance const *widget,
+	rectangle2d const *screen)
+{
+	real_argb_color prompt_color = { 1.0f, 0.16f, 0.59f, 1.0f };
+	long y_tag, font_index;
+	struct bitmap_data *y_button;
+	rectangle2d rect, texels, text;
+	short x;
+
+	if (!ui_ctl_state.ready || !ui_ctl_state.has_frames ||
+		!ui_widget_port_screen_is(widget->definition_tag_index, CTL_SCREEN))
+		return;
+	y_tag = tag_loaded(BITMAP_GROUP_TAG, "ui\\shell\\bitmaps\\y_butn");
+	font_index = tag_loaded(FONT_GROUP_TAG, "ui\\large_ui");
+	y_button = y_tag != NONE ? bitmap_group_get_bitmap_from_sequence(y_tag, 0, 0) : NULL;
+	if (!y_button || font_index == NONE)
+		return;
+	x = (short)(screen->x0 + (ui_ctl_state.dc ? 186 : 130));
+	rect.x0 = x;
+	rect.x1 = (short)(x + 20);
+	rect.y0 = (short)(screen->y0 + 414);
+	rect.y1 = (short)(rect.y0 + 25);
+	texels.x0 = 0;
+	texels.y0 = 0;
+	texels.x1 = 20;
+	texels.y1 = 25;
+	draw_bitmap_in_rect(y_button, &rect, &texels, NULL, 0xFFFFFFFF, NULL, FALSE);
+	draw_string_set_draw_mode(font_index, NONE, 0, 0, &prompt_color);
+	text.x0 = (short)(x + 22);
+	text.x1 = (short)(x + 260);
+	text.y0 = (short)(screen->y0 + 414);
+	text.y1 = (short)(text.y0 + 26);
+	rasterizer_draw_unicode_string(&text, NULL, NULL, 0, ui_ctl_state.dc ? L"=XBOX PAD" : L"=DREAMCAST PAD");
+}
+#endif
+
+#if defined(HALO_DC_NETWORK_MP)
+/* port: X on the System Link Games screen opens the address's keyboard (the
+address typed last in it); TRUE when the event was that */
+static boolean ui_widget_port_join_event(
+	struct widget_instance *widget,
+	struct event_record const *event)
+{
+	char text[16];
+	short index;
+
+	if (event->type != _event_type_button || event->data.button.value != 1 ||
+		event->data.button.index != _gamepad_analog_button_x ||
+#if defined(HALO_DC_ONE_PROGRAM) /* port: (join by IP is System Link's: Dreamcast Live has no X, phase OP2) */
+		halo_dc_net_mode != HALO_DC_MODE_SYSTEM_LINK ||
+#endif
+		!ui_widget_port_screen_is(widget->definition_tag_index, "server_list\\server_list_screen"))
+	{
+		return FALSE;
+	}
+	dc_kos_net_join_address(text, sizeof(text));
+	for (index = 0; text[index] && index < (short)NUMBEROF(ui_widget_port_join_address) - 1; index++)
+		ui_widget_port_join_address[index] = (wchar_t)text[index];
+	ui_widget_port_join_address[index] = L'\0';
+	virtual_keyboard_port_caption = L"Join by IP: the host's address, as 192.168.1.20";
+	if (virtual_keyboard_launch(ui_widget_port_join_address, sizeof(ui_widget_port_join_address), 8))
+		ui_widget_port_join_pending = TRUE;
+	else
+		virtual_keyboard_port_caption = NULL;
+
+	return TRUE;
+}
+
+/* port: once the address's keyboard has closed, the address it was closed
+with (its digits and dots) taken, or the player told it is none */
+static void ui_widget_port_join_update(
+	void)
+{
+	char text[16];
+	short index, length = 0;
+
+	if (!ui_widget_port_join_pending || virtual_keyboard_active())
+		return;
+	ui_widget_port_join_pending = FALSE;
+	virtual_keyboard_port_caption = NULL;
+	if (!virtual_keyboard_last_exit_saved_text())
+		return;
+	for (index = 0; ui_widget_port_join_address[index] && length < (short)sizeof(text) - 1; index++)
+	{
+		wchar_t character = ui_widget_port_join_address[index];
+
+		if ((character >= L'0' && character <= L'9') || character == L'.')
+			text[length++] = (char)character;
+	}
+	text[length] = '\0';
+	if (!dc_kos_net_set_join_address(text))
+	{
+		display_error_text_deferred(
+			L"That is not an IP address. Type the host's four numbers with dots between them, as 192.168.1.20.",
+			NONE);
+	}
+
+	return;
+}
+
+#if defined(HALO_DC_ONE_PROGRAM)
+/* port: Dreamcast Live's games list (phase LUI, an internal note; the user, 2026-11-30: "Stay
+native, polish"). The list is System Link Games' own screen in Dreamcast Live's mode; what it adds is drawn in the
+Xbox's widgets, fonts and colours:
+- the title, DREAMCAST LIVE, in the Xbox's header lettering: its letters cut from ui.map's own header pictures
+  (SYSTEM LINK GAMES, CHOOSE DIFFICULTY, LOAD LEVEL, MULTIPLAYER) and set side by side where System Link Games'
+  picture is drawn (no new picture on the disc);
+- the games as a table (the user's layout C and its changes, 2026-11-30): game type, map, players and ping in the
+  small font, across the room the description pane leaves: the pane narrowed at the screen's right, the map's picture
+  and its lines (Host first) in the small font, the game type's large picture left out;
+- the counts online and the status on two lines where System Link has its X and "This console:" lines;
+- the message where "Looking for games..." is, for the states with no game listed, the error box (the Xbox's
+  ATTENTION) when the server is lost or a join fails, and back to the list after a failed join;
+- Quick Join on X (System Link's join by IP): the open game with the most players that has room for this console's
+  players, ties by ping; a join that fails tries the next once. */
+#define LIVE_HEADER "server_list\\header_found_games"
+#define LIVE_LIST "connected\\server_list\\server_list"
+#define LIVE_LIST_ITEMS_PARENT "server_list\\server_list"
+#define LIVE_EXTENDED_DESCRIPTION "server_list\\server_list_extended_desc"
+#define LIVE_MESSAGE "server_list\\looking_for_servers_text"
+#define LIVE_SCREEN "server_list\\server_list_screen"
+#define LIVE_SCREEN_FULL "ui\\shell\\main_menu\\multiplayer_type_select\\connected\\server_list\\server_list_screen"
+#define LIVE_MULTIPLAYER_FULL "ui\\shell\\main_menu\\multiplayer_type_select\\multiplayer_type_select_screen"
+#define LIVE_LOBBY "pregame\\connected_pregame_screen"
+#define LIVE_LOBBY_FULL "ui\\shell\\main_menu\\multiplayer_type_select\\connected\\pregame\\connected_pregame_screen"
+/* the narrowed pane (its right edge the pane's own, 590), and the table's right edge left of it */
+#define LIVE_PANE_WIDTH 190
+#define LIVE_TABLE_RIGHT 392
+/* the list items' left edge (their bounds' x0, 2 left of System Link's: the rows' text at the title-safe line), and
+the right edge of a row's bar across the table: its rounded ends' ink starts 5 texels in, so its box runs from 51 (5
+before the text) to 380 (5 past the ping, 375), 20 short of the pane's frame (400) */
+#define LIVE_ITEM_X0 46
+#define LIVE_BAR_RIGHT 385
+
+extern long config_integer(char const *name); /* port/linux/src/port_config.c */
+/* (ui_widget_game_data_input_functions.c: the list's games, this frame) */
+extern long ui_widget_port_live_count(void);
+extern void *ui_widget_port_live_game(long row);
+extern long ui_widget_port_live_quick_pick(short local_players, unsigned long excluded);
+extern unsigned long ui_widget_port_live_row_address(long row);
+/* (ui_widget_event_handler_functions.c: a found game joined as the list's A joins it) */
+extern boolean ui_widget_port_join(struct widget_instance *widget, void *advertised_game, char const *lobby_name,
+	boolean *widget_deleted);
+
+static struct
+{
+	/* the list screen's widget, and when it was first seen welcomed (ms; 0 not yet) */
+	struct widget_instance *screen;
+	unsigned long connected_at;
+	/* the server was answering on this visit (its loss is told once) */
+	boolean was_connected;
+#if defined(HALO_DC_SERIAL_PPP)
+	/* (task SPP) the serial port's silence told on this visit */
+	boolean serial_told;
+#endif
+	/* when Quick Join last found no open game (the message says so for a while) */
+	unsigned long no_open_at;
+	/* a game joined from the list, not yet played: a failure brings the player back to the list; the local players
+	who had joined, given back to the list */
+	boolean in_lobby;
+	boolean joins[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
+	/* the join was Quick Join's, and the stand-in it tried: a failure tries the next once (quick_retry, back on the
+	list), then says so */
+	boolean quick;
+	boolean quick_retried;
+	boolean quick_retry;
+	unsigned long quick_address;
+} ui_port_live;
+
+static boolean ui_port_live_on(
+	void)
+{
+	return halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE;
+}
+
+/* this console's players in the coming game (the profiles chosen before the list): 1 to 4 */
+static short ui_port_live_local_players(
+	void)
+{
+	short index, count = 0;
+
+	for (index = 0; index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; index++)
+	{
+		if (player_ui_local_player_wants_to_play_multiplayer(index))
+			count++;
+	}
+	return count ? count : 1;
+}
+
+/* ---------- the title */
+
+/* DREAMCAST LIVE from the headers' letters: each letter's ink in its picture (texels, found by the green channel's
+ink over 120 in each column of the Xbox's pictures), set 2 texels apart, a word space 16 */
+enum { LIVE_TITLE_GAMES, LIVE_TITLE_DIFFICULTY, LIVE_TITLE_LEVEL, LIVE_TITLE_MULTIPLAYER, NUMBER_OF_LIVE_TITLE_PICTURES };
+
+static char const *const ui_port_live_title_pictures[NUMBER_OF_LIVE_TITLE_PICTURES] =
+{
+	"ui\\shell\\main_menu\\multiplayer_type_select\\connected\\server_list\\header_found_games",
+	"ui\\shell\\main_menu\\difficulty_select\\header_choose_difficulty",
+	"ui\\shell\\main_menu\\solo_level_select\\header_load_level",
+	"ui\\shell\\main_menu\\multiplayer_type_select\\header_multiplayer",
+};
+
+/* (each letter's glow margins: up to 1 texel on its left and 2 on its right, but no more than half the gap to its
+neighbour in its picture, so that no sliver of the neighbour comes along: T's right had brought E's edge) */
+static struct
+{
+	char picture;
+	char left, right;
+	short x0, x1;
+} const ui_port_live_title_letters[] =
+{
+	{ LIVE_TITLE_DIFFICULTY, 1, 1, 174, 193 },	/* D (DIFFICULTY) */
+	{ LIVE_TITLE_MULTIPLAYER, 1, 2, 227, 246 },	/* R (MULTIPLAYER) */
+	{ LIVE_TITLE_GAMES, 0, 1, 113, 130 },		/* E (SYSTEM) */
+	{ LIVE_TITLE_GAMES, 0, 0, 275, 297 },		/* A (GAMES) */
+	{ LIVE_TITLE_GAMES, 1, 2, 134, 158 },		/* M (SYSTEM) */
+	{ LIVE_TITLE_DIFFICULTY, 1, 1, 30, 48 },	/* C (CHOOSE) */
+	{ LIVE_TITLE_GAMES, 0, 0, 275, 297 },		/* A */
+	{ LIVE_TITLE_GAMES, 1, 0, 30, 50 },		/* S (SYSTEM) */
+	{ LIVE_TITLE_GAMES, 0, 0, 93, 111 },		/* T (SYSTEM) */
+	{ -1, 0, 0, 160, 173 },				/* a word space: SYSTEM LINK GAMES' own, between M and L, its backing */
+	{ LIVE_TITLE_GAMES, 1, 1, 174, 188 },		/* L (LINK) */
+	{ LIVE_TITLE_GAMES, 1, 2, 191, 195 },		/* I (LINK) */
+	{ LIVE_TITLE_LEVEL, 0, 0, 162, 183 },		/* V (LEVEL) */
+	{ LIVE_TITLE_DIFFICULTY, 1, 2, 141, 158 },	/* E (CHOOSE) */
+};
+
+/* a letter-free column of SYSTEM LINK GAMES' backing (its word gap: every column there is the same), stretched over
+any texel the letters' slices leave between them */
+enum { LIVE_TITLE_BACKING_X = 165 };
+
+/* the title's ends: SYSTEM LINK GAMES' own backing before its S (its fade in) and after its last S (its fade out), so
+the title's backing starts and ends as that picture's does */
+enum { LIVE_TITLE_LEFT_X1 = 30, LIVE_TITLE_RIGHT_X0 = 368, LIVE_TITLE_RIGHT_X1 = 430 };
+
+/* draw_bitmap_in_rect's texels from this column of the picture, not its first (the title's letters), and mirrored left
+to right (a row bar's right end: its left end turned round) */
+static short ui_widget_port_texel_x0 = 0;
+static short ui_widget_port_texel_y0 = 0;
+static boolean ui_widget_port_texel_mirror = FALSE;
+
+/* System Link Games' picture, in Dreamcast Live: the title drawn in its place, where it is drawn; TRUE when drawn
+(or, the description pane's frame: drawn narrow) */
+static boolean ui_widget_port_live_title(
+	struct widget_instance *widget,
+	struct bitmap_data *bitmap,
+	rectangle2d const *bounds,
+	rectangle2d *clip,
+	pixel32 color)
+{
+	struct bitmap_data *pictures[NUMBER_OF_LIVE_TITLE_PICTURES];
+	short index, cursor = 30, filled, height = (short)(bounds->y1 - bounds->y0);
+
+	if (!ui_port_live_on())
+		return FALSE;
+	/* (a row's bar, the list item's own picture (a tab: rounded on its left, cut square at texel 232 where the Xbox's
+	runs into the description pane): drawn across the table with a rounded right end too, its left half mirrored, and
+	the one texel column after that half stretched between them, as its top and bottom edges are straight) */
+	if (widget->parent && ui_widget_port_screen_is(widget->parent->definition_tag_index, LIVE_LIST_ITEMS_PARENT))
+	{
+		short end = (short)(bounds->x0 - LIVE_ITEM_X0 + LIVE_BAR_RIGHT), half = (short)(bitmap->width / 2), part;
+
+		for (part = 0; part < 3; part++)
+		{
+			rectangle2d rect = *bounds, texels;
+
+			rect.x0 = (short)(part == 0 ? bounds->x0 : part == 1 ? bounds->x0 + half : end - half);
+			rect.x1 = (short)(part == 0 ? bounds->x0 + half : part == 1 ? end - half : end);
+			texels.x0 = 0;
+			texels.y0 = 0;
+			texels.x1 = (short)(part == 1 ? 1 : half);
+			texels.y1 = height;
+			ui_widget_port_texel_x0 = (short)(part == 1 ? half : 0);
+			ui_widget_port_texel_mirror = part == 2;
+			if (rect.x1 > rect.x0)
+				draw_bitmap_in_rect(bitmap, &rect, &texels, clip, color, NULL, FALSE);
+			ui_widget_port_texel_x0 = 0;
+			ui_widget_port_texel_mirror = FALSE;
+		}
+		return TRUE;
+	}
+	/* (the description pane's frame, narrowed to the map's picture at its right: its left and right 75 texels, the
+	corners whole; the pane's contents are moved and hidden by the list's update, ui_widget_game_data_input_functions.c) */
+	if (ui_widget_port_screen_is(widget->definition_tag_index, LIVE_EXTENDED_DESCRIPTION))
+	{
+		long tag_index = ui_widget_definition_get(widget->definition_tag_index)->background_bitmap.index;
+		struct bitmap_data *frame = tag_index != NONE ? bitmap_group_get_bitmap_from_sequence(tag_index, 0, 0) : NULL;
+		short side;
+
+		if (!frame)
+			return TRUE;
+		for (side = 0; side < 2; side++)
+		{
+			rectangle2d rect = *bounds, texels;
+
+			rect.x0 = (short)(bounds->x1 - LIVE_PANE_WIDTH + side * (LIVE_PANE_WIDTH / 2));
+			rect.x1 = (short)(rect.x0 + LIVE_PANE_WIDTH / 2);
+			texels.x0 = 0;
+			texels.y0 = 0;
+			texels.x1 = (short)(rect.x1 - rect.x0);
+			texels.y1 = height;
+			ui_widget_port_texel_x0 = side ? (short)(bounds->x1 - bounds->x0 - LIVE_PANE_WIDTH / 2) : 0;
+			draw_bitmap_in_rect(frame, &rect, &texels, clip, color, NULL, FALSE);
+			ui_widget_port_texel_x0 = 0;
+		}
+		return TRUE;
+	}
+	if (!ui_widget_port_screen_is(widget->definition_tag_index, LIVE_HEADER))
+		return FALSE;
+	/* (the converter's title, composed offline from the same pictures as one header picture: SYSTEM LINK GAMES' header
+	tag's bitmap 1 (its --live-header, convert_map/live_header.py), drawn whole where the map has it; the slices below
+	where not) */
+	{
+		extern struct bitmap_data *texture_cache_port_converted_extra(struct bitmap_data const *bitmap, long bitmap_index);
+		struct bitmap_data *whole = texture_cache_port_converted_extra(bitmap, 1);
+
+		if (whole)
+		{
+			rectangle2d texels;
+
+			texels.x0 = 0;
+			texels.y0 = 0;
+			texels.x1 = (short)(bounds->x1 - bounds->x0);
+			texels.y1 = height;
+			draw_bitmap_in_rect(whole, bounds, &texels, clip, color, NULL, FALSE);
+			return TRUE;
+		}
+	}
+	for (index = 0; index < NUMBER_OF_LIVE_TITLE_PICTURES; index++)
+	{
+		long tag_index = tag_loaded(BITMAP_GROUP_TAG, ui_port_live_title_pictures[index]);
+
+		pictures[index] = tag_index != NONE ? bitmap_group_get_bitmap_from_sequence(tag_index, 0, 0) : NULL;
+		if (!pictures[index])
+			return FALSE;
+	}
+	/* (the left end, the letters, the right end: each a slice of a picture, [x0, x1) of its texels, set at the cursor;
+	a column the slices leave between them filled with the backing's own) */
+	for (index = -1, filled = 0; index <= (short)NUMBEROF(ui_port_live_title_letters); index++)
+	{
+		short picture, x0, x1, left, right, part;
+		rectangle2d rect, texels;
+
+		if (index < 0 || index == (short)NUMBEROF(ui_port_live_title_letters))
+		{
+			picture = LIVE_TITLE_GAMES;
+			x0 = index < 0 ? 0 : LIVE_TITLE_RIGHT_X0;
+			x1 = index < 0 ? LIVE_TITLE_LEFT_X1 : LIVE_TITLE_RIGHT_X1;
+			left = right = 0;
+			if (index < 0)
+				cursor = 0;
+		}
+		else
+		{
+			picture = ui_port_live_title_letters[index].picture;
+			x0 = ui_port_live_title_letters[index].x0;
+			x1 = ui_port_live_title_letters[index].x1;
+			/* (none past the first's left and the last's right, where the ends are; a letter's x1 is its last ink
+			column, the slice's end one past it) */
+			left = index == 0 ? 0 : ui_port_live_title_letters[index].left;
+			right = (short)(1 + (index == (short)NUMBEROF(ui_port_live_title_letters) - 1 ? 0 :
+				ui_port_live_title_letters[index].right));
+		}
+		if (picture < 0)
+		{
+			/* (the space's backing: SYSTEM LINK GAMES' word gap, then the cursor on to the next letter, 16 past the
+			last one's ink) */
+			picture = LIVE_TITLE_GAMES;
+			left = right = 0;
+		}
+		for (part = 0; part < 2; part++)
+		{
+			rect.x0 = (short)(bounds->x0 + (part ? cursor - left : filled));
+			rect.x1 = (short)(bounds->x0 + (part ? cursor + (x1 - x0) + right : cursor - left));
+			if (rect.x1 <= rect.x0)
+				continue;
+			rect.y0 = bounds->y0;
+			rect.y1 = bounds->y1;
+			texels.x0 = 0;
+			texels.y0 = 0;
+			texels.x1 = (short)(part ? rect.x1 - rect.x0 : 1);
+			texels.y1 = height;
+			ui_widget_port_texel_x0 = (short)(part ? x0 - left : LIVE_TITLE_BACKING_X);
+			draw_bitmap_in_rect(pictures[part ? picture : LIVE_TITLE_GAMES], &rect, &texels, clip, color, NULL, FALSE);
+			ui_widget_port_texel_x0 = 0;
+		}
+		filled = (short)(cursor + (x1 - x0) + right);
+		if (index >= 0 && index < (short)NUMBEROF(ui_port_live_title_letters) &&
+			ui_port_live_title_letters[index].picture < 0)
+		{
+			cursor = (short)(cursor + 16 - 2);
+		}
+		else
+		{
+			/* (2 past a letter's last ink column to the next one's first; the right end one past the last letter's) */
+			cursor = (short)(cursor + (x1 - x0) + (index >= 0 && index < (short)NUMBEROF(ui_port_live_title_letters) - 1 ?
+				2 : 1));
+		}
+	}
+
+	return TRUE;
+}
+
+/* ---------- the table */
+
+/* TEXT in the font set, in the column X0 to X1 at Y0 (JUSTIFICATION 0 left, 1 right, 2 centred), cut to the column */
+static void ui_port_live_cell(
+	short x0,
+	short x1,
+	short y0,
+	short justification,
+	long font_index,
+	real_argb_color const *color,
+	wchar_t const *text)
+{
+	wchar_t cut[64];
+	rectangle2d bounds, measure, ink, cursor;
+	short length;
+
+	for (length = 0; length < (short)NUMBEROF(cut) - 1 && text[length]; length++)
+		cut[length] = text[length];
+	cut[length] = 0;
+	draw_string_set_draw_mode(font_index, NONE, 0, 0, color);
+	measure.x0 = x0;
+	measure.x1 = (short)(x0 + 600);
+	measure.y0 = y0;
+	measure.y1 = (short)(y0 + 30);
+	for (;;)
+	{
+		draw_unicode_string_compute_bounds(&measure, cut, &ink, &cursor);
+		if (ink.x1 - ink.x0 <= x1 - x0 || length <= 1)
+			break;
+		cut[--length] = 0;
+	}
+	bounds.x0 = x0;
+	bounds.x1 = x1;
+	bounds.y0 = y0;
+	bounds.y1 = (short)(y0 + 30);
+	draw_string_set_draw_mode(font_index, NONE, justification, 0, color);
+	rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, cut);
+}
+
+/* the width of TEXT's ink in the font set (as ui_port_live_cell measures it) */
+static short ui_port_live_ink_width(
+	long font_index,
+	real_argb_color const *color,
+	wchar_t const *text)
+{
+	rectangle2d measure, ink, cursor;
+
+	draw_string_set_draw_mode(font_index, NONE, 0, 0, color);
+	measure.x0 = 0;
+	measure.x1 = 600;
+	measure.y0 = 0;
+	measure.y1 = 30;
+	draw_unicode_string_compute_bounds(&measure, text, &ink, &cursor);
+
+	return (short)(ink.x1 - ink.x0);
+}
+
+/* the table's columns (x), in the small font: game type, map, players, ping (the user, 2026-11-30). The small font's
+widest of each (its advances): Capture the Flag 111, Boarding Action 109, 16/16 36 (its heading PLAYERS 64, in a cell
+of its own), 120 24 (PING 33) */
+enum
+{
+	/* (from the leftmost text of System Link's list, 56 ("Looking for games..."), the title-safe line; 10 px between
+	columns at their longest: Capture the Flag 56-167, Boarding Action 177-286, 16/16 296-332, the headings PLAYERS
+	268-332 and PING 342-375, 120 351-375) */
+	LIVE_TYPE_X0 = 56, LIVE_TYPE_X1 = 168,
+	LIVE_MAP_X0 = 177, LIVE_MAP_X1 = 287,
+	/* (players and ping right-aligned, each under its heading's right end: the headings are wider than their values,
+	and right-aligned they keep apart) */
+	LIVE_PLAYERS_X0 = 290, LIVE_PLAYERS_X1 = 332,
+	LIVE_PLAYERS_HEADING_X0 = 262,
+	LIVE_PING_X0 = 342, LIVE_PING_X1 = 375,
+	LIVE_PING_HEADING_X0 = 338,
+};
+
+static wchar_t const *ui_port_live_string(
+	char const *list,
+	short index)
+{
+	long tag_index = tag_loaded(UNICODE_STRING_LIST_TAG, list);
+
+	return tag_index != NONE ? unicode_string_list_get_string(tag_index, index) : L"";
+}
+
+/* a row of the list drawn (WIDGET a list item's text box, BOUNDS where its text went: the item's own text is left
+empty in Dreamcast Live): its columns */
+static void ui_widget_port_live_row_drawn(
+	struct widget_instance *widget,
+	struct ui_widget_definition *definition,
+	rectangle2d const *bounds,
+	boolean focus)
+{
+	/* (the small font, as the pane's: the list's own large font for every row's map and numbers, with the pane, the
+	headings, the lines and the button bar, is more characters than the text's character cache holds (128 x 128
+	texels): it was overwritten while the frame still drew from it, and the PVR draws the frame from the cache as it
+	is at the end, so letters showed wrong) */
+	long font_index = tag_loaded(FONT_GROUP_TAG, "ui\\small_ui");
+	struct ui_widget_port_live_row game;
+	/* (the row's top: the text's bounds less the item's own offset, which the last two items' tags have 5 less of) */
+	short row = 0, top = (short)(bounds->y0 - definition->vertical_offset), y0 = (short)(top + 8);
+	real_argb_color color;
+	wchar_t text[16];
+	struct widget_instance *child;
+
+	if (!ui_port_live_on() || !widget->parent || !widget->visible ||
+		!ui_widget_port_screen_is(widget->parent->definition_tag_index, LIVE_LIST_ITEMS_PARENT))
+	{
+		return;
+	}
+	for (child = widget->parent->child; child && child != widget; child = child->next)
+		row++;
+	if (!child || !ui_widget_port_live_row(row, &game))
+		return;
+	if (focus)
+		color = get_ui_argb_white();
+	else
+		color = definition->text_color;
+	color.alpha *= widget_instance_get_cumulative_alpha_modifier(widget);
+	/* (a game in progress, which the game's list shows after the open ones: dim) */
+	if (!game.open)
+		color.alpha *= 0.5f;
+	ui_port_live_cell(LIVE_TYPE_X0, LIVE_TYPE_X1, y0, 0, font_index, &color,
+		ui_port_live_string("ui\\multiplayer_game_text", game.type_string));
+	ui_port_live_cell(LIVE_MAP_X0, LIVE_MAP_X1, y0, 0, font_index, &color,
+		ui_port_live_string("ui\\shell\\main_menu\\mp_map_list", game.map_string));
+	usnprintf(text, NUMBEROF(text), L"%d/%d", game.players, game.maximum);
+	ui_port_live_cell(LIVE_PLAYERS_X0, LIVE_PLAYERS_X1, y0, 1, font_index, &color, text);
+	if (game.ping >= 0)
+		usnprintf(text, NUMBEROF(text), L"%d", game.ping);
+	else
+		ustrncpy(text, L"-", NUMBEROF(text));
+	ui_port_live_cell(LIVE_PING_X0, LIVE_PING_X1, y0, 1, font_index, &color, text);
+}
+
+/* the table's headings over its columns, in the description's label colour, between the title's line (70) and the
+first row's bar (88: the rows are 10 lower than System Link's for them) */
+static void ui_port_live_headings(
+	rectangle2d const *screen)
+{
+	real_argb_color color = { 1.0f, 0.16f, 0.59f, 1.0f };
+	long font_index = tag_loaded(FONT_GROUP_TAG, "ui\\small_ui");
+	short y0 = (short)(screen->y0 + 70), x = screen->x0;
+
+	if (!ui_widget_port_live_count())
+		return;
+	ui_port_live_cell((short)(x + LIVE_TYPE_X0), (short)(x + LIVE_TYPE_X1), y0, 0, font_index, &color, L"GAME TYPE");
+	ui_port_live_cell((short)(x + LIVE_MAP_X0), (short)(x + LIVE_MAP_X1), y0, 0, font_index, &color, L"MAP");
+	ui_port_live_cell((short)(x + LIVE_PLAYERS_HEADING_X0), (short)(x + LIVE_PLAYERS_X1), y0, 1, font_index, &color,
+		L"PLAYERS");
+	ui_port_live_cell((short)(x + LIVE_PING_HEADING_X0), (short)(x + LIVE_PING_X1), y0, 1, font_index, &color, L"PING");
+}
+
+/* the pane's lines for the focused game, under its picture in the small font: "Label: value" on one line when it
+fits, else the value on the next; the labels in the pane's label colour */
+static struct widget_instance *ui_port_live_find(struct widget_instance *widget, char const *name);
+
+/* a game's lines in X0 to X1 from Y (STATUS: the status line's value, NULL for none; PLAYERS: the players line, the
+list's; the lobby's network bar has them: the user, 2026-12-01) */
+static void ui_port_live_pane_lines(
+	struct ui_widget_port_live_row const *row,
+	short x0,
+	short x1,
+	short y,
+	wchar_t const *status,
+	boolean players)
+{
+	real_argb_color label_color = { 1.0f, 0.16f, 0.59f, 1.0f };
+	real_argb_color value_color = { 1.0f, 1.0f, 1.0f, 1.0f };
+	long font_index = tag_loaded(FONT_GROUP_TAG, "ui\\small_ui");
+	struct ui_widget_port_live_row game = *row;
+	short index;
+	wchar_t number[24];
+	wchar_t const *lines[7][2];
+
+	usnprintf(number, NUMBEROF(number), L"%d", game.players);
+	/* (the labels short (the user, 2026-11-30): Dreamcast Live's pane only; System Link's is the game's own) */
+	lines[0][0] = L"Host:";
+	lines[0][1] = game.host;
+	lines[1][0] = L"Status:";
+	lines[1][1] = status;
+	lines[2][0] = L"Map:";
+	lines[2][1] = ui_port_live_string("ui\\shell\\main_menu\\mp_map_list", game.map_string);
+	lines[3][0] = L"Rules:";
+	lines[3][1] = ui_port_live_string("ui\\multiplayer_game_text", game.type_string);
+	lines[4][0] = L"Mode:";
+	lines[4][1] = ui_port_live_string("ui\\multiplayer_game_text", game.mode_string);
+	lines[5][0] = L"Players:";
+	lines[5][1] = number;
+	lines[6][0] = L"Score:";
+	lines[6][1] = NULL;
+	for (index = 0; index < 7; index++)
+	{
+		wchar_t value[48];
+		rectangle2d measure, ink, cursor;
+		short label_width, value_width;
+
+		if ((index == 1 && !status) || (index == 5 && !players))
+			continue;
+		if (index == 6)
+		{
+			usnprintf(value, NUMBEROF(value), L"%d %s", game.score_limit,
+				ui_port_live_string("ui\\multiplayer_game_text", game.score_string));
+		}
+		else
+		{
+			ustrncpy(value, lines[index][1], NUMBEROF(value) - 1);
+			value[NUMBEROF(value) - 1] = 0;
+		}
+		draw_string_set_draw_mode(font_index, NONE, 0, 0, &label_color);
+		measure.x0 = x0;
+		measure.x1 = (short)(x0 + 600);
+		measure.y0 = y;
+		measure.y1 = (short)(y + 20);
+		draw_unicode_string_compute_bounds(&measure, lines[index][0], &ink, &cursor);
+		label_width = (short)(ink.x1 - ink.x0 + 4);
+		draw_unicode_string_compute_bounds(&measure, value, &ink, &cursor);
+		value_width = (short)(ink.x1 - ink.x0);
+		ui_port_live_cell(x0, x1, y, 0, font_index, &label_color, lines[index][0]);
+		if (label_width + value_width > x1 - x0)
+		{
+			y = (short)(y + 14);
+			ui_port_live_cell((short)(x0 + 6), x1, y, 0, font_index, &value_color, value);
+		}
+		else
+		{
+			ui_port_live_cell((short)(x0 + label_width), x1, y, 0, font_index, &value_color, value);
+		}
+		y = (short)(y + 16);
+	}
+}
+
+/* the pane's lines for the focused game, under its picture (the frame's line is at 584: the text ends 4 inside it. The
+pane is as wide as its longest fixed line, "Status: Game In Progress", 171 px) */
+static void ui_port_live_pane(
+	struct widget_instance *screen_widget,
+	rectangle2d const *screen)
+{
+	struct widget_instance *list = ui_port_live_find(screen_widget, LIVE_LIST_ITEMS_PARENT);
+	struct ui_widget_port_live_row game;
+
+	if (!list || list->parameters.list.selected_index < 0 ||
+		!ui_widget_port_live_row(list->parameters.list.selected_index, &game))
+	{
+		return;
+	}
+	/* (the user, 2026-11-30: an open game "In Lobby", not the game's "Accepting Players"; Dreamcast Live's pane only) */
+	ui_port_live_pane_lines(&game, (short)(screen->x0 + 590 - LIVE_PANE_WIDTH + 6), (short)(screen->x0 + 580),
+		(short)(screen->y0 + 216), game.open ? (game.in_progress ? L"In Progress" : L"In Lobby") :
+		ui_port_live_string("ui\\multiplayer_game_text", game.status_string), TRUE);
+}
+
+/* ---------- the lines and the message */
+
+/* the gap between the counts and the update notice beside them (phase UPN) */
+#define LIVE_NOTICE_GAP 14
+
+/* the counts and status lines (System Link's X and "This console:" lines' place), and X's prompt in the button bar */
+static void ui_port_live_lines(
+	struct widget_instance *widget,
+	rectangle2d const *screen)
+{
+	real_argb_color color = { 1.0f, 0.75f, 0.85f, 1.0f };
+	real_argb_color prompt_color = { 1.0f, 0.16f, 0.59f, 1.0f };
+	long small_font = tag_loaded(FONT_GROUP_TAG, "ui\\small_ui");
+	short x0 = (short)(screen->x0 + 56);
+	short x1 = (short)(screen->x0 + LIVE_TABLE_RIGHT);
+	short state = (short)halo_dc_live_state(), newer = (short)halo_dc_live_newer_games();
+	int players, consoles, games;
+	char status[64];
+	wchar_t line[64];
+	rectangle2d bounds, ink, cursor;
+	/* (phase UPN: the lobby says this build is older than the latest release) */
+	boolean update = halo_dc_live_update_available();
+	wchar_t const *notice = L"Update on KLANG!";
+	short notice_width = update ? ui_port_live_ink_width(small_font, &color, notice) : 0;
+	short counts_width = 0;
+
+	ui_port_live_headings(screen);
+	ui_port_live_pane(widget, screen);
+	/* (under the list's last row (374): the status, then a newer build's games, else the counts online) */
+	line[0] = 0;
+	if (newer > 0)
+	{
+		usnprintf(line, NUMBEROF(line), L"Update your build to see %d more online game%s", newer,
+			newer == 1 ? L"" : L"s");
+		draw_string_set_draw_mode(small_font, NONE, 0, 0, &color);
+		bounds.x0 = x0;
+		bounds.x1 = (short)(x0 + 600);
+		bounds.y0 = (short)(screen->y0 + 389);
+		bounds.y1 = (short)(bounds.y0 + 20);
+		draw_unicode_string_compute_bounds(&bounds, line, &ink, &cursor);
+		/* (with the update notice beside it too ("Update on KLANG!", 122 wide: this line is 296 to 315), the line is
+		"Update to see 3 more games", 180 to 199 for up to 99; longer than that, the notice is not beside it) */
+		if (update && ink.x1 - ink.x0 > x1 - x0 - LIVE_NOTICE_GAP - notice_width)
+			usnprintf(line, NUMBEROF(line), L"Update to see %d more game%s", newer, newer == 1 ? L"" : L"s");
+		else if (ink.x1 - ink.x0 > x1 - x0)
+			usnprintf(line, NUMBEROF(line), L"Update your build: %d more game%s", newer, newer == 1 ? L"" : L"s");
+	}
+	else if (state == HALO_DC_LIVE_CONNECTED && halo_dc_live_counts(&players, &consoles, &games))
+	{
+		usnprintf(line, NUMBEROF(line), L"%d player%s online, %d game%s", players, players == 1 ? L"" : L"s", games,
+			games == 1 ? L"" : L"s");
+	}
+	if (line[0])
+	{
+		ui_port_live_cell(x0, x1, (short)(screen->y0 + 389), 0, small_font, &color, line);
+		counts_width = ui_port_live_ink_width(small_font, &color, line);
+	}
+	/* (the second: the status) */
+	halo_dc_live_status(status, sizeof(status));
+	{
+		short index;
+
+		for (index = 0; index < (short)NUMBEROF(line) - 1 && status[index]; index++)
+			line[index] = (wchar_t)(unsigned char)status[index];
+		line[index] = 0;
+	}
+	ui_port_live_cell(x0, x1, (short)(screen->y0 + 375), 0, small_font, &color, line);
+	/* (phase UPN, the user, 2026-12-18 ("shortened is fine"): the lobby says this build is older than the latest
+	release: "Update on KLANG!" in KLANG!'s orange (#E8481C), in the same small font, right beside the counts. If the
+	counts' line is too long for it before the pane (the table's edge), at the status's end, on the row above) */
+	if (update)
+	{
+		real_argb_color orange = { 1.0f, 0.91f, 0.28f, 0.11f };
+		short start = (short)(x0 + counts_width + LIVE_NOTICE_GAP), row = (short)(screen->y0 + 389);
+
+		if (!counts_width)
+			start = x0;
+		else if (start + notice_width > x1)
+		{
+			start = (short)(x0 + ui_port_live_ink_width(small_font, &color, line) + LIVE_NOTICE_GAP);
+			row = (short)(screen->y0 + 375);
+		}
+		ui_port_live_cell(start, x1, row, 0, small_font, &orange, notice);
+	}
+	/* (X's prompt, left of Y's in the button bar, as Y's is drawn: the game's own X button (ui\\shell\\main_menu\\x_butn,
+	the Select Teams screen's, 20 x 25 like Y's at 180, 414), then its text in Y's text's font and colour) */
+	{
+		long tag_index = tag_loaded(BITMAP_GROUP_TAG, "ui\\shell\\bitmaps\\x_butn");
+		struct bitmap_data *button = tag_index != NONE ? bitmap_group_get_bitmap_from_sequence(tag_index, 0, 0) : NULL;
+		rectangle2d texels;
+
+		texels.x0 = 0;
+		texels.y0 = 0;
+		texels.x1 = 20;
+		texels.y1 = 25;
+		bounds.x0 = (short)(screen->x0 + 24);
+		bounds.x1 = (short)(bounds.x0 + 20);
+		bounds.y0 = (short)(screen->y0 + 414);
+		bounds.y1 = (short)(bounds.y0 + 25);
+		if (button)
+			draw_bitmap_in_rect(button, &bounds, &texels, NULL, 0xFFFFFFFF, NULL, FALSE);
+	}
+	bounds.x0 = (short)(screen->x0 + 44);
+	bounds.x1 = (short)(screen->x0 + 176);
+	bounds.y0 = (short)(screen->y0 + 413);
+	bounds.y1 = (short)(bounds.y0 + 26);
+	draw_string_set_draw_mode(tag_loaded(FONT_GROUP_TAG, "ui\\large_ui"), NONE, 0, 0, &prompt_color);
+	rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, L"= QUICK JOIN");
+}
+
+/* the message where "Looking for games..." is, with no game listed, by the tunnel's state (NULL: the game's own) */
+static wchar_t const *ui_port_live_message(
+	void)
+{
+	unsigned long now = system_milliseconds();
+
+	switch (halo_dc_live_state())
+	{
+	case HALO_DC_LIVE_TOO_OLD:
+		return L"This build is too old\r\nfor online play:\r\nupdate it.";
+	case HALO_DC_LIVE_REFUSED:
+		return L"The Dreamcast Live\r\nserver refused this\r\nconsole.";
+	case HALO_DC_LIVE_NO_SERVER:
+		return L"This disc has no\r\nDreamcast Live server.";
+	case HALO_DC_LIVE_NO_ADAPTER:
+		return L"No network adapter.";
+#if defined(HALO_DC_SERIAL_PPP)
+	case HALO_DC_LIVE_NO_SERIAL:
+		return L"No answer on the\r\nserial port (PPP).";
+#endif
+	case HALO_DC_LIVE_NO_ANSWER:
+		return L"No answer from the\r\nDreamcast Live server.\r\n\r\nStill trying...";
+	case HALO_DC_LIVE_CONNECTED:
+		if (ui_widget_port_live_count())
+			return NULL;
+		if (ui_port_live.no_open_at && now - ui_port_live.no_open_at < 6000)
+			return L"No open games.\r\n\r\nPress %y-button to host one.";
+		/* (no game after the first searches' answers: 2 s a search) */
+		if (ui_port_live.connected_at && now - ui_port_live.connected_at >= 4500)
+			return L"No games online.\r\n\r\nPress %y-button to host one.";
+		return NULL;
+	default:
+		return L"Connecting to\r\nDreamcast Live...";
+	}
+}
+
+/* ---------- the lobby (item 6: the user, 2026-11-30, "Feels weird re using the system link console join screen") */
+
+/* the game's own message under the title (pregame\choose_teams_text, multiplayer_game_directions) that the lobby keeps
+in its bar (the user, 2026-12-01): "You must form 2 teams", waiting for another console or player. Its "Choose teams
+using D-pad" is the left frame's own line instead; the game hides it in the countdown (a test build's stand-in one
+too) */
+#define LIVE_TEAMS_READY_STRING 26 /* (_multiplayer_game_text_string_teams_ready) */
+static boolean ui_port_live_lobby_message(
+	struct widget_instance *widget)
+{
+	return widget && widget->visible && widget->type == _ui_widget_type_text_box &&
+		widget->parameters.text_box.string_list_index != LIVE_TEAMS_READY_STRING &&
+		ui_widget_port_live_lobby_test_seconds() < 0;
+}
+
+/* the lobby's own state (phase LUI item 7): the host's moderate mode (X; the user, 2026-12-01), its selected player
+(its place among the other consoles' players, in the frames' order; NONE none) and the kick's confirm box (open, its
+console and the player's name) */
+static struct
+{
+	boolean moderate;
+	short selected;
+	boolean confirm;
+	short confirm_machine;
+	wchar_t confirm_name[16];
+} ui_port_live_lobby_state = { FALSE, NONE, FALSE, NONE, { 0 } };
+
+/* whether this console hosts the lobby, as its buttons go (a test joiner's view is a joiner's) */
+static boolean ui_port_live_lobby_hosting(
+	void)
+{
+	return global_network_game_server_get() != NULL && !ui_widget_port_live_lobby_test_joiner();
+}
+
+/* a lobby widget Dreamcast Live draws in its own way (its update still runs, and the team spinners still take the
+D-pad: only its drawing is left out): the consoles' boxes; the game's message when it is not one the bar keeps, and
+in the moderate mode; in the button bar (mp_button_key) X's DELAY GAME (the user, 2026-12-01: no delay in Live; the
+host's X is MODERATE, ui_port_live_lobby_key), and "=START GAME" for a joiner (its A is READY) and in the moderate
+mode (A kicks): every A is READY now, the host's too (the user, 2026-12-01) */
+static boolean ui_widget_port_live_lobby_hidden(
+	struct widget_instance *widget)
+{
+	long tag = widget->definition_tag_index;
+	boolean key = widget->parent &&
+		ui_widget_port_screen_is(widget->parent->definition_tag_index, "pregame\\mp_button_key");
+
+	return ui_port_live_on() &&
+		(ui_widget_port_screen_is(tag, "pregame\\connected_pregame_list") ||
+		(ui_widget_port_screen_is(tag, "pregame\\choose_teams_text") &&
+		(!ui_port_live_lobby_message(widget) || ui_port_live_lobby_state.moderate)) ||
+		(key && (ui_widget_port_screen_is(tag, "main_menu\\x_butn") ||
+		ui_widget_port_screen_is(tag, "main_menu\\=delay_game") ||
+		ui_widget_port_screen_is(tag, "main_menu\\=start_game"))));
+}
+
+static struct bitmap_data *ui_port_live_bitmap(
+	char const *name,
+	short frame)
+{
+	long tag_index = tag_loaded(BITMAP_GROUP_TAG, name);
+
+	return tag_index != NONE ? bitmap_group_get_bitmap_from_sequence(tag_index, 0, frame) : NULL;
+}
+
+/* BITMAP's design rectangle (its first WIDTH x HEIGHT texels) over RECT: its corners (CORNER texels square) as they
+are, its edges and middle stretched from the texel row and column after the corners */
+static void ui_port_live_sliced(
+	struct bitmap_data *bitmap,
+	short width,
+	short height,
+	short corner,
+	rectangle2d const *rect)
+{
+	short row, column;
+
+	if (!bitmap)
+		return;
+	for (row = 0; row < 3; row++)
+	{
+		for (column = 0; column < 3; column++)
+		{
+			rectangle2d to, texels;
+
+			to.x0 = (short)(column == 0 ? rect->x0 : column == 1 ? rect->x0 + corner : rect->x1 - corner);
+			to.x1 = (short)(column == 0 ? rect->x0 + corner : column == 1 ? rect->x1 - corner : rect->x1);
+			to.y0 = (short)(row == 0 ? rect->y0 : row == 1 ? rect->y0 + corner : rect->y1 - corner);
+			to.y1 = (short)(row == 0 ? rect->y0 + corner : row == 1 ? rect->y1 - corner : rect->y1);
+			if (to.x1 <= to.x0 || to.y1 <= to.y0)
+				continue;
+			texels.x0 = 0;
+			texels.y0 = 0;
+			texels.x1 = (short)(column == 1 ? 1 : corner);
+			texels.y1 = (short)(row == 1 ? 1 : corner);
+			ui_widget_port_texel_x0 = (short)(column == 0 ? 0 : column == 1 ? corner : width - corner);
+			ui_widget_port_texel_y0 = (short)(row == 0 ? 0 : row == 1 ? corner : height - corner);
+			draw_bitmap_in_rect(bitmap, &to, &texels, NULL, 0xFFFFFFFF, NULL, FALSE);
+		}
+	}
+	ui_widget_port_texel_x0 = 0;
+	ui_widget_port_texel_y0 = 0;
+}
+
+/* the list's highlighted row bar (ui\shell\bitmaps\list_item_bkd's second picture: rounded on its left, cut square at
+232) from X0 to X1, Y0 to Y1: its left half, the column after it stretched, the left half mirrored at the right */
+static void ui_port_live_bar(
+	short x0,
+	short x1,
+	short y0,
+	short y1)
+{
+	struct bitmap_data *bar = ui_port_live_bitmap("ui\\shell\\bitmaps\\list_item_bkd", 1);
+	short half = 20, part;
+
+	if (!bar)
+		return;
+	for (part = 0; part < 3; part++)
+	{
+		rectangle2d rect, texels;
+
+		rect.x0 = (short)(part == 0 ? x0 : part == 1 ? x0 + half : x1 - half);
+		rect.x1 = (short)(part == 0 ? x0 + half : part == 1 ? x1 - half : x1);
+		rect.y0 = y0;
+		rect.y1 = y1;
+		texels.x0 = 0;
+		texels.y0 = 0;
+		texels.x1 = (short)(part == 1 ? 1 : half);
+		texels.y1 = 32;
+		ui_widget_port_texel_x0 = (short)(part == 1 ? half : 0);
+		ui_widget_port_texel_mirror = part == 2;
+		if (rect.x1 > rect.x0)
+			draw_bitmap_in_rect(bar, &rect, &texels, NULL, 0xFFFFFFFF, NULL, FALSE);
+	}
+	ui_widget_port_texel_x0 = 0;
+	ui_widget_port_texel_mirror = FALSE;
+}
+
+/* the map's picture (ui\shell\bitmaps\mp_map_grafix, a frame a map: 139 x 113) at X0, Y0 */
+static void ui_port_live_map_picture(
+	short map_string,
+	short x0,
+	short y0)
+{
+	struct bitmap_data *picture = ui_port_live_bitmap("ui\\shell\\bitmaps\\mp_map_grafix", map_string);
+	rectangle2d rect, texels;
+
+	if (!picture)
+		return;
+	rect.x0 = x0;
+	rect.x1 = (short)(x0 + 139);
+	rect.y0 = y0;
+	rect.y1 = (short)(y0 + 113);
+	texels.x0 = 0;
+	texels.y0 = 0;
+	texels.x1 = 139;
+	texels.y1 = 113;
+	draw_bitmap_in_rect(picture, &rect, &texels, NULL, 0xFFFFFFFF, NULL, FALSE);
+}
+
+/* the top bar's status (phase LUI item 7; the user, 2026-12-01): the countdown (as Select Teams' own, 0:05), which
+starts by itself once every player is ready, the host's too; else "Waiting for all players to be ready" (no names,
+which could overrun the bar) */
+static void ui_port_live_lobby_status(
+	struct ui_widget_port_live_lobby const *lobby,
+	wchar_t *text,
+	short size)
+{
+	if (lobby->seconds_to_start > 0)
+	{
+		usnprintf(text, size, L"The game starts in %d:%02d", lobby->seconds_to_start / 60,
+			lobby->seconds_to_start % 60);
+	}
+	else if (lobby->seconds_to_start == 0)
+		usnprintf(text, size, L"Starting the game...");
+	else
+		usnprintf(text, size, L"Waiting for all players to be ready");
+}
+
+/* the players in the frames' order (Red's, then Blue's; a free-for-all the game's): their lobby indices in ORDER; how
+many */
+static short ui_port_live_lobby_order(
+	struct ui_widget_port_live_lobby const *lobby,
+	short *order)
+{
+	short team, index, count = 0;
+
+	for (team = 0; team < (lobby->teams ? 2 : 1); team++)
+	{
+		for (index = 0; index < lobby->count; index++)
+		{
+			if (lobby->players[index].team == (lobby->teams ? (team ? _team_blue : _team_red) : NONE))
+				order[count++] = index;
+		}
+	}
+	return count;
+}
+
+/* King of the Hill's crown (ui\hud\bitmaps\combined\hud_waypoints' sprite at texels 37-65 by 36-58: a grey outline
+in an alpha-intensity picture, untinted, as the HUD's waypoint is light) at 16 x 13 in a row's gutter from X, its base
+on the name's (the user, 2026-12-01: left of the name, the row's right side kept for a speaker icon) */
+#define LIVE_CROWN_GUTTER 18
+static void ui_port_live_crown(
+	short x,
+	short y)
+{
+	struct bitmap_data *crown = ui_port_live_bitmap("ui\\hud\\bitmaps\\combined\\hud_waypoints", 0);
+	rectangle2d rect, texels;
+
+	if (!crown)
+		return;
+	rect.x0 = x;
+	rect.x1 = (short)(x + 16);
+	rect.y0 = (short)(y + 1);
+	rect.y1 = (short)(rect.y0 + 13);
+	texels.x0 = 0;
+	texels.y0 = 0;
+	texels.x1 = 29;
+	texels.y1 = 23;
+	ui_widget_port_texel_x0 = 37;
+	ui_widget_port_texel_y0 = 36;
+	draw_bitmap_in_rect(crown, &rect, &texels, NULL, 0xFFFFFFFF, NULL, FALSE);
+	ui_widget_port_texel_x0 = 0;
+	ui_widget_port_texel_y0 = 0;
+}
+
+/* the host's selected player: its lobby index, or NONE (none, or no other console's player) */
+static short ui_port_live_lobby_selected(
+	struct ui_widget_port_live_lobby const *lobby)
+{
+	short order[UI_PORT_LIVE_LOBBY_PLAYERS], count = ui_port_live_lobby_order(lobby, order), index, place = 0;
+
+	if (!lobby->hosting || !ui_port_live_lobby_state.moderate || ui_port_live_lobby_state.selected == NONE)
+		return NONE;
+	for (index = 0; index < count; index++)
+	{
+		if (!lobby->players[order[index]].local && place++ == ui_port_live_lobby_state.selected)
+			return order[index];
+	}
+	return NONE;
+}
+
+/* a team's players (TEAM: _team_red, _team_blue, or NONE for everyone) in X0 to X1 from Y0, a row every STEP, at most
+ROWS: name and READY (phase LUI item 7: "Ready", else "-"), the host console's player 1 with King of the Hill's crown
+in a gutter before its name (the user, 2026-12-01: ui\hud\bitmaps\combined\hud_waypoints' crown, texels 37-65 by
+36-58, at 16 x 13, untinted; every name after the gutter); this console's
+players in the list's text colour, every other player in a darker shade of it (the user, 2026-12-01: "let's invert
+it, lighter default for local players, darker for online players"): LIVE_ONLINE_SHADE percent of it, or
+debug.live_lobby_local_shade's for the sheet's comparison; the host's selected player on the list's row bar */
+#define LIVE_ONLINE_SHADE 70
+static void ui_port_live_lobby_players(
+	struct ui_widget_port_live_lobby const *lobby,
+	short team,
+	short x0,
+	short x1,
+	short y0,
+	short step,
+	short rows)
+{
+	real_argb_color color = { 1.0f, 0.16f, 0.59f, 1.0f };
+	real_argb_color online_color = color;
+	long font_index = tag_loaded(FONT_GROUP_TAG, "ui\\small_ui");
+	long shade = config_integer("debug.live_lobby_local_shade");
+	short index, drawn = 0, selected = ui_port_live_lobby_selected(lobby);
+
+	if (shade <= 0 || shade > 100)
+		shade = LIVE_ONLINE_SHADE;
+	online_color.red = color.red * shade / 100.0f;
+	online_color.green = color.green * shade / 100.0f;
+	online_color.blue = color.blue * shade / 100.0f;
+	for (index = 0; index < lobby->count && drawn < rows; index++)
+	{
+		struct ui_widget_port_live_lobby_player const *player = &lobby->players[index];
+		short y = (short)(y0 + drawn * step);
+		real_argb_color const *row_color = player->local ? &color : &online_color;
+
+		if (player->team != team)
+			continue;
+		/* (the bar's edges at Y and Y + 19, the text's caps at Y + 4 to Y + 13 and its descenders to Y + 16) */
+		if (index == selected)
+			ui_port_live_bar((short)(x0 - 8), (short)(x1 + 6), (short)(y - 1), (short)(y + 20));
+		/* (every name after the crown's gutter, so the names line up; the crown in it on the host's row) */
+		if (player->host)
+			ui_port_live_crown(x0, y);
+		ui_port_live_cell((short)(x0 + LIVE_CROWN_GUTTER), (short)(x1 - 48), y, 0, font_index, row_color, player->name);
+		ui_port_live_cell((short)(x1 - 46), x1, y, 1, font_index, row_color, player->ready ? L"Ready" : L"-");
+		drawn++;
+	}
+}
+
+/* a column's heading: NAME at its left in COLOR, READY at its right */
+static void ui_port_live_lobby_heading(
+	short x0,
+	short x1,
+	short y0,
+	wchar_t const *name,
+	real_argb_color const *color)
+{
+	real_argb_color label_color = { 1.0f, 0.16f, 0.59f, 1.0f };
+	long font_index = tag_loaded(FONT_GROUP_TAG, "ui\\small_ui");
+
+	ui_port_live_cell(x0, x1, y0, 0, font_index, color, name);
+	ui_port_live_cell((short)(x1 - 60), x1, y0, 1, font_index, &label_color, L"READY");
+}
+
+static real_argb_color const ui_port_live_red = { 1.0f, 0.93f, 0.25f, 0.2f };
+static real_argb_color const ui_port_live_blue = { 1.0f, 0.16f, 0.59f, 1.0f };
+
+/* a button's picture (ui\shell\bitmaps\NAME, WIDTH x HEIGHT) at X, Y */
+static void ui_port_live_button(
+	char const *name,
+	short width,
+	short height,
+	short x,
+	short y)
+{
+	struct bitmap_data *button = ui_port_live_bitmap(name, 0);
+	rectangle2d rect, texels;
+
+	if (!button)
+		return;
+	rect.x0 = x;
+	rect.x1 = (short)(x + width);
+	rect.y0 = y;
+	rect.y1 = (short)(y + height);
+	texels.x0 = 0;
+	texels.y0 = 0;
+	texels.x1 = width;
+	texels.y1 = height;
+	draw_bitmap_in_rect(button, &rect, &texels, NULL, 0xFFFFFFFF, NULL, FALSE);
+}
+
+/* a bitmap's whole first picture over RECT */
+static void ui_port_live_picture(
+	char const *name,
+	rectangle2d const *rect)
+{
+	struct bitmap_data *picture = ui_port_live_bitmap(name, 0);
+	rectangle2d texels;
+
+	if (!picture)
+		return;
+	texels.x0 = 0;
+	texels.y0 = 0;
+	texels.x1 = picture->width;
+	texels.y1 = picture->height;
+	draw_bitmap_in_rect(picture, rect, &texels, NULL, 0xFFFFFFFF, NULL, FALSE);
+}
+
+/* the button bar's own prompts (phase LUI item 7; the user, 2026-12-01), as the game draws its own there
+(mp_button_key: the large font, the list's prompt colour, the game's button pictures). X's DELAY GAME is gone in
+Live (ui_widget_port_live_lobby_hidden): the host's X is KICK (its moderate mode), at the bar's far left; a joiner has
+none; Y is CHANGE TEAM in a team game, in X's old place. A's text: a
+player's READY (the host's too: the countdown starts by itself), the host's KICK in the moderate mode */
+static void ui_port_live_lobby_key(
+	struct ui_widget_port_live_lobby const *lobby,
+	rectangle2d const *screen)
+{
+	real_argb_color prompt_color = { 1.0f, 0.16f, 0.59f, 1.0f };
+	short x = screen->x0, y = screen->y0;
+	rectangle2d bounds;
+
+	draw_string_set_draw_mode(tag_loaded(FONT_GROUP_TAG, "ui\\large_ui"), NONE, 0, 0, &prompt_color);
+	bounds.y0 = (short)(y + 414);
+	bounds.y1 = (short)(bounds.y0 + 26);
+	/* (the host's X at the bar's far left, apart, as the list's QUICK JOIN: "Let's move the X prompt for host all the
+	way to the left, and just label it 'Kick'"; Y's CHANGE TEAM in a team game, where the game's X was, left of B) */
+	if (lobby->hosting)
+	{
+		ui_port_live_button("ui\\shell\\bitmaps\\x_butn", 20, 25, (short)(x + 24), (short)(y + 414));
+		bounds.x0 = (short)(x + 46);
+		bounds.x1 = (short)(x + 128);
+		rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, L"=KICK");
+	}
+	if (lobby->teams)
+	{
+		ui_port_live_button("ui\\shell\\bitmaps\\y_butn", 20, 25, (short)(x + 130), (short)(y + 414));
+		bounds.x0 = (short)(x + 152);
+		bounds.x1 = (short)(x + 312);
+		rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, L"=CHANGE TEAM");
+	}
+	bounds.x0 = (short)(x + 440);
+	bounds.x1 = (short)(x + 600);
+	rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0,
+		lobby->hosting && ui_port_live_lobby_state.moderate ? L"=KICK" : L"=READY");
+}
+
+/* TEXT in FONT_INDEX and COLOR from X0, Y down, broken between words to X1, a line every STEP */
+static void ui_port_live_wrapped(
+	short x0,
+	short x1,
+	short y,
+	short step,
+	long font_index,
+	real_argb_color const *color,
+	wchar_t const *text)
+{
+	wchar_t line[64];
+	short length = 0, last_space = NONE;
+
+	draw_string_set_draw_mode(font_index, NONE, 0, 0, color);
+	while (*text)
+	{
+		rectangle2d measure, ink, cursor;
+
+		line[length++] = *text++;
+		line[length] = 0;
+		if (line[length - 1] == L' ')
+			last_space = (short)(length - 1);
+		measure.x0 = x0;
+		measure.x1 = (short)(x0 + 600);
+		measure.y0 = y;
+		measure.y1 = (short)(y + 30);
+		draw_unicode_string_compute_bounds(&measure, line, &ink, &cursor);
+		if ((ink.x1 - ink.x0 > x1 - x0 && last_space != NONE) || length == NUMBEROF(line) - 1)
+		{
+			short rest = (short)(length - last_space - 1), index;
+
+			line[last_space] = 0;
+			ui_port_live_cell(x0, x1, y, 0, font_index, color, line);
+			y = (short)(y + step);
+			for (index = 0; index < rest; index++)
+				line[index] = line[last_space + 1 + index];
+			length = rest;
+			line[length] = 0;
+			last_space = NONE;
+		}
+	}
+	if (length)
+		ui_port_live_cell(x0, x1, y, 0, font_index, color, line);
+}
+
+/* the kick's confirm box (phase LUI item 7) in the game's own confirm box's look (ui\shell\error\confirm_delete_profile:
+the screen greyed, the alert box at 192, 176 (its picture's first 239 x 159 texels), its header and text in the
+ATTENTION box's large font and blue: "Are you sure you want to kick NAME?", B=No and A=Yes in the small buttons at 268
+and 356, 310) */
+static void ui_port_live_lobby_confirm(
+	rectangle2d const *screen)
+{
+	real_argb_color blue = { 1.0f, 0.16f, 0.59f, 1.0f };
+	long small_font = tag_loaded(FONT_GROUP_TAG, "ui\\small_ui");
+	long large_font = tag_loaded(FONT_GROUP_TAG, "ui\\large_ui");
+	struct bitmap_data *alert = ui_port_live_bitmap("ui\\shell\\bitmaps\\alert_bkd", 0);
+	short x = screen->x0, y = screen->y0;
+	wchar_t text[96];
+	rectangle2d rect, texels;
+
+	rect = *screen;
+	ui_port_live_picture("ui\\shell\\bitmaps\\semi_transparent_grey", &rect);
+	rect.x0 = (short)(x + 192);
+	rect.x1 = (short)(rect.x0 + 239);
+	rect.y0 = (short)(y + 176);
+	rect.y1 = (short)(rect.y0 + 159);
+	texels.x0 = 0;
+	texels.y0 = 0;
+	texels.x1 = 239;
+	texels.y1 = 159;
+	if (alert)
+		draw_bitmap_in_rect(alert, &rect, &texels, NULL, 0xFFFFFFFF, NULL, FALSE);
+	ui_port_live_cell((short)(x + 205), (short)(x + 420), (short)(y + 180), 0, large_font, &blue, L"ATTENTION");
+	usnprintf(text, NUMBEROF(text), L"Are you sure you want to kick %s?", ui_port_live_lobby_state.confirm_name);
+	ui_port_live_wrapped((short)(x + 205), (short)(x + 420), (short)(y + 210), 20, large_font, &blue, text);
+	ui_port_live_button("ui\\shell\\bitmaps\\b_butn_sm", 16, 20, (short)(x + 268), (short)(y + 310));
+	ui_port_live_button("ui\\shell\\bitmaps\\a_butn_sm", 16, 20, (short)(x + 356), (short)(y + 310));
+	ui_port_live_cell((short)(x + 284), (short)(x + 352), (short)(y + 311), 0, small_font, &blue, L"=No");
+	ui_port_live_cell((short)(x + 372), (short)(x + 428), (short)(y + 311), 0, small_font, &blue, L"=Yes");
+}
+
+/* the lobby in Dreamcast Live (the user's pick B, 2026-12-01; the network bar, READY and kick, item 7), over the
+screen (its own widgets' drawing left out: ui_widget_port_live_lobby_hidden), in the lobby's own Xbox frames. The
+status in the message bar under the title, unless the game's own message is there (ui_port_live_lobby_message: it
+wins; the countdown hides it); the game at the left in the local console's frame (the map's picture, its lines); the
+teams at the right in two of the console frames, Red over Blue (a free-for-all: one frame the
+column's height), a row a player; under them the network bar, in the top bar's picture: this console's ping to the
+host ("Host" on the host) and the players of the game's room; the button bar's own prompts; the kick's box */
+static void ui_port_live_lobby_draw(
+	struct widget_instance *screen_widget,
+	rectangle2d const *screen)
+{
+	struct ui_widget_port_live_lobby lobby_data, *lobby = &lobby_data;
+	real_argb_color white = { 1.0f, 1.0f, 1.0f, 1.0f };
+	long large_font = tag_loaded(FONT_GROUP_TAG, "ui\\large_ui");
+	short x = screen->x0, y = screen->y0;
+	struct bitmap_data *left = ui_port_live_bitmap(
+		"ui\\shell\\main_menu\\multiplayer_type_select\\connected\\pregame\\pregame_list_field", 0);
+	struct bitmap_data *box = ui_port_live_bitmap(
+		"ui\\shell\\main_menu\\multiplayer_type_select\\connected\\pregame\\pregame_remote_field", 0);
+	wchar_t status[64];
+	rectangle2d rect;
+
+	if (!ui_widget_port_live_lobby(lobby))
+		return;
+	if (lobby->hosting && ui_port_live_lobby_state.moderate)
+		ui_port_live_cell((short)(x + 75), (short)(x + 566), (short)(y + 82), 0, large_font, &white,
+			L"Pick a player to kick");
+	else if (!ui_port_live_lobby_message(ui_port_live_find(screen_widget, "pregame\\choose_teams_text")))
+	{
+		ui_port_live_lobby_status(lobby, status, NUMBEROF(status));
+		ui_port_live_cell((short)(x + 75), (short)(x + 566), (short)(y + 82), 0, large_font, &white, status);
+	}
+	rect.x0 = (short)(x + 64);
+	rect.x1 = (short)(x + 318);
+	rect.y0 = (short)(y + 115);
+	rect.y1 = (short)(y + 363);
+	ui_port_live_sliced(left, 254, 286, 24, &rect);
+	ui_port_live_map_picture(lobby->game.map_string, (short)(x + 121), (short)(y + 124));
+	ui_port_live_pane_lines(&lobby->game, (short)(x + 82), (short)(x + 304), (short)(y + 244), NULL, FALSE);
+	rect.x0 = (short)(x + 323);
+	rect.x1 = (short)(x + 577);
+	if (lobby->teams)
+	{
+		short team;
+
+		for (team = 0; team < 2; team++)
+		{
+			rect.y0 = (short)(y + (team ? 241 : 115));
+			rect.y1 = (short)(rect.y0 + 122);
+			ui_port_live_sliced(box, 254, 92, 14, &rect);
+			ui_port_live_lobby_heading((short)(rect.x0 + 16), (short)(rect.x1 - 16), (short)(rect.y0 + 7),
+				team ? L"BLUE TEAM" : L"RED TEAM", team ? &ui_port_live_blue : &ui_port_live_red);
+			ui_port_live_lobby_players(lobby, team ? _team_blue : _team_red, (short)(rect.x0 + 16),
+				(short)(rect.x1 - 16), (short)(rect.y0 + 26), 19, 5);
+		}
+	}
+	else
+	{
+		rect.y0 = (short)(y + 115);
+		rect.y1 = (short)(y + 363);
+		ui_port_live_sliced(box, 254, 92, 14, &rect);
+		ui_port_live_lobby_heading((short)(rect.x0 + 16), (short)(rect.x1 - 16), (short)(rect.y0 + 7), L"PLAYERS",
+			&ui_port_live_blue);
+		ui_port_live_lobby_players(lobby, NONE, (short)(rect.x0 + 16), (short)(rect.x1 - 16), (short)(rect.y0 + 26),
+			19, 11);
+	}
+	/* (the network bar: the top bar's own picture, pregame_message_field, 512 x 31, under the frames) */
+	{
+		wchar_t line[48];
+
+		rect.x0 = (short)(x + 64);
+		rect.x1 = (short)(rect.x0 + 512);
+		rect.y0 = (short)(y + 368);
+		rect.y1 = (short)(rect.y0 + 31);
+		ui_port_live_picture(
+			"ui\\shell\\main_menu\\multiplayer_type_select\\connected\\pregame\\pregame_message_field", &rect);
+		if (lobby->own_ping == UI_PORT_LIVE_LOBBY_HOST)
+			usnprintf(line, NUMBEROF(line), L"Ping: Host");
+		else if (lobby->own_ping >= 0)
+			usnprintf(line, NUMBEROF(line), L"Ping: %d ms", lobby->own_ping);
+		else
+			usnprintf(line, NUMBEROF(line), L"Ping: -");
+		ui_port_live_cell((short)(x + 75), (short)(x + 300), (short)(y + 372), 0, large_font, &white, line);
+		usnprintf(line, NUMBEROF(line), L"Players: %d/%d", lobby->game.players, lobby->game.maximum);
+		ui_port_live_cell((short)(x + 330), (short)(x + 566), (short)(y + 372), 1, large_font, &white, line);
+	}
+	ui_port_live_lobby_key(lobby, screen);
+	if (ui_port_live_lobby_state.confirm)
+		ui_port_live_lobby_confirm(screen);
+}
+
+/* the lobby's buttons in Dreamcast Live (phase LUI item 7; the user, 2026-12-01: "You can just use X ... It can be
+repurposed to enter moderate mode for host"); TRUE when the event was one of them. X's DELAY GAME is gone: a
+joiner's X does nothing, its A turns its player ready or not (the host's start waits for every player:
+network_game_server_port_all_ready). The host's X enters the moderate mode, while another console's player is in:
+there the D-pad's up and down pick one of them (the host's own players are not picked), A asks "Are you sure you want
+to kick NAME?" (A yes, B no), and B or X again leaves it; the mode takes every button. Outside it the host's A is its
+ready too (no start: the countdown starts by itself once every player is ready). Every player's Y changes its team
+in a team game (the user, 2026-12-01: "Let's add an option for Y 'Change Team' and remove the d-pad team selection");
+the D-pad's left and right and the stick do nothing */
+static boolean ui_widget_port_live_lobby_event(
+	struct widget_instance *widget,
+	struct event_record const *event)
+{
+	struct ui_widget_port_live_lobby lobby;
+	short button = event->data.button.index;
+	short index, others = 0;
+
+	if (!ui_port_live_on() || !ui_widget_port_screen_is(widget->definition_tag_index,
+		"pregame\\connected_pregame_screen") || !ui_widget_port_live_lobby(&lobby))
+	{
+		ui_port_live_lobby_state.confirm = FALSE;
+		ui_port_live_lobby_state.moderate = FALSE;
+		return FALSE;
+	}
+	/* (the team is Y's: the D-pad's left and right, held or not, and the stick no longer reach the hidden team
+	spinners; a held button in the mode or the box is the mode's) */
+	if (event->type == _event_type_left_stick)
+		return TRUE;
+	if (event->type != _event_type_button)
+		return FALSE;
+	if (button == _widget_event_dpad_left || button == _widget_event_dpad_right)
+		return TRUE;
+	if (event->data.button.value != 1)
+		return ui_port_live_lobby_state.confirm || ui_port_live_lobby_state.moderate;
+	if (ui_port_live_lobby_state.confirm)
+	{
+		if (button == _gamepad_analog_button_a)
+		{
+			ui_port_live_lobby_state.confirm = FALSE;
+			ui_port_live_lobby_state.moderate = FALSE;
+			ui_widget_port_live_lobby_kick(ui_port_live_lobby_state.confirm_machine);
+		}
+		else if (button == _gamepad_analog_button_b || button == _widget_event_back_button)
+			ui_port_live_lobby_state.confirm = FALSE;
+		return TRUE;
+	}
+	/* (Y: CHANGE TEAM, outside the mode, for every player of a team game) */
+	if (button == _gamepad_analog_button_y && !ui_port_live_lobby_state.moderate)
+	{
+		ui_widget_port_live_lobby_change_team(event->controller_index);
+		return TRUE;
+	}
+	if (!lobby.hosting)
+	{
+		ui_port_live_lobby_state.moderate = FALSE;
+		if (button == _gamepad_analog_button_a)
+			ui_widget_port_live_lobby_toggle_ready(event->controller_index);
+		return button == _gamepad_analog_button_a || button == _gamepad_analog_button_x;
+	}
+	for (index = 0; index < lobby.count; index++)
+		others += !lobby.players[index].local;
+	if (!ui_port_live_lobby_state.moderate)
+	{
+		/* (the host's A: its own player's ready, as a joiner's; the countdown starts once every player is) */
+		if (button == _gamepad_analog_button_a)
+		{
+			ui_widget_port_live_lobby_toggle_ready(event->controller_index);
+			return TRUE;
+		}
+		if (button != _gamepad_analog_button_x)
+			return FALSE;
+		if (others)
+		{
+			ui_port_live_lobby_state.moderate = TRUE;
+			ui_port_live_lobby_state.selected = 0;
+		}
+		return TRUE;
+	}
+	if (!others || button == _gamepad_analog_button_x || button == _gamepad_analog_button_b ||
+		button == _widget_event_back_button)
+	{
+		ui_port_live_lobby_state.moderate = FALSE;
+	}
+	else if (button == _widget_event_dpad_up || button == _widget_event_dpad_down)
+	{
+		short selected = ui_port_live_lobby_state.selected;
+
+		selected = selected == NONE || selected >= others ? 0 :
+			(short)((selected + (button == _widget_event_dpad_up ? others - 1 : 1)) % others);
+		ui_port_live_lobby_state.selected = selected;
+	}
+	else if (button == _gamepad_analog_button_a)
+	{
+		short selected = ui_port_live_lobby_selected(&lobby);
+
+		if (selected != NONE)
+		{
+			ui_port_live_lobby_state.confirm = TRUE;
+			ui_port_live_lobby_state.confirm_machine = lobby.players[selected].machine;
+			ustrncpy(ui_port_live_lobby_state.confirm_name, lobby.players[selected].name,
+				NUMBEROF(ui_port_live_lobby_state.confirm_name) - 1);
+			ui_port_live_lobby_state.confirm_name[NUMBEROF(ui_port_live_lobby_state.confirm_name) - 1] = 0;
+		}
+	}
+	return TRUE;
+}
+
+/* ---------- Quick Join */
+
+/* the list's column list in the screen's tree */
+static struct widget_instance *ui_port_live_find(
+	struct widget_instance *widget,
+	char const *name)
+{
+	struct widget_instance *child, *found;
+
+	if (ui_widget_port_screen_is(widget->definition_tag_index, name))
+		return widget;
+	for (child = widget->child; child; child = child->next)
+	{
+		found = ui_port_live_find(child, name);
+		if (found)
+			return found;
+	}
+	return NULL;
+}
+
+/* Quick Join from the list (EXCLUDED: a game that just failed, or 0); FALSE when nothing was joined */
+static boolean ui_port_live_quick_join(
+	struct widget_instance *screen,
+	unsigned long excluded,
+	boolean *widget_deleted)
+{
+	struct widget_instance *list = ui_port_live_find(screen, LIVE_LIST_ITEMS_PARENT), *item;
+	long row = list ? ui_widget_port_live_quick_pick(ui_port_live_local_players(), excluded) : NONE;
+	unsigned long address;
+	long index;
+
+	if (row == NONE)
+	{
+		ui_play_audio_feedback_sound(4);
+		if (excluded)
+			display_error_text_deferred(L"Couldn't join a game. No other open game has room. Press Y to host one.", NONE);
+		else if (ui_widget_port_live_count())
+			display_error_text_deferred(L"No open games have room. Press Y to host one.", NONE);
+		else
+			ui_port_live.no_open_at = system_milliseconds();
+		return FALSE;
+	}
+	/* (the row picked, as the D-pad would: then joined as its A joins) */
+	for (item = list->child, index = 0; item && index < row; item = item->next)
+		index++;
+	if (item)
+	{
+		list->focused_child = item;
+		list->parameters.list.selected_index = (short)row;
+	}
+	address = ui_widget_port_live_row_address(row);
+	if (ui_widget_port_join(list, ui_widget_port_live_game(row), LIVE_LOBBY_FULL, widget_deleted))
+	{
+		ui_port_live.quick = TRUE;
+		ui_port_live.quick_address = address;
+		return TRUE;
+	}
+	/* (the join did not start: the next game once) */
+	if (!excluded)
+		return ui_port_live_quick_join(screen, address, widget_deleted);
+	ui_play_audio_feedback_sound(4);
+	display_error_text_deferred(L"Couldn't join a game. Press Y to host one, or try again.", NONE);
+	return FALSE;
+}
+
+/* X on Dreamcast Live's list: Quick Join; TRUE when the event was that */
+static boolean ui_widget_port_live_quick_event(
+	struct widget_instance *widget,
+	struct event_record const *event,
+	boolean *widget_deleted)
+{
+	if (!ui_port_live_on() || event->type != _event_type_button || event->data.button.value != 1 ||
+		event->data.button.index != _gamepad_analog_button_x ||
+		!ui_widget_port_screen_is(widget->definition_tag_index, LIVE_SCREEN))
+	{
+		return FALSE;
+	}
+	ui_port_live.quick_retried = FALSE;
+	ui_port_live_quick_join(widget, 0, widget_deleted);
+
+	return TRUE;
+}
+
+/* ---------- each frame, and the way back */
+
+/* the menus' first screen, each frame in Dreamcast Live: the list's state kept (its welcome's time, the server's
+loss told, this console's players for the counts, Quick Join's second try), and the lobby a join from it reached */
+static void ui_widget_port_live_update(
+	struct widget_instance *widget)
+{
+	unsigned long now = system_milliseconds();
+	short index;
+
+	if (!ui_port_live_on())
+	{
+		csmemset(&ui_port_live, 0, sizeof(ui_port_live));
+		return;
+	}
+	if (!ui_widget_globals_storage.we_are_at_the_main_menu)
+	{
+		/* (in a game: its end is not a failed join) */
+		ui_port_live.in_lobby = FALSE;
+		ui_port_live.quick = ui_port_live.quick_retry = FALSE;
+		return;
+	}
+	if (ui_widget_port_screen_is(widget->definition_tag_index, LIVE_LOBBY))
+	{
+		if (!global_network_game_server_get())
+			ui_port_live.in_lobby = TRUE;
+		return;
+	}
+	if (!ui_widget_port_screen_is(widget->definition_tag_index, LIVE_SCREEN) || widget->widget_is_error_dialog)
+		return;
+	if (ui_port_live.screen != widget)
+	{
+		ui_port_live.screen = widget;
+		ui_port_live.connected_at = 0;
+		ui_port_live.was_connected = FALSE;
+		ui_port_live.no_open_at = 0;
+#if defined(HALO_DC_SERIAL_PPP)
+		ui_port_live.serial_told = FALSE;
+#endif
+	}
+	ui_port_live.in_lobby = FALSE;
+	for (index = 0; index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; index++)
+		ui_port_live.joins[index] = player_ui_local_player_wants_to_play_multiplayer(index);
+	halo_dc_live_set_local_players(ui_port_live_local_players());
+	switch (halo_dc_live_state())
+	{
+	case HALO_DC_LIVE_CONNECTED:
+		if (!ui_port_live.connected_at)
+			ui_port_live.connected_at = now ? now : 1;
+		ui_port_live.was_connected = TRUE;
+		break;
+#if defined(HALO_DC_SERIAL_PPP)
+	case HALO_DC_LIVE_NO_SERIAL:
+		/* (task SPP: network.serial_ppp named and nothing answered on the port: said once a visit) */
+		if (!ui_port_live.serial_told)
+		{
+			ui_port_live.serial_told = TRUE;
+			display_error_text_deferred(L"No answer on the serial port. Start the PPP server, then choose Dreamcast "
+				L"Live again.", NONE);
+		}
+		break;
+#endif
+	case HALO_DC_LIVE_NO_ANSWER:
+		/* (the server lost while on the list: said once, the list stays, the tunnel keeps asking) */
+		if (ui_port_live.was_connected)
+		{
+			ui_port_live.was_connected = FALSE;
+			ui_port_live.connected_at = 0;
+			display_error_text_deferred(
+				L"Lost the connection to the Dreamcast Live server. Trying again...", NONE);
+		}
+		break;
+	}
+	/* (Quick Join's second try, once the list has heard from the hosts again: 2 s a search) */
+	if (ui_port_live.quick_retry && ui_port_live.connected_at && now - ui_port_live.connected_at >= 2500)
+	{
+		boolean deleted = FALSE;
+
+		ui_port_live.quick_retry = FALSE;
+		ui_port_live.quick_retried = TRUE;
+		ui_port_live_quick_join(widget, ui_port_live.quick_address ? ui_port_live.quick_address : 1, &deleted);
+	}
+}
+
+/* the main menu loaded after a game joined from Dreamcast Live's list failed or was left before it started (the
+game's way back from a failed join is the main menu): the list again, over the Multiplayer menu (B goes back to it),
+with the failure said in Dreamcast Live's words, or Quick Join's next try. TRUE when the list was loaded */
+static boolean ui_widget_port_live_back_to_list(
+	void)
+{
+	short code = widget_globals.main_menu_deferred_error_code;
+	struct widget_instance *root = widget_globals.active_widgets[0];
+	long multiplayer = tag_loaded(UI_WIDGET_DEFINITION_TAG, LIVE_MULTIPLAYER_FULL);
+	wchar_t const *text;
+	short index;
+
+	if (!ui_port_live_on() || !ui_port_live.in_lobby || !root || multiplayer == NONE ||
+		(code == _error_cannot_create_saved_game_file_with_empty_name && ui_widget_port_error_pending_text))
+	{
+		ui_port_live.in_lobby = FALSE;
+		return FALSE;
+	}
+	ui_port_live.in_lobby = FALSE;
+	if (!ui_widget_load_by_name_or_tag(NULL, multiplayer, NULL, NONE, root->definition_tag_index, NONE, NONE) ||
+		!ui_widget_load_by_name_or_tag(LIVE_SCREEN_FULL, NONE, NULL, NONE, multiplayer, NONE, NONE))
+	{
+		return FALSE;
+	}
+	/* (the players who had joined: the main menu cleared them) */
+	for (index = 0; index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; index++)
+	{
+		if (ui_port_live.joins[index])
+			player_ui_local_player_joined_multiplayer_game(index);
+	}
+	widget_globals.main_menu_deferred_error_code = NONE;
+	if (code == NONE)
+		return TRUE;
+	/* (phase LUI item 7: the host's kick, which reaches the menus as a failed join: said, and no second Quick Join) */
+	if (network_game_client_port_take_kicked())
+	{
+		ui_port_live.quick = FALSE;
+		display_error_text_deferred(L"The host removed you from the game. You can join it again.", NONE);
+		return TRUE;
+	}
+	if (ui_port_live.quick && !ui_port_live.quick_retried)
+	{
+		ui_port_live.quick_retry = TRUE;
+		return TRUE;
+	}
+	ui_port_live.quick = FALSE;
+	switch (code)
+	{
+	case _error_network_join_game_closed:
+		text = L"That game is full or has started. Pick another, or press X for Quick Join.";
+		break;
+	case _error_network_server_shut_down:
+		text = L"The host has left the game.";
+		break;
+	case _error_network_connection_lost:
+		text = L"The connection to the host was lost.";
+		break;
+	default:
+		text = L"Couldn't join the game. The host may have left.";
+		break;
+	}
+	display_error_text_deferred(text, NONE);
+
+	return TRUE;
+}
+#endif
+
+
+#if defined(HALO_DC_ONE_PROGRAM)
+static boolean ui_port_live_connecting_draw(rectangle2d const *screen);
+#endif
+
+/* port: the network disc's lines on its screens: on System Link Games, X's
+join by IP and this machine's address (none on System Link's lobby since 2026-12-01) */
+static void ui_widget_port_render_addresses(
+	struct widget_instance *widget,
+	rectangle2d const *bounds)
+{
+	real_argb_color color = { 1.0f, 0.75f, 0.85f, 1.0f };
+	boolean games = ui_widget_port_screen_is(widget->definition_tag_index, "server_list\\server_list_screen");
+	boolean lobby = ui_widget_port_screen_is(widget->definition_tag_index, "pregame\\connected_pregame_screen");
+	char own[24];
+	char line[48];
+	rectangle2d text_bounds;
+
+#if defined(HALO_DC_ONE_PROGRAM)
+	/* (phase LUI: Dreamcast Live's Connecting box over the Multiplayer menu while its entry is held) */
+	if (ui_widget_port_screen_is(widget->definition_tag_index,
+		"multiplayer_type_select\\multiplayer_type_select_screen") && ui_port_live_connecting_draw(bounds))
+	{
+		return;
+	}
+#endif
+	if (!games && !lobby)
+		return;
+	dc_kos_net_own_address(own, sizeof(own));
+	csprintf(line, "This console: %s", own);
+	/* (the games' screen: under its list, in the column's empty foot) */
+	text_bounds = *bounds;
+	text_bounds.x0 = (short)(bounds->x0 + 56);
+	text_bounds.x1 = (short)(bounds->x0 + 270);
+	text_bounds.y0 = (short)(bounds->y0 + 352);
+	text_bounds.y1 = (short)(text_bounds.y0 + 20);
+	draw_string_set_draw_mode(tag_loaded(FONT_GROUP_TAG, "ui\\small_ui"), NONE, 0, 0, &color);
+#if defined(HALO_DC_ONE_PROGRAM)
+	/* port: Dreamcast Live (phase OP2): no X and no address: the status lines under the games (phase LUI), "Online game"
+	on the lobby */
+	if (halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE)
+	{
+		/* (phase LUI: the table's headings, the counts and status lines and X's prompt: ui_port_live_lines) */
+		if (games)
+			ui_port_live_lines(widget, bounds);
+		else
+			ui_port_live_lobby_draw(widget, bounds);
+
+		return;
+	}
+#endif
+	/* (System Link's lobby: no address (user, 2026-12-01): it covered player 4's team with 4 local players) */
+	if (!games)
+		return;
+	rasterizer_draw_string(&text_bounds, NULL, NULL, 0, "X: join by IP address");
+	text_bounds.y0 = (short)(text_bounds.y0 + 22);
+	text_bounds.y1 = (short)(text_bounds.y1 + 22);
+	rasterizer_draw_string(&text_bounds, NULL, NULL, 0, line);
+
+	return;
+}
+#endif
+
+#if defined(HALO_DC_UI_HIDE_ITEMS)
+/* port: the items the network disc's menus leave out (the LAN menus task,
+step 2): what the disc does not play (the campaign, co-op, split screen) and
+what leads to a screen it has nothing for (the game demos' films). Each is
+loaded as its list has it, so that its list's descriptions and indices stay
+the tag's, but not shown, and its list passes over it, its later items moved
+up into its place */
+static char const *const ui_widget_port_hidden_items[] =
+{
+	"main_menu\\main_menu_item_load_camp",
+	"main_menu\\main_menu_item_game_demos",
+#if defined(HALO_DC_NETWORK_MP) && !defined(HALO_DC_ONE_PROGRAM) /* port: (the one program keeps split screen, OP1) */
+	"multiplayer_type_select\\multiplayer_type_split_item",
+#endif
+#if !defined(HALO_DC_ONE_PROGRAM) /* port: (the one program shows it as Dreamcast Live, phase OP2) */
+	"multiplayer_type_select\\multiplayer_type_coop_item",
+#endif
+};
+
+static boolean ui_widget_port_hidden_item(
+	long tag_index)
+{
+	short index;
+
+	for (index = 0; index < (short)NUMBEROF(ui_widget_port_hidden_items); index++)
+	{
+		if (ui_widget_port_screen_is(tag_index, ui_widget_port_hidden_items[index]))
+			return TRUE;
+	}
+	return FALSE;
+}
+#endif
+
+/* port: whether a list passes over its labels and hidden items: the PC
+version's lists (port/assets/menus), and on the network disc a list with an
+item it leaves out */
+#if defined(HALO_DC_UI_HIDE_ITEMS)
+static boolean ui_widget_port_list_skips_labels(
+	struct widget_instance *widget)
+{
+	struct widget_instance *child;
+
+	if (pc_menu_tag(widget->definition_tag_index))
+		return TRUE;
+	for (child = widget->child; child; child = child->next)
+	{
+		if (ui_widget_port_hidden_item(child->definition_tag_index))
+			return TRUE;
+	}
+	return FALSE;
+}
+#else
+#define ui_widget_port_list_skips_labels(widget) pc_menu_tag((widget)->definition_tag_index)
+#endif
+
+#if defined(HALO_DC_UI_HIDE_ITEMS)
+/* port: a list whose focus is on an item the network disc leaves out (a
+screen opens on its first item, or on the one it had) has it on its first
+item shown instead */
+static void ui_widget_port_focus_past_hidden(
+	struct widget_instance *widget)
+{
+	struct widget_instance *child;
+
+	if (widget->type == _ui_widget_type_column_list && widget->focused_child &&
+		ui_widget_port_hidden_item(widget->focused_child->definition_tag_index))
+	{
+		short index = 0;
+
+		for (child = widget->child; child; child = child->next, index++)
+		{
+			if (child->visible && !ui_widget_port_hidden_item(child->definition_tag_index))
+			{
+				widget->focused_child = child;
+				widget->parameters.list.selected_index = index;
+				break;
+			}
+		}
+	}
+	for (child = widget->child; child; child = child->next)
+		ui_widget_port_focus_past_hidden(child);
+}
+#endif
 #define we_are_at_the_main_menu ui_widget_globals_storage.we_are_at_the_main_menu
 #define dpad_event_times ui_widget_globals_storage.dpad_event_times
+#if defined(HALO_DC_ONE_PROGRAM)
+/* port: the one program's menus (phase OP2, an internal note, section 3; an internal note).
+The Multiplayer menu is the Xbox's own. Its third item, Dreamcast Live, is the list's co-op item, which every other
+disc hides: shown here with Dreamcast Live's text, description and dim (the design's second way; the first, a copy of
+System Link's item made by the converter, needs the converter to write widget tags). System Link's item is the list's
+"conn" item. Pressing either enters its network mode first (dc_one_program.c), then the game's own System Link screens
+open as they do on the network disc; the mode ends when the menus are back at the Multiplayer or the main menu with no
+network game left (B from the games list, a game over, a refused join). The network items are greyed when no adapter
+answers, found without starting KOS's network (halo_dc_net_adapter_present) */
+#define ONE_ITEM_LIVE "multiplayer_type_select\\multiplayer_type_coop_item"
+#define ONE_ITEM_LINK "multiplayer_type_select\\multiplayer_type_conn_item"
+#define ONE_LIST_DESCRIPTION "multiplayer_type_select\\multiplayer_type_list_ext_desc"
+#define ONE_SCREEN_MULTIPLAYER "multiplayer_type_select\\multiplayer_type_select_screen"
+#define ONE_SCREEN_MAIN "shell\\main_menu\\main_menu"
+
+static boolean ui_widget_port_live_focused = FALSE;
+
+/* the Multiplayer list's items are Co-op, Split Screen, System Link in the tag: shown as Split Screen, System Link and
+Dreamcast Live (the Xbox's own order for the two, the third in Co-op's place): the three places' items swapped round
+when the list is loaded, each item at its place's offset. This gives, for a list's reference number, the reference whose
+item is loaded there (the same number for any other). SLOTS are the three places, in order, found by their items' tags */
+struct ui_widget_port_load_order
+{
+	boolean swapped;
+	long slots[3];
+	long items[3];
+};
+
+static void ui_widget_port_load_order_find(
+	struct ui_widget_port_load_order *order,
+	struct widget_instance *widget,
+	struct ui_widget_definition *definition)
+{
+	static char const *const names[3] = { "multiplayer_type_select\\multiplayer_type_split_item",
+		"multiplayer_type_select\\multiplayer_type_conn_item", "multiplayer_type_select\\multiplayer_type_coop_item" };
+	long found[3] = { NONE, NONE, NONE };
+	long index, k, swap;
+
+	order->swapped = FALSE;
+	if (widget->type != _ui_widget_type_column_list ||
+		!ui_widget_port_screen_is(widget->definition_tag_index, "multiplayer_type_select\\multiplayer_type_select_list"))
+	{
+		return;
+	}
+	for (index = 0; index < definition->child_widgets.count; index++)
+	{
+		struct ui_widget_child_reference *reference =
+			(struct ui_widget_child_reference *)definition->child_widgets.address + index;
+
+		for (k = 0; k < 3; k++)
+		{
+			if (reference->widget_tag.index != NONE && ui_widget_port_screen_is(reference->widget_tag.index, names[k]))
+				found[k] = index;
+		}
+	}
+	if (found[0] == NONE || found[1] == NONE || found[2] == NONE)
+		return;
+	/* (the places, in order: the three references' own numbers, sorted) */
+	for (k = 0; k < 3; k++)
+		order->slots[k] = found[k];
+	for (k = 0; k < 3; k++)
+	{
+		for (index = k + 1; index < 3; index++)
+		{
+			if (order->slots[index] < order->slots[k])
+			{
+				swap = order->slots[k];
+				order->slots[k] = order->slots[index];
+				order->slots[index] = swap;
+			}
+		}
+	}
+	for (k = 0; k < 3; k++)
+		order->items[k] = found[k];
+	order->swapped = TRUE;
+}
+
+static long ui_widget_port_load_reference(
+	struct ui_widget_port_load_order const *order,
+	long place)
+{
+	short k;
+
+	if (order->swapped)
+	{
+		for (k = 0; k < 3; k++)
+		{
+			if (place == order->slots[k])
+				return order->items[k];
+		}
+	}
+
+	return place;
+}
+
+/* whether the Multiplayer list's focus is on Dreamcast Live: its description is Dreamcast Live's, not co-op's */
+static void ui_widget_port_live_note(
+	struct widget_instance *widget)
+{
+	struct widget_instance *child;
+
+	if (widget->type == _ui_widget_type_column_list && widget->focused_child &&
+		ui_widget_port_screen_is(widget->focused_child->definition_tag_index, ONE_ITEM_LIVE))
+	{
+		ui_widget_port_live_focused = TRUE;
+		return;
+	}
+	for (child = widget->child; child; child = child->next)
+		ui_widget_port_live_note(child);
+}
+
+/* the text of Dreamcast Live's item and of the description beside it (NULL for any other text box); the item is dim
+with no adapter, as System Link's is (dim_if_no_system_link_cable) */
+static wchar_t const *ui_widget_port_live_text(
+	struct widget_instance *widget)
+{
+	if (ui_widget_port_screen_is(widget->definition_tag_index, ONE_ITEM_LIVE))
+	{
+		widget->alpha_modifier = halo_dc_net_adapter_present() ? 1.0f : 0.333f;
+		return L"DREAMCAST LIVE";
+	}
+	if (ui_widget_port_live_focused && widget->parent &&
+		ui_widget_port_screen_is(widget->parent->definition_tag_index, ONE_LIST_DESCRIPTION))
+	{
+		return L"Play with other Dreamcast\r\nplayers over the internet.";
+	}
+	/* (phase LUI: the list's message, for the states with no game listed) */
+	if (halo_dc_net_mode == HALO_DC_MODE_DREAMCAST_LIVE &&
+		ui_widget_port_screen_is(widget->definition_tag_index, LIVE_MESSAGE))
+	{
+		return ui_port_live_message();
+	}
+
+	return NULL;
+}
+
+/* the column list of this widget's tree whose focus is on System Link's or Dreamcast Live's item */
+static struct widget_instance *ui_widget_port_network_list(
+	struct widget_instance *widget)
+{
+	struct widget_instance *child, *found;
+
+	if (widget->type == _ui_widget_type_column_list && widget->focused_child &&
+		(ui_widget_port_screen_is(widget->focused_child->definition_tag_index, ONE_ITEM_LIVE) ||
+		ui_widget_port_screen_is(widget->focused_child->definition_tag_index, ONE_ITEM_LINK)))
+	{
+		return widget;
+	}
+	for (child = widget->child; child; child = child->next)
+	{
+		found = ui_widget_port_network_list(child);
+		if (found)
+			return found;
+	}
+
+	return NULL;
+}
+
+static short ui_widget_port_child_index(
+	struct widget_instance *list,
+	struct widget_instance *item)
+{
+	struct widget_instance *child;
+	short index = 0;
+
+	for (child = list->child; child && child != item; child = child->next)
+		index++;
+
+	return index;
+}
+
+/* Dreamcast Live's Connecting box (phase LUI; the user, 2026-12-01: "add a connecting screen in the halo style to help
+in the transition after selecting Dreamcast live ... Maybe just the dark screen with the modal that is used for
+messages"). The mode's entry blocks the frame while KOS's net_init waits for the adapter's DHCP lease (Flycast 4.2 s,
+the console about 2 s: dc_kos_net_start), so A on Dreamcast Live is held while the box is drawn (the message box's own
+look: ui\shell\bitmaps\black over the screen, alert_bkd at 192, 176, its header and text), and the mode is entered
+once the box has been drawn LIVE_CONNECTING_FRAMES times: the screen keeps the last frame, the box, while it blocks.
+The box cannot animate while net_init blocks */
+#define LIVE_CONNECTING_FRAMES 3
+static struct
+{
+	boolean pending;
+	boolean entering;
+	short frames;
+	short widget_index;
+	struct event_record event;
+} ui_port_live_connecting;
+
+static boolean ui_widget_port_mode_event(
+	short widget_index,
+	struct widget_instance *widget,
+	struct ui_widget_definition *definition,
+	struct event_record *event,
+	boolean *widget_deleted);
+
+/* the box, over the Multiplayer menu while A on Dreamcast Live is held; TRUE when drawn */
+static boolean ui_port_live_connecting_draw(
+	rectangle2d const *screen)
+{
+	real_argb_color blue = { 1.0f, 0.16f, 0.59f, 1.0f };
+	long large_font = tag_loaded(FONT_GROUP_TAG, "ui\\large_ui");
+	struct bitmap_data *alert = ui_port_live_bitmap("ui\\shell\\bitmaps\\alert_bkd", 0);
+	short x = screen->x0, y = screen->y0;
+	rectangle2d rect, texels;
+
+	if (!ui_port_live_connecting.pending)
+		return FALSE;
+	rect = *screen;
+	ui_port_live_picture("ui\\shell\\bitmaps\\black", &rect);
+	rect.x0 = (short)(x + 192);
+	rect.x1 = (short)(rect.x0 + 239);
+	rect.y0 = (short)(y + 176);
+	rect.y1 = (short)(rect.y0 + 159);
+	texels.x0 = 0;
+	texels.y0 = 0;
+	texels.x1 = 239;
+	texels.y1 = 159;
+	if (alert)
+		draw_bitmap_in_rect(alert, &rect, &texels, NULL, 0xFFFFFFFF, NULL, FALSE);
+	ui_port_live_cell((short)(x + 205), (short)(x + 420), (short)(y + 180), 0, large_font, &blue, L"PLEASE WAIT");
+	ui_port_live_wrapped((short)(x + 205), (short)(x + 420), (short)(y + 210), 20, large_font, &blue,
+		L"Connecting to Dreamcast Live...");
+	ui_port_live_connecting.frames++;
+	return TRUE;
+}
+
+/* each frame: the held A on Dreamcast Live, once the box has been shown, entering the mode as it would have */
+static void ui_widget_port_live_connecting_update(
+	void)
+{
+	struct widget_instance *widget;
+	boolean deleted = FALSE;
+
+	if (!ui_port_live_connecting.pending || ui_port_live_connecting.frames < LIVE_CONNECTING_FRAMES)
+		return;
+	widget = widget_globals.active_widgets[ui_port_live_connecting.widget_index];
+	if (widget && ui_widget_port_screen_is(widget->definition_tag_index, ONE_SCREEN_MULTIPLAYER))
+	{
+		ui_port_live_connecting.entering = TRUE;
+		ui_widget_port_mode_event(ui_port_live_connecting.widget_index, widget,
+			ui_widget_definition_get(widget->definition_tag_index), &ui_port_live_connecting.event, &deleted);
+		ui_port_live_connecting.entering = FALSE;
+	}
+	ui_port_live_connecting.pending = FALSE;
+}
+
+/* A on the Multiplayer menu's System Link or Dreamcast Live: with an adapter, the mode is entered (KOS's network up,
+its address asked for), then System Link's screens open: System Link's own item takes the press, and Dreamcast Live's
+press is given to it with the focus moved there for the moment. With no adapter System Link's item does what the Xbox's
+does with no cable (the game's own error), and Dreamcast Live's the same error. TRUE when the event is taken */
+static boolean ui_widget_port_mode_event(
+	short widget_index,
+	struct widget_instance *widget,
+	struct ui_widget_definition *definition,
+	struct event_record *event,
+	boolean *widget_deleted)
+{
+	struct widget_instance *list, *item, *link, *child;
+	struct widget_stack_node *stack;
+	boolean live;
+	short item_index, link_index;
+
+	if (event->type != _event_type_button || event->data.button.value != 1 ||
+		event->data.button.index != _gamepad_analog_button_a ||
+		!ui_widget_port_screen_is(widget->definition_tag_index, ONE_SCREEN_MULTIPLAYER))
+	{
+		return FALSE;
+	}
+	list = ui_widget_port_network_list(widget);
+	if (!list)
+		return FALSE;
+	item = list->focused_child;
+	live = ui_widget_port_screen_is(item->definition_tag_index, ONE_ITEM_LIVE);
+	if (!halo_dc_net_adapter_present())
+	{
+		if (!live)
+			return FALSE;
+		display_error_text_deferred(
+			L"Dreamcast Live needs a network connection. Connect a broadband adapter and try again.",
+			NONE);
+
+		return TRUE;
+	}
+	/* (phase LUI: Dreamcast Live's Connecting box first; the press is taken again once it shows) */
+	if (live && !ui_port_live_connecting.entering)
+	{
+		if (!ui_port_live_connecting.pending)
+		{
+			ui_port_live_connecting.pending = TRUE;
+			ui_port_live_connecting.frames = 0;
+			ui_port_live_connecting.widget_index = widget_index;
+			ui_port_live_connecting.event = *event;
+		}
+		return TRUE;
+	}
+	halo_dc_net_mode_enter(live ? HALO_DC_MODE_DREAMCAST_LIVE : HALO_DC_MODE_SYSTEM_LINK);
+	if (!live)
+		return FALSE;
+	for (link = NULL, child = list->child; child; child = child->next)
+	{
+		if (ui_widget_port_screen_is(child->definition_tag_index, ONE_ITEM_LINK))
+			link = child;
+	}
+	if (!link)
+		return FALSE;
+	item_index = ui_widget_port_child_index(list, item);
+	link_index = ui_widget_port_child_index(list, link);
+	stack = widget_globals.widget_stack[widget_index];
+	list->focused_child = link;
+	list->parameters.list.selected_index = link_index;
+	widget_instance_process_one_event_recursive(widget, definition, event, widget_deleted);
+	if (*widget_deleted == TRUE || widget != widget_globals.active_widgets[widget_index])
+	{
+		/* (a screen opened over this one: the focus it comes back to is Dreamcast Live's) */
+		if (widget_globals.widget_stack[widget_index] != stack && widget_globals.widget_stack[widget_index] &&
+			widget_globals.widget_stack[widget_index]->data.focused_child_index == link_index)
+		{
+			widget_globals.widget_stack[widget_index]->data.focused_child_index = item_index;
+		}
+	}
+	else
+	{
+		list->focused_child = item;
+		list->parameters.list.selected_index = item_index;
+	}
+
+	return TRUE;
+}
+
+/* the mode ends when the menus are back at the Multiplayer menu or the main menu and the game's own server and client
+are gone (B from the games list, a game over, a join refused); a dialog over them waits for its close */
+static void ui_widget_port_mode_update(
+	void)
+{
+	struct widget_instance *widget = widget_globals.active_widgets[0];
+
+	/* (port: phase R2: and not while a scripted test holds the mode, waiting for Dreamcast Live's welcome) */
+	if (!HALO_DC_NET_ON() || halo_dc_net_mode_hold || !we_are_at_the_main_menu || !widget ||
+		widget->widget_is_error_dialog ||
+		(!ui_widget_port_screen_is(widget->definition_tag_index, ONE_SCREEN_MULTIPLAYER) &&
+		!ui_widget_port_screen_is(widget->definition_tag_index, ONE_SCREEN_MAIN)) ||
+		global_network_game_server_get() || global_network_game_client_get())
+	{
+		return;
+	}
+	halo_dc_net_mode_leave();
+
+	return;
+}
+#endif
+
 real_argb_color ui_plasma_effect_color;
 short local_player_index_for_draw_string_and_hack_in_icons;
 
@@ -1772,8 +4347,19 @@ void draw_bitmap_in_rect(
 			vertices[vertex_index].color = argb;
 			vertices[vertex_index].texture_coordinates.x =
 				(vertex_index % 3) ? texture_width : 0.0f;
+#if defined(HALO_DC_ONE_PROGRAM)
+			/* port: from a column of the picture (Dreamcast Live's title: its letters, phase LUI), mirrored (a bar's right
+			end) */
+			if (ui_widget_port_texel_mirror)
+				vertices[vertex_index].texture_coordinates.x = (vertex_index % 3) ? 0.0f : texture_width;
+			vertices[vertex_index].texture_coordinates.x += (real)ui_widget_port_texel_x0 / bitmap_width;
+#endif
 			vertices[vertex_index].texture_coordinates.y =
 				(vertex_index > 1) ? texture_height : 0.0f;
+#if defined(HALO_DC_ONE_PROGRAM)
+			/* port: from a row of the picture (a frame drawn in slices: Dreamcast Live's lobby, phase LUI) */
+			vertices[vertex_index].texture_coordinates.y += (real)ui_widget_port_texel_y0 / bitmap_height;
+#endif
 			vertices[vertex_index].position = points[vertex_index];
 		}
 
@@ -2735,7 +5321,7 @@ boolean widget_event_function_list_widget_goto_next_item(
 			children that take no events (their labels and lines), as its
 			game does */
 			if (child && widget->type == _ui_widget_type_column_list &&
-				pc_menu_tag(widget->definition_tag_index))
+				ui_widget_port_list_skips_labels(widget))
 			{
 				long tries = 0;
 
@@ -2877,7 +5463,7 @@ boolean widget_event_function_list_widget_goto_previous_item(
 				}
 			}
 			/* port: as goto_next_item, over the PC version's labels */
-			if (widget->type == _ui_widget_type_column_list && pc_menu_tag(widget->definition_tag_index))
+			if (widget->type == _ui_widget_type_column_list && ui_widget_port_list_skips_labels(widget))
 			{
 				long tries = 0;
 
@@ -3574,6 +6160,16 @@ static boolean ui_widget_load_children_recursive(
 {
 	boolean result = TRUE;
 	long child_index;
+#if defined(HALO_DC_UI_HIDE_ITEMS)
+	boolean port_compact = FALSE;
+	long port_slot = 0;
+#endif
+#if defined(HALO_DC_ONE_PROGRAM)
+	struct ui_widget_port_load_order port_order;
+
+	/* port: the Multiplayer list's three items in the Xbox's order for two of them and Dreamcast Live last (phase OP2) */
+	ui_widget_port_load_order_find(&port_order, widget, definition);
+#endif
 
 	if (TEST_FLAG(definition->list_flags, _list_items_generated_from_string_list_tag))
 	{
@@ -3621,12 +6217,32 @@ static boolean ui_widget_load_children_recursive(
 		}
 		widget_globals.dont_load_children_recursive = FALSE;
 	}
+#if defined(HALO_DC_UI_HIDE_ITEMS)
+	/* port: a list with items the network disc leaves out shows its others
+	in its first places, in order (ui_widget_port_hidden_items) */
+	if (widget->type == _ui_widget_type_column_list)
+	{
+		for (child_index = 0; child_index < definition->child_widgets.count; child_index++)
+		{
+			struct ui_widget_child_reference *reference =
+				(struct ui_widget_child_reference *)definition->child_widgets.address + child_index;
+
+			if (reference->widget_tag.index != NONE && ui_widget_port_hidden_item(reference->widget_tag.index))
+				port_compact = TRUE;
+		}
+	}
+#endif
 	for (child_index = 0;
 		child_index < definition->child_widgets.count;
 		child_index++)
 	{
+#if defined(HALO_DC_ONE_PROGRAM)
+		long port_reference_index = ui_widget_port_load_reference(&port_order, child_index);
+#else
+		long port_reference_index = child_index;
+#endif
 		struct ui_widget_child_reference *reference =
-			(struct ui_widget_child_reference *)definition->child_widgets.address + child_index;
+			(struct ui_widget_child_reference *)definition->child_widgets.address + port_reference_index;
 		short controller_index = widget->local_player_index;
 
 		if (TEST_FLAG(reference->flags, _child_widget_use_custom_controller_index_bit))
@@ -3662,6 +6278,53 @@ static boolean ui_widget_load_children_recursive(
 			}
 			child->horizontal_offset = reference->horizontal_offset + widget->horizontal_offset;
 			child->vertical_offset = reference->vertical_offset + widget->vertical_offset;
+#if defined(HALO_DC_ONE_PROGRAM)
+			if (port_reference_index != child_index)
+			{
+				/* (an item in another's place: at that place's offset and its own bounds' corner, as the hidden
+				items' lists place theirs) */
+				struct ui_widget_child_reference *place =
+					(struct ui_widget_child_reference *)definition->child_widgets.address + child_index;
+				rectangle2d const *place_bounds = &ui_widget_definition_get(place->widget_tag.index)->bounds;
+				rectangle2d const *own_bounds = &ui_widget_definition_get(reference->widget_tag.index)->bounds;
+
+				child->horizontal_offset = (short)(place->horizontal_offset + place_bounds->x0 - own_bounds->x0 +
+					widget->horizontal_offset);
+				child->vertical_offset = (short)(place->vertical_offset + place_bounds->y0 - own_bounds->y0 +
+					widget->vertical_offset);
+			}
+#endif
+#if defined(HALO_DC_UI_HIDE_ITEMS)
+			if (port_compact && ui_widget_port_hidden_item(reference->widget_tag.index))
+			{
+				child->visible = FALSE;
+			}
+			else if (port_compact)
+			{
+				struct ui_widget_child_reference *slot = NULL;
+
+				/* (the next place with a widget, in the tag's order) */
+				while (port_slot < definition->child_widgets.count)
+				{
+					slot = (struct ui_widget_child_reference *)definition->child_widgets.address + port_slot++;
+					if (slot->widget_tag.index != NONE)
+						break;
+					slot = NULL;
+				}
+				/* (where the place's item is drawn: its offset and its own
+				bounds' corner, which some lists place their items by) */
+				if (slot)
+				{
+					rectangle2d const *place = &ui_widget_definition_get(slot->widget_tag.index)->bounds;
+					rectangle2d const *own = &ui_widget_definition_get(reference->widget_tag.index)->bounds;
+
+					child->horizontal_offset = (short)(slot->horizontal_offset + place->x0 - own->x0 +
+						widget->horizontal_offset);
+					child->vertical_offset = (short)(slot->vertical_offset + place->y0 - own->y0 +
+						widget->vertical_offset);
+				}
+			}
+#endif
 			ui_widget_add_child(widget, child);
 		}
 	}
@@ -3705,7 +6368,7 @@ static boolean ui_widget_load_children_recursive(
 			/* port: the PC version's lists (port/assets/menus) start on their
 			first child that takes events, past their labels */
 			boolean skip_labels = widget->type == _ui_widget_type_column_list &&
-				pc_menu_tag(widget->definition_tag_index);
+				ui_widget_port_list_skips_labels(widget);
 			short index = 0;
 
 			for (child = widget->child; child; child = child->next, index++)
@@ -3879,6 +6542,28 @@ short ui_widget_port_list_index(
 	struct widget_instance *child;
 	short index = 0;
 
+#if defined(HALO_DC_ONE_PROGRAM)
+	/* port: (phase OP2) the Multiplayer list's items are loaded in another order than its tag's: the number the
+	pictures and descriptions are kept by is the tag's (Dreamcast Live's is Co-op's) */
+	if (list_widget->focused_child &&
+		ui_widget_port_screen_is(list_widget->definition_tag_index, "multiplayer_type_select\\multiplayer_type_select_list"))
+	{
+		struct ui_widget_definition *list_definition = ui_widget_definition_get(list_widget->definition_tag_index);
+		short reference_index;
+
+		for (reference_index = 0; reference_index < (short)list_definition->child_widgets.count; reference_index++)
+		{
+			struct ui_widget_child_reference *reference =
+				(struct ui_widget_child_reference *)list_definition->child_widgets.address + reference_index;
+
+			if (reference->widget_tag.index == list_widget->focused_child->definition_tag_index)
+				return index;
+			if (reference->widget_tag.index != NONE)
+				index++;
+		}
+		index = 0;
+	}
+#endif
 	for (child = list_widget->child; child && child != list_widget->focused_child; child = child->next)
 	{
 		if (!skip_labels || !widget_instance_port_is_label(child))
@@ -4058,8 +6743,9 @@ static void render_state_bitmap(
 		frame_index,
 		&bitmap,
 		&clip);
-	if (bitmap && _texture_cache_bitmap_get_hardware_format(
-		(struct bitmap_data *)bitmap, FALSE, TRUE))
+	/* port: (phase VIS) resident as the HUD's own icons are (hud_draw.h's hud_bitmap_resident): the native HUD's atlas
+	first, where these icons are (ui\hud\bitmaps\hud_msg_icons_sm), not a texture of their own loaded for nothing */
+	if (bitmap && hud_bitmap_resident(bitmap))
 	{
 		/* port: the sprite from a high-res texture, if it has one */
 		bitmap = hud_hires_sprite_bitmap(bitmap, icon->sequence_index);
@@ -4075,6 +6761,12 @@ static void render_state_bitmap(
 			0.0f,
 			TEST_FLAG(icon->flags, _hud_icon_use_color_bit) ? icon->color : color,
 			FALSE);
+#ifdef HALO_DC_NATIVE_HUD
+		/* port: (phase VIS) the native HUD's quad sent now, in the text's order: the menus draw outside the HUD's
+		views, whose end is where its quads were sent (hud.c), so the Carnage Report's and the lobbies' button icons
+		waited in its batch until it filled, drawn blank or blinking (the playtest of 2026-11-13) */
+		dc_native_hud_flush();
+#endif
 		if (TEST_FLAG(icon->flags, _hud_icon_absolute_width_bit))
 			cursor_bounds->x0 = icon->width_offset + point.x;
 		else if (clip)
@@ -4895,6 +7587,28 @@ static void perform_filesystem_initialization(
 	error(_error_silent, "begining filesystem checks & saved game file enumeration...");
 	ui_widgets_inhibit_processing(TRUE);
 	widget_globals.filesystem_check_result = 0;
+#ifdef HALO_DREAMCAST
+	/* port: the saved-game check reaches 22 KB of stack (--stacks; its 64 KB
+	"NEARLY OUT" was the freed stack read after it ended), where the game's
+	other threads reach under 5 KB: it alone gets the 64 KB, three times what it
+	uses (xbox_kernel.c, CreateThread) */
+	{
+		extern unsigned long halo_dc_thread_stack_floor;
+		unsigned long floor = halo_dc_thread_stack_floor;
+		boolean created;
+
+		halo_dc_thread_stack_floor = 0x10000;
+		created = create_thread(0, filesystem_initialization_thread_proc, NULL, &widget_globals.initialization_thread);
+		halo_dc_thread_stack_floor = floor;
+		if (!created)
+		{
+			error(_error_silent, "failed to spawn thread for filesystem checks - running synchronously!");
+			widget_globals.initialization_thread = NULL;
+			filesystem_initialization_thread_proc(NULL);
+			ui_widgets_inhibit_processing(FALSE);
+		}
+	}
+#else
 	if (!create_thread(0, filesystem_initialization_thread_proc, NULL, &widget_globals.initialization_thread))
 	{
 		error(_error_silent, "failed to spawn thread for filesystem checks - running synchronously!");
@@ -4902,6 +7616,7 @@ static void perform_filesystem_initialization(
 		filesystem_initialization_thread_proc(NULL);
 		ui_widgets_inhibit_processing(FALSE);
 	}
+#endif
 
 	return;
 }
@@ -4947,6 +7662,12 @@ void main_screen_shell_load(
 			if (!ui_widget_load_by_name_or_tag(pc_menus_root_name(), NONE, NULL, NONE, NONE, NONE, NONE))
 				error(_error_silent, "failed to load main screen shell window");
 		}
+#if defined(HALO_DC_ONE_PROGRAM)
+		/* port: a game joined from Dreamcast Live's list that failed: back to the list (phase LUI) */
+		if (ui_widget_port_live_back_to_list())
+			;
+		else
+#endif
 		if (widget_globals.main_menu_deferred_error_code != NONE)
 		{
 			display_error(widget_globals.main_menu_deferred_error_code, NONE, TRUE, FALSE);
@@ -5221,7 +7942,15 @@ static void widget_instance_render_text_box(
 	rectangle2d bounds;
 	rectangle2d clip;
 
-	if (definition->text_label_string_list.index != NONE)
+#if defined(HALO_DC_ONE_PROGRAM)
+	wchar_t const *port_live_text = ui_widget_port_live_text(widget);
+#endif
+
+	if (definition->text_label_string_list.index != NONE
+#if defined(HALO_DC_ONE_PROGRAM)
+		|| port_live_text
+#endif
+		)
 	{
 		short string_list_index;
 		wchar_t *string;
@@ -5233,6 +7962,9 @@ static void widget_instance_render_text_box(
 			string_list_index = widget->parameters.text_box.string_list_index;
 		string = widget == ui_widget_port_error_text_box && ui_widget_port_error_text ?
 			(wchar_t *)ui_widget_port_error_text :
+#if defined(HALO_DC_ONE_PROGRAM)
+			port_live_text ? (wchar_t *)port_live_text :
+#endif
 			unicode_string_list_get_string(definition->text_label_string_list.index, string_list_index);
 		/* port: the description of a spinner's extra item */
 		if (string_list_index >= SPINNER_EXTRA_DESCRIPTION_BASE &&
@@ -5421,7 +8153,12 @@ static void widget_instance_render_spinner_list(
 		definition->list_header_bitmap.index,
 		0,
 		header_frame_index);
-	if (bitmap)
+	if (bitmap
+#if defined(HALO_DC_CTL_SCREEN)
+		/* port: (phase CTL) the standard Dreamcast pad's view of Controller Setup: fixed rows, no arrows */
+		&& !ui_widget_port_ctl_fixed(widget)
+#endif
+		)
 	{
 		struct rasterizer_dynamic_screen_geometry_parameters parameters;
 		long alpha = fast_ftol(alpha_modifier * 255.0f);
@@ -5452,7 +8189,11 @@ static void widget_instance_render_spinner_list(
 		definition->list_footer_bitmap.index,
 		0,
 		footer_frame_index);
-	if (bitmap)
+	if (bitmap
+#if defined(HALO_DC_CTL_SCREEN)
+		&& !ui_widget_port_ctl_fixed(widget)
+#endif
+		)
 	{
 		struct rasterizer_dynamic_screen_geometry_parameters parameters;
 		long alpha = fast_ftol(alpha_modifier * 255.0f);
@@ -7013,6 +9754,11 @@ static void widget_instance_render_recursive(
 	}
 	if (!widget->visible)
 		return;
+#if defined(HALO_DC_ONE_PROGRAM)
+	/* port: Dreamcast Live's lobby drawn in its own way (phase LUI item 6): these widgets' drawing left out */
+	if (ui_widget_port_live_lobby_hidden(widget))
+		return;
+#endif
 	ui_mouse_note_target(widget, definition, offset);
 	/* port: a Custom Edition map's picture, drawn over the whole widget, or
 	the unknown level's frame for a map without one
@@ -7023,6 +9769,16 @@ static void widget_instance_render_recursive(
 		definition->background_bitmap.index,
 		0,
 		frame_index);
+#if defined(HALO_DC_CTL_SCREEN)
+	/* port: (phase CTL) Controller Setup's picture in the standard Dreamcast pad's view */
+	if (bitmap && ui_ctl_state.dc)
+	{
+		struct bitmap_data *dc_frame = ui_widget_port_ctl_picture(bitmap, frame_index);
+
+		if (dc_frame)
+			bitmap = dc_frame;
+	}
+#endif
 	if (bitmap)
 	{
 		real alpha = alpha_modifier;
@@ -7119,6 +9875,11 @@ static void widget_instance_render_recursive(
 				texels.y1 = (short)((long)(bounds.y1 - bounds.y0) * bitmap->height / frame_height);
 				shown = bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0;
 			}
+#if defined(HALO_DC_ONE_PROGRAM)
+			/* port: System Link Games' picture in Dreamcast Live: Dreamcast Live's title in its place (phase LUI) */
+			if (shown && ui_widget_port_live_title(widget, bitmap, &bounds, clip, color))
+				shown = FALSE;
+#endif
 			if (shown)
 			{
 				draw_bitmap_in_rect(
@@ -7159,6 +9920,10 @@ static void widget_instance_render_recursive(
 			text_bounds.x0 += definition->horizontal_offset;
 			text_bounds.y0 += definition->vertical_offset;
 			menu_functions_text_box_drawn(widget, &text_bounds);
+#if defined(HALO_DC_ONE_PROGRAM)
+			/* port: a row of Dreamcast Live's table: its other columns (phase LUI) */
+			ui_widget_port_live_row_drawn(widget, definition, &text_bounds, widget_instance_text_box_is_focused(widget));
+#endif
 		}
 		break;
 
@@ -7360,6 +10125,15 @@ void render_ui_widgets(
 					TRUE,
 					FALSE);
 				ui_mouse_noting_targets = FALSE;
+#if defined(HALO_DC_NETWORK_MP)
+				ui_widget_port_render_addresses(widget_globals.active_widgets[widget_index], &bounds);
+#endif
+#if defined(HALO_DC_CTL_SCREEN)
+				ui_widget_port_ctl_prompt(widget_globals.active_widgets[widget_index], &bounds);
+#endif
+#if defined(HALO_DC_BUG_REPORT)
+				ui_widget_port_report_draw(widget_globals.active_widgets[widget_index], window_bounds, &bounds);
+#endif
 				if (widget_globals.debug_show_path)
 				{
 					real_argb_color color = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -7658,6 +10432,25 @@ controller keeps to its own player's menus */
 static boolean widget_takes_any_controller(
 	struct widget_instance const *widget)
 {
+#ifdef HALO_DREAMCAST
+	/* port: the Dreamcast has the Xbox's menus, whose Select Profile screen is four panes
+	("Press A to Join"), one for each controller. With two or more controllers connected, the
+	first player's pane taking every controller's events took the others' A (a second
+	controller moved the first player's choice instead of joining), so each controller keeps to
+	its own player's pane. One controller alone (in a port other than the first) still drives
+	the first player's menus */
+	{
+		short controller_index, connected = 0;
+
+		for (controller_index = 0; controller_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; controller_index++)
+		{
+			if (input_has_gamepad(controller_index))
+				connected++;
+		}
+		if (connected > 1)
+			return FALSE;
+	}
+#endif
 	return widget->local_player_index == 0 && !pc_menu_split_players() &&
 		(we_are_at_the_main_menu || players_port_local_player_count() <= 1);
 }
@@ -8219,7 +11012,9 @@ static boolean ui_check_for_pause_game(
 			gamepad_index++)
 		{
 			if (input_has_gamepad(gamepad_index) &&
-				local_player_exists(gamepad_index) &&
+				/* port: not a player who has quit out of the game (its pause screen came up cut off in its
+				vacated view) */
+				local_player_in_game(gamepad_index) &&
 				input_get_gamepad_state(gamepad_index)->
 					buttons[_gamepad_binary_button_start] == 1)
 			{
@@ -8486,6 +11281,13 @@ void process_ui_widgets(
 
 		return;
 	}
+#if defined(HALO_DC_NETWORK_MP)
+	ui_widget_port_join_update();
+#endif
+#if defined(HALO_DC_ONE_PROGRAM)
+	ui_widget_port_mode_update();
+	ui_widget_port_live_connecting_update();
+#endif
 	if (attract_mode_should_start())
 	{
 		attract_mode_start();
@@ -8539,6 +11341,9 @@ void process_ui_widgets(
 		return;
 	}
 	pause_pressed = ui_check_for_pause_game();
+#if defined(HALO_DC_BUG_REPORT)
+	ui_widget_port_report_update();
+#endif
 	any_modal_widget_active = FALSE;
 	for (widget_index = 0;
 		widget_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS;
@@ -8568,6 +11373,21 @@ void process_ui_widgets(
 				ui_widget_definition_get(widget->definition_tag_index);
 			struct event_record event = {0};
 
+#if defined(HALO_DC_UI_HIDE_ITEMS)
+			ui_widget_port_focus_past_hidden(widget);
+#endif
+#if defined(HALO_DC_CTL_SCREEN)
+			if (widget_index == 0)
+				ui_widget_port_ctl_update(widget);
+#endif
+#if defined(HALO_DC_ONE_PROGRAM)
+			if (widget_index == 0)
+			{
+				ui_widget_port_live_focused = FALSE;
+				ui_widget_port_live_note(widget);
+				ui_widget_port_live_update(widget);
+			}
+#endif
 			if (widget_globals.processing_inhibited ||
 				!get_next_event(&event, widget_event_controller(widget)))
 			{
@@ -8587,6 +11407,39 @@ void process_ui_widgets(
 			{
 				do
 				{
+#if defined(HALO_DC_CTL_SCREEN)
+					/* port: Controller Setup per pad: Y between the views (phase CTL) */
+					if (!pause_pressed && ui_widget_port_ctl_event(widget, &event))
+						continue;
+#endif
+#if defined(HALO_DC_BUG_REPORT)
+					/* port: X on a multiplayer pause screen: the report panel (phase BR2) */
+					if (!pause_pressed && ui_widget_port_report_event(widget, &event))
+						continue;
+#endif
+#if defined(HALO_DC_ONE_PROGRAM)
+					/* port: A on System Link or Dreamcast Live in the Multiplayer menu enters the mode (phase OP2) */
+					if (!pause_pressed &&
+						ui_widget_port_mode_event((short)widget_index, widget, definition, &event, &widget_deleted))
+					{
+						if (widget_deleted == TRUE || widget != widget_globals.active_widgets[widget_index])
+							break;
+						continue;
+					}
+#endif
+#if defined(HALO_DC_ONE_PROGRAM)
+					/* port: X on Dreamcast Live's list: Quick Join (phase LUI) */
+					if (!pause_pressed && ui_widget_port_live_quick_event(widget, &event, &widget_deleted))
+						break;
+					/* port: Dreamcast Live's lobby: ready, the host's selection and kick (phase LUI item 7) */
+					if (!pause_pressed && ui_widget_port_live_lobby_event(widget, &event))
+						break;
+#endif
+#if defined(HALO_DC_NETWORK_MP)
+					/* port: X on System Link Games: join by IP */
+					if (!pause_pressed && ui_widget_port_join_event(widget, &event))
+						break;
+#endif
 					if (!pause_pressed)
 					{
 						widget_instance_process_one_event_recursive(
@@ -8602,6 +11455,10 @@ void process_ui_widgets(
 				}
 				while (get_next_event(&event, widget_event_controller(widget)));
 			}
+#if defined(HALO_DC_CTL_SCREEN)
+			if (widget_index == 0 && widget == widget_globals.active_widgets[0])
+				ui_widget_port_ctl_enforce(widget);
+#endif
 			widgets_processed = TRUE;
 			if (!widget_globals.active_widgets[widget_index] &&
 				widget_globals.widget_stack[widget_index])

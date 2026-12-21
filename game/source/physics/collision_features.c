@@ -593,6 +593,25 @@ boolean collision_features_test_point(
 	return FALSE;
 }
 
+#if defined(HALO_DC_FEATURE_REJECT) || defined(HALO_DC_PROBE_SW1)
+/* port: SW1 (N155's FT; build.py --feature-reject): a sphere or cylinder feature the vector cannot reach passed over before
+its test. Each test is TRUE only at a point of the vector's segment within the feature's radius of its centre (a sphere) or of
+its axis segment (a cylinder), so a feature whose bounding sphere (centre and radius; the axis's middle and half its length
+plus the width) is farther from the segment's middle than half the segment's length plus that radius, by a margin far above
+the floats' rounding, returns FALSE: skipping it leaves the closest hit as it was. Prisms are tested as they are.
+--feature-reject-check tests each skipped feature too: none may hit (N155: 110,971 of 135,177 spheres and cylinders skipped,
+0 would hit) */
+#include "dc_bench.h"
+#ifdef HALO_DC_FEATURE_REJECT_CHECK
+#include <stdio.h>
+#endif
+static inline boolean feature_reject_far(real_point3d const *middle, real reach, real x, real y, real z, real radius)
+{
+	real dx = x - middle->x, dy = y - middle->y, dz = z - middle->z, r = (reach + radius) * 1.001f + 0.001f;
+
+	return dx * dx + dy * dy + dz * dz > r * r;
+}
+#endif
 boolean collision_features_test_vector(
 	struct collision_feature_list const *features,
 	real_point3d const *point,
@@ -612,11 +631,66 @@ boolean collision_features_test_vector(
 	closest_feature_type = NONE;
 	closest_feature_index = NONE;
 	closest_feature_t = REAL_MAX;
+#if defined(HALO_DC_FEATURE_REJECT) || defined(HALO_DC_PROBE_SW1)
+	boolean reject_on = DC_SW1(DC_SW1_FEATURE_REJECT);
+	real_point3d reject_middle;
+	real reject_reach = 0.0f;
+
+	if (reject_on)
+	{
+		reject_middle.x = point->x + vector->i * 0.5f;
+		reject_middle.y = point->y + vector->j * 0.5f;
+		reject_middle.z = point->z + vector->k * 0.5f;
+		reject_reach = 0.5f * square_root(vector->i * vector->i + vector->j * vector->j + vector->k * vector->k);
+	}
+#endif
 
 	for (feature_type = 0; feature_type < NUMBER_OF_COLLISION_FEATURE_TYPES; feature_type++)
 	{
 		for (feature_index = 0; feature_index < features->count[feature_type]; feature_index++)
 		{
+#if defined(HALO_DC_FEATURE_REJECT) || defined(HALO_DC_PROBE_SW1)
+			if (reject_on && feature_type != _collision_feature_prism)
+			{
+				boolean far;
+
+				if (feature_type == _collision_feature_sphere)
+				{
+					struct collision_sphere const *s = &features->spheres[feature_index];
+
+					far = feature_reject_far(&reject_middle, reject_reach, s->center.x, s->center.y, s->center.z, s->radius);
+				}
+				else
+				{
+					struct collision_cylinder const *c = &features->cylinders[feature_index];
+
+					far = feature_reject_far(&reject_middle, reject_reach, c->base.x + c->height.i * 0.5f,
+						c->base.y + c->height.j * 0.5f, c->base.z + c->height.k * 0.5f,
+						0.5f * square_root(c->height.i * c->height.i + c->height.j * c->height.j +
+							c->height.k * c->height.k) + c->width);
+				}
+#ifdef HALO_DC_FEATURE_REJECT_CHECK
+				{
+					static unsigned long checked, skipped, hits;
+
+					checked++;
+					skipped += far;
+					if (far && (feature_type == _collision_feature_sphere ?
+						collision_sphere_test_vector(&features->spheres[feature_index], point, vector, &feature_t, &feature_plane) :
+						collision_cylinder_test_vector(&features->cylinders[feature_index], point, vector, &feature_t, &feature_plane)))
+					{
+						if (hits++ < 8)
+							printf("halo: feature-reject check: DIFFERENCE (a skipped %s hits at t %f)\n",
+								feature_type == _collision_feature_sphere ? "sphere" : "cylinder", feature_t);
+					}
+					if (!(checked & 65535))
+						printf("halo: feature-reject check: %lu tried, %lu skipped, %lu skipped would hit\n", checked, skipped, hits);
+				}
+#endif
+				if (far)
+					continue;
+			}
+#endif
 			if (((feature_type == _collision_feature_sphere && collision_sphere_test_vector(&features->spheres[feature_index], point, vector, &feature_t, &feature_plane)) ||
 				(feature_type == _collision_feature_cylinder && collision_cylinder_test_vector(&features->cylinders[feature_index], point, vector, &feature_t, &feature_plane)) ||
 				(feature_type == _collision_feature_prism && collision_prism_test_vector(&features->prisms[feature_index], point, vector, &feature_t, &feature_plane))) &&

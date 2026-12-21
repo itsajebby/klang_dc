@@ -85,6 +85,11 @@ symbols in this file:
 #include "rasterizer/rasterizer_widgets.h"
 #include "rasterizer/rasterizer.h"
 #include "rasterizer/rasterizer_console_vars.h"
+#ifdef HALO_DREAMCAST
+/* port: phase N45 (build.py --native-flares): the lens flares' sprites native, their occlusion tests that draw nothing left out */
+#include "dc_bench.h"
+#include "dc_xbox_native.h"
+#endif
 
 /* ---------- constants */
 
@@ -184,6 +189,10 @@ static struct
 	struct widget_sprite_batch_vertex vertices[4];
 } widget_sprite_batch[WIDGET_SPRITE_BATCH_MAXIMUM];
 static short widget_sprite_batch_count = 0;
+#ifdef DC_LIGHT_VOLUME_NATIVE_BUILT
+typedef char widget_sprite_batch_native_size_assert[
+	sizeof(widget_sprite_batch[0]) == sizeof(struct dc_native_widget_sprite) ? 1 : -1];
+#endif
 static boolean widget_sprite_batching = FALSE;
 
 /* port: draws the sprites batched (widget_sprite_batch) */
@@ -195,6 +204,16 @@ static void rasterizer_widget_draw_sprite_batch(
 
 	if (!widget_sprite_batch_count)
 		return;
+#ifdef DC_LIGHT_VOLUME_NATIVE_BUILT
+	/* port: (phase PSK's LVK, build.py --light-volume-native) the batch drawn natively, the glow type's draw from
+	registers made from it (dc_xbox_native.c dc_native_widget_sprites): the same arithmetic */
+	if (DC_LIGHT_VOLUME_NATIVE &&
+		dc_native_widget_sprites((struct dc_native_widget_sprite const *)widget_sprite_batch, widget_sprite_batch_count))
+	{
+		widget_sprite_batch_count = 0;
+		return;
+	}
+#endif
 	IDirect3DDevice8_Begin(global_d3d_device, D3DPT_QUADLIST);
 	for (sprite_index = 0; sprite_index < widget_sprite_batch_count; sprite_index++)
 	{
@@ -236,6 +255,11 @@ long _rasterizer_widget_get_occlusion_test_result(
 {
 	long occlusion_test_result = NONE;
 
+#ifdef HALO_DREAMCAST
+	/* port: phase N45: the device's answer is "all seen" (D3DDevice_GetVisibilityTestResult), not asked for */
+	if (DC_NATIVE_FLARES && rasterizer_debug_options.lens_flare_occlusion_enabled)
+		return 1000000;
+#endif
 	if (rasterizer_debug_options.lens_flare_occlusion_enabled)
 	{
 		boolean success;
@@ -826,8 +850,21 @@ void _rasterizer_widget_draw_sprite3d(
 	{
 		if (rotation != 0.0f)
 		{
-			cos_theta = (real)cos(DEGREES_TO_RADIANS(rotation));
-			sin_theta = (real)sin(DEGREES_TO_RADIANS(rotation));
+#ifndef DC_FLARES_LEAN
+#define DC_FLARES_LEAN 0
+#endif
+			/* port: (--flares-lean, dc_bench.h) in single precision: the SH-4's double cos and sin are library code
+			many times slower, and the result is a float either way */
+			if (DC_FLARES_LEAN)
+			{
+				cos_theta = cosf((real)DEGREES_TO_RADIANS(rotation));
+				sin_theta = sinf((real)DEGREES_TO_RADIANS(rotation));
+			}
+			else
+			{
+				cos_theta = (real)cos(DEGREES_TO_RADIANS(rotation));
+				sin_theta = (real)sin(DEGREES_TO_RADIANS(rotation));
+			}
 			match_assert(
 				"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_widgets.c",
 				437,
@@ -880,6 +917,25 @@ void _rasterizer_widget_draw_sprite3d(
 			widget_sprite_batch_count++;
 			return;
 		}
+#ifdef HALO_DREAMCAST
+		/* port: phase N45 (build.py --native-flares): the quad's corners as the fan below sends them, drawn natively
+		(--native-flares-check: kept for the glow type's draw to compare) */
+		if (DC_NATIVE_FLARES)
+		{
+			float corner_x[4], corner_y[4];
+
+			corner_x[0] = projected_center.x - scale_x * axis_x;
+			corner_y[0] = projected_center.y - scale_y * axis_y;
+			corner_x[1] = projected_center.x + scale_x * axis_y;
+			corner_y[1] = projected_center.y - scale_y * axis_x;
+			corner_x[2] = projected_center.x + scale_x * axis_x;
+			corner_y[2] = projected_center.y + scale_y * axis_y;
+			corner_x[3] = projected_center.x - scale_x * axis_y;
+			corner_y[3] = projected_center.y + scale_y * axis_x;
+			if (dc_native_flare_sprite(corner_x, corner_y, projected_center.z, color))
+				return;
+		}
+#endif
 		IDirect3DDevice8_Begin(
 			global_d3d_device,
 			D3DPT_TRIANGLEFAN);
@@ -985,7 +1041,13 @@ long _rasterizer_widget_submit_occlusion_test(
 				32767.0f)));
 
 			pixel_count = MAX(0, (x1 - x0) * (y1 - y0));
-			if (pixel_count > 0)
+			/* port: phase N45: the test draws nothing (glow_draw leaves a colour-write-off fan out) and its answer is
+			"all seen" (the device's stub): not sent */
+			if (pixel_count > 0
+#ifdef HALO_DREAMCAST
+				&& !DC_NATIVE_FLARES
+#endif
+				)
 			{
 				IDirect3DDevice8_BeginVisibilityTest(global_d3d_device);
 				IDirect3DDevice8_Begin(

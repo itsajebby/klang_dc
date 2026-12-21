@@ -108,6 +108,9 @@ symbols in this file:
 #include "units/unit_definitions.h"
 #include "units/units.h"
 #include "units/vehicles.h"
+#ifdef HALO_DREAMCAST
+#include "dc_hud_half.h" /* port: (phase HA) */
+#endif
 
 /* ---------- constants */
 
@@ -634,6 +637,179 @@ static void update_motion_sensor(
 	return;
 }
 
+/* port: the native HUD's sensor (on unless build.py --no-native-hud,
+dreamcast/src/dc_native_hud.c): each contact its newest sample's blip and
+one trail quad, from where its slot was in the oldest sample kept to where
+it is, faded from the head to the tail, where the game drew ten samples
+fading and growing into a target of its own; the sweep straight onto the
+screen, within the sensor's circle. The blips' places, sizes and colours
+are render_blip's, the sweep's rasterizer_hud_motion_sensor_blip_end's */
+#ifdef HALO_DC_NATIVE_HUD
+#include "interface/interface.h"
+#include "bitmaps/bitmap_group_lookup.h"
+#include "render/render.h"
+
+boolean dc_native_hud_ready(void);
+void dc_native_hud_blip(struct bitmap_data const *bitmap, float x, float y, float radius, unsigned long argb,
+	float tail_x, float tail_y, unsigned long tail_argb);
+void dc_native_hud_sweep(struct bitmap_data const *bitmap, float x, float y, float half, float circle,
+	unsigned long argb);
+
+/* the sensor's quad's half width on the screen (the target's [-1, 1]), and
+its circle's radius in it (dc_xbox_native.c's MOTION_MASK_RADIUS) */
+#define NATIVE_SENSOR_CIRCLE (0.9f * 1.03125f)
+/* a trail no longer than this share of the sensor's radius (a slot taken
+by another contact between the samples draws none) */
+#define NATIVE_TRAIL_LONGEST 0.5f
+
+static unsigned long native_argb(
+	real_rgb_color const *color,
+	real intensity)
+{
+	unsigned long r = (unsigned long)(PIN(color->red * intensity, 0.0f, 1.0f) * 255.0f + 0.5f);
+	unsigned long g = (unsigned long)(PIN(color->green * intensity, 0.0f, 1.0f) * 255.0f + 0.5f);
+	unsigned long b = (unsigned long)(PIN(color->blue * intensity, 0.0f, 1.0f) * 255.0f + 0.5f);
+
+	return 0xFF000000UL | r << 16 | g << 8 | b;
+}
+
+/* render_blip's place of a sample's blip, in the sensor's target ([-1, 1]
+across it): FALSE when it is out of range */
+static boolean native_blip_place(
+	struct motion_sensor_datum const *sensor,
+	real_point2d const *point,
+	real relative_scale,
+	real_point2d *place)
+{
+	real_point2d blip_position = *point;
+	real range = hud_globals->defaults.motion_sensor_range;
+	real distance_squared;
+	real distance;
+	real mapped;
+
+	rotate_vector2d((real_vector2d const *)&blip_position, sine(-sensor->yaw), cosine(-sensor->yaw),
+		(real_vector2d *)&blip_position);
+	distance_squared = magnitude_squared2d((real_vector2d const *)&blip_position);
+	if (distance_squared >= range * range)
+		return FALSE;
+	distance = square_root(distance_squared);
+	if (distance < 0.015625f)
+		distance = 0.015625f;
+	mapped = range * (real)pow(distance / range, 0.7) * relative_scale / distance;
+	/* (rasterizer_hud_motion_sensor_blip_draw's scale into the target) */
+	place->x = blip_position.x * mapped * -0.03125f;
+	place->y = blip_position.y * mapped * -0.03125f;
+	return TRUE;
+}
+
+static void render_motion_sensor_native(
+	short local_player_index,
+	boolean in_multiplayer,
+	point2d const *reference)
+{
+	director_perspective perspective = director_get_perspective(local_player_index);
+	struct motion_sensor_player *player;
+	struct bitmap_data *blip_bitmap;
+	struct bitmap_data *large_blip_bitmap;
+	struct bitmap_data *sweep_bitmap;
+	real relative_scale;
+	real radius;
+	real center_x;
+	real center_y;
+	short newest;
+	short blip_index;
+
+	if (perspective == _director_perspective_neutral || perspective == _director_perspective_scripted)
+		return;
+	player = get_motion_sensor_data(local_player_index);
+	relative_scale = hud_globals->defaults.motion_sensor_scale / hud_globals->defaults.motion_sensor_range;
+	blip_player_index = local_player_index;
+	game_engine_motion_sensor_viewer(local_player_index);
+	scale[0] = in_multiplayer ? 0.75f : 1.0f;
+	center_point.x = (real)reference->x;
+	center_point.y = (real)reference->y;
+	blip_bitmap = bitmap_group_try_and_get_bitmap(interface_get_tag_index(_interface_bitmap_motion_blip), 0);
+	large_blip_bitmap = bitmap_group_try_and_get_bitmap(interface_get_tag_index(_interface_bitmap_iface_map1), 0);
+	sweep_bitmap = bitmap_group_try_and_get_bitmap(interface_get_tag_index(_interface_bitmap_motion_sweep), 0);
+	/* (the target on the screen, rasterizer_hud_motion_sensor_blip_end's) */
+	radius = local_player_count() > 1 ? 32.0f : 42.0f;
+	center_x = center_point.x + render.camera.viewport_bounds.x0;
+	center_y = center_point.y + render.camera.viewport_bounds.y0;
+	newest = motion_sensor_globals->active_sensor_index;
+
+	if (sweep_bitmap)
+	{
+		real_rgb_color sweep_color = { 0.4588f, 0.7294f, 1.0f };
+
+		dc_native_hud_sweep(sweep_bitmap, center_x, center_y, radius * 1.03125f / sweep_theta,
+			radius * NATIVE_SENSOR_CIRCLE, native_argb(&sweep_color, 1.0f));
+	}
+	if (!blip_bitmap)
+		return;
+	for (blip_index = 0; blip_index < MAXIMUM_MOTION_SENSOR_BLIPS; blip_index++)
+	{
+		struct motion_sensor_datum *sensor = &player->sensor_data[newest];
+		struct motion_sensor_blip *blip = &sensor->blips[blip_index];
+		real_point2d head, tail, point;
+		real size;
+		short history_index;
+		boolean trailed = FALSE;
+
+		if (blip->type == _blip_type_none)
+			continue;
+		tiny_point2d_get(&blip->position, &point);
+		if (!native_blip_place(sensor, &point, relative_scale, &head))
+			continue;
+		/* (the oldest sample kept of the same slot and type, elsewhere) */
+		for (history_index = MOTION_SENSOR_HISTORY_COUNT - 1; history_index > 0 && !trailed; history_index--)
+		{
+			struct motion_sensor_datum *older = &player->sensor_data[(newest - history_index +
+				MOTION_SENSOR_HISTORY_COUNT) % MOTION_SENSOR_HISTORY_COUNT];
+			struct motion_sensor_blip *old = &older->blips[blip_index];
+
+			if (old->type != blip->type)
+				continue;
+			tiny_point2d_get(&old->position, &point);
+			if (native_blip_place(older, &point, relative_scale, &tail) &&
+				(tail.x - head.x) * (tail.x - head.x) + (tail.y - head.y) * (tail.y - head.y) <
+					NATIVE_TRAIL_LONGEST * NATIVE_TRAIL_LONGEST)
+			{
+				trailed = TRUE;
+			}
+		}
+		if (!trailed)
+			tail = head;
+		size = blip_size_get(blip->size) + 1.0f;
+		dc_native_hud_blip(blip_bitmap, center_x + head.x * radius, center_y - head.y * radius,
+			size * 0.0625f * radius, native_argb(&blip_colors[blip->type], 1.0f),
+			center_x + tail.x * radius, center_y - tail.y * radius, native_argb(&blip_colors[blip->type], 0.0f));
+	}
+	if (large_blip_bitmap)
+	{
+		struct motion_sensor_datum *sensor = &player->sensor_data[newest];
+
+		for (blip_index = 0; blip_index < sensor->custom_blip_count; blip_index++)
+		{
+			if (game_engine_get_goal_in_use((short)sensor->custom_blip_goal_indices[blip_index]))
+			{
+				real_point2d point, head;
+				real pulse = (real)((sin((real)game_time_get() * 0.104719733f) + 1.0) * (1.0 / 3.0) + 1.0);
+				real size = blip_size_get(_hud_blip_type_medium) + pulse;
+
+				tiny_point2d_get(&sensor->custom_blips[blip_index], &point);
+				if (native_blip_place(sensor, &point, relative_scale, &head))
+				{
+					float x = center_x + head.x * radius, y = center_y - head.y * radius;
+
+					dc_native_hud_blip(large_blip_bitmap, x, y, size * 0.0625f * radius,
+						native_argb(&blip_colors[_blip_type_custom], 1.0f), x, y, 0);
+				}
+			}
+		}
+	}
+}
+#endif
+
 static void render_motion_sensor(
 	short local_player_index,
 	boolean in_multiplayer,
@@ -648,6 +824,14 @@ static void render_motion_sensor(
 	short history_index;
 
 	csmemset(stack_buffer, 0x62, sizeof(stack_buffer));
+#ifdef HALO_DC_NATIVE_HUD
+	/* port: (render_motion_sensor_native, above) */
+	if (dc_native_hud_ready())
+	{
+		render_motion_sensor_native(local_player_index, in_multiplayer, reference);
+		goto render_motion_sensor_done;
+	}
+#endif
 	perspective = director_get_perspective(local_player_index);
 	if (perspective == _director_perspective_neutral ||
 		perspective == _director_perspective_scripted)
@@ -778,10 +962,24 @@ void motion_sensor_draw_screen(
 	{
 		update_motion_sensor(local_player_index);
 		render_motion_sensor(local_player_index, in_multiplayer, pt);
+#ifdef HALO_DC_HUD_HALF_RATE_ANY
+		dc_hud_half_sensor_drawn = 1; /* port: (phase HA: its history updated again on a replayed frame) */
+#endif
 	}
 
 	return;
 }
+
+#ifdef HALO_DC_HUD_HALF_RATE_ANY
+/* port: (phase HA, dc_hud_half.h) the view's sensor history, on a frame its drawn sensor is sent again */
+void motion_sensor_update_view(
+	short local_player_index)
+{
+	if (local_player_index != NONE)
+		update_motion_sensor(local_player_index);
+	return;
+}
+#endif
 
 void motion_sensor_tick(
 	void)

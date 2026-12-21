@@ -2243,6 +2243,27 @@ static void progress_bar_load_loading_texture(
 	unsigned long *pixels;
 	FILE *file;
 
+#ifdef HALO_DREAMCAST
+	/* port: the picture is a map pack's, which a Dreamcast disc has none of.
+	Without it the texture is left clear (transparent black, which the
+	screen's additive blend draws as nothing), so a clear 16x16 texture
+	draws the same, without the 300 KB of main memory that 320x240 took at
+	the load's peak (an internal note) */
+	csstrcpy(map_directory, cache_files_map_directory());
+	sprintf(source_path, "z%sloading.tga", map_directory + 1);
+	file= fopen(source_path, "rb");
+	IDirect3DDevice8_CreateTexture(global_d3d_device, file ? 320 : 16, file ? 240 : 16, 1, 0, D3DFMT_LIN_A8B8G8R8,
+		0, texture);
+	if (!*texture)
+	{
+		if (file)
+			fclose(file);
+		return;
+	}
+	IDirect3DTexture8_LockRect(*texture, 0, &locked_rect, NULL, 0);
+	IDirect3DTexture8_GetLevelDesc(*texture, 0, &surface_description);
+	pixels= locked_rect.pBits;
+#else
 	IDirect3DDevice8_CreateTexture(global_d3d_device, 320, 240, 1, 0, D3DFMT_LIN_A8B8G8R8, 0, texture);
 	IDirect3DTexture8_LockRect(*texture, 0, &locked_rect, NULL, 0);
 	IDirect3DTexture8_GetLevelDesc(*texture, 0, &surface_description);
@@ -2250,6 +2271,7 @@ static void progress_bar_load_loading_texture(
 	csstrcpy(map_directory, cache_files_map_directory());
 	sprintf(source_path, "z%sloading.tga", map_directory + 1);
 	file= fopen(source_path, "rb");
+#endif
 	if (file)
 	{
 		image.width= 0;

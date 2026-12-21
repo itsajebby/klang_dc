@@ -159,6 +159,12 @@ boolean collision_bsp_test_pill(
 	real radius,
 	real maximum_t,
 	struct collision_bsp_test_pill_result *result);
+/* port: the kept answers of collision_bsp_test_sphere forgotten (--sphere-memo: a bsp loaded or let go) */
+void collision_bsp_sphere_memo_flush(
+	void);
+/* port: (N58's D, --sphere-walk: the kept walks' beginnings forgotten with the map's bsp) */
+void collision_bsp_sphere_walk_flush(
+	void);
 boolean collision_bsp_test_sphere(
 	struct collision_bsp const *bsp,
 	short breakable_surface_count,
@@ -175,6 +181,62 @@ boolean collision_bsp_test_vector(
 	real_vector3d const *vector,
 	real maximum_t,
 	struct collision_bsp_test_vector_result *result);
+
+/* port: phase N17's blocker checks: the same answers from a kept copy of the surface's plane and polygon */
+boolean collision_bsp_blocker_blocks_segment(
+	struct collision_bsp const *bsp,
+	long surface_index,
+	real_point3d const *point,
+	real_vector3d const *vector);
+
+#if defined(HALO_DC_OCCLUSION_CONE) || defined(HALO_DC_OCCLUSION_CONE_CHECK)
+/* port: --occlusion-cone (phase N159, N157's CT): TRUE when the surface's kept polygon hides, with a margin, every segment
+from eye to 0.99 of the way to any point of the sphere: every sample of the object occlusion test is then blocked by it */
+boolean collision_bsp_blocker_hides_sphere(
+	struct collision_bsp const *bsp,
+	long surface_index,
+	real_point3d const *eye,
+	real_point3d const *center,
+	real radius);
+#endif
+
+#if defined(HALO_DC_OCCLUSION_BATCH) || defined(HALO_DC_OCCLUSION_BATCH_CHECK) || defined(HALO_DC_SMALL_WINS_7_AB)
+struct compact_blocker;
+struct compact_blocker const *collision_bsp_blocker_get(
+	struct collision_bsp const *bsp,
+	long surface_index);
+boolean collision_bsp_blocker_entry_blocks_segment(
+	struct collision_bsp const *bsp,
+	struct compact_blocker const *blocker,
+	long surface_index,
+	real_point3d const *point,
+	real_vector3d const *vector);
+#endif
+
+#if defined(HALO_DC_OCCLUSION_STATS) || defined(HALO_DC_OCCLUSION_BATCH) || defined(HALO_DC_OCCLUSION_BATCH_CHECK) || \
+	defined(HALO_DC_SMALL_WINS_7_AB)
+/* port: phase N57's sizing, and --occlusion-batch's: a surface sharing an edge with SURFACE_INDEX that blocks the segment, or NONE */
+long collision_bsp_neighbour_blocks_segment(
+	struct collision_bsp const *bsp,
+	long surface_index,
+	real_point3d const *point,
+	real_vector3d const *vector);
+#endif
+
+#ifdef HALO_DC_OCCLUSION_BLOCKERS_CHECK
+void collision_bsp_blocker_describe(
+	struct collision_bsp const *bsp,
+	long surface_index,
+	real_point3d const *point,
+	real_vector3d const *vector);
+#endif
+
+/* port: phase N17 (render_objects.c's object occlusion test) */
+boolean collision_bsp_surface_blocks_segment(
+	struct collision_bsp const *bsp,
+	long surface_index,
+	real_point3d const *point,
+	real_vector3d const *vector);
 
 void render_debug_collision_surface(
 	struct collision_bsp *bsp,

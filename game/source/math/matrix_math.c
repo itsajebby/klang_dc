@@ -926,15 +926,89 @@ real_plane3d *matrix4x3_inverse_transform_plane(
 	return result;
 }
 
+#if defined(HALO_DC_MATRIX_UNROLLED) || defined(HALO_DC_MATRIX_UNROLLED_AB)
+/* port: N100 K1 (build.py --matrix-unrolled; an internal note):
+the multiply below by N23's exact kernel (dc_node_kernel_sh4.S,
+dc_matrix4x3_multiply_exact): a's rotation held in registers and each
+element the same operations on the same operands in the same order ((b0 a0
++ b1 a3) + b2 a6, then times a's scale plus a's position for the last row;
+fmul then fadd, never fmac or ftrv), so the bits are the original's, without
+the loops' bookkeeping and the product's copy through the stack: 431 model
+cycles a call to 260 (CTF 4p). result may be a or b, as the callers have it. The tick's node
+matrices and markers take it too: --matrix-unrolled-check computes both and
+compares every call (unrolled C, which GCC builds in 202 instructions: 309
+cycles a call, was its first form) */
+#define MATRIX_UNROLLED_BUILT 1
+#include "dc_node_kernel.h"
+#ifdef HALO_DC_MATRIX_UNROLLED_AB
+#include "dc_bench.h"
+#define MATRIX_UNROLLED DC_AB3(DC_AB3_MATRIX_UNROLLED)
+#else
+#define MATRIX_UNROLLED 1
+#endif
+#define matrix4x3_multiply_unrolled(a, b, result) \
+	dc_matrix4x3_multiply_exact(&(a)->scale, &(b)->scale, &(result)->scale)
+
+#ifdef HALO_DC_MATRIX_UNROLLED_CHECK
+static void matrix4x3_multiply_rolled(real_matrix4x3 const *a, real_matrix4x3 const *b, real_matrix4x3 *result);
+static unsigned long matrix_unrolled_calls, matrix_unrolled_differences;
+#endif
+#endif
+
 void matrix4x3_multiply(
 	real_matrix4x3 const *a,
 	real_matrix4x3 const *b,
 	real_matrix4x3 *result)
+#ifdef HALO_DC_MATRIX_UNROLLED_CHECK
+{
+	real_matrix4x3 rolled, unrolled;
+
+	matrix4x3_multiply_rolled(a, b, &rolled);
+	matrix4x3_multiply_unrolled(a, b, &unrolled);
+	matrix_unrolled_calls++;
+	if (csmemcmp(&rolled, &unrolled, sizeof(rolled)))
+	{
+		matrix_unrolled_differences++;
+		printf("matrix-unrolled: DIFFERENCE at call %lu\n", matrix_unrolled_calls);
+	}
+	if ((matrix_unrolled_calls & 65535) == 0)
+	{
+		printf("matrix-unrolled: %lu calls compared, %lu differences\n", matrix_unrolled_calls,
+			matrix_unrolled_differences);
+	}
+	*result = rolled;
+}
+
+static void matrix4x3_multiply_rolled(
+	real_matrix4x3 const *a,
+	real_matrix4x3 const *b,
+	real_matrix4x3 *result)
+#endif
 {
 	real const *a_elements = a->n[0];
 	real const *b_elements = b->n[0];
 	real *result_elements = result->n[0];
 	real const *a_scale = &a->scale;
+
+#if defined(HALO_DC_SH4ZAM_FAST)
+	/* port: EXPERIMENTAL (build.py --sh4zam fast): through XMTRX, SH4ZAM's
+	shz_xmtrx_load_apply_store_3x4. The rows are a column-major 3x4, and
+	with a's scale 1 the product is the affine one; ftrv's sums differ from
+	the C's in the last bits */
+	if (*a_scale == 1.f)
+	{
+		halo_dc_sh4zam_matrix4x3_multiply(a_elements, b_elements, result_elements);
+		result->scale = b->scale;
+		return;
+	}
+#endif
+#if defined(MATRIX_UNROLLED_BUILT) && !defined(HALO_DC_MATRIX_UNROLLED_CHECK)
+	if (MATRIX_UNROLLED)
+	{
+		matrix4x3_multiply_unrolled(a, b, result);
+		return;
+	}
+#endif
 
 	{
 		/* the SSE block below: rows of b combine the rows of a, and the
@@ -963,6 +1037,64 @@ void matrix4x3_multiply(
 
 	return;
 }
+
+#if defined(HALO_DC_RENDER_MULTIPLY_FTRV) || defined(HALO_DC_RX_AB)
+/* port: (small-wins row 20's RX-F, N220 section 3; N100's X1; build.py --render-multiply-ftrv) the render side's 4x3
+products (the first person's pose, model_animations.c's lean walk; render_model's and render_model_lean_effect's
+relative node matrices, models.c), never the tick's: with a's scale 1, SH4ZAM's XMTRX product (ftrv: its sums are
+not the C's in the last bits, so the TA words' low bits move; the image_diff decides its tier), and the result's
+scale b's (1 times b's, as the C makes it). Otherwise matrix4x3_multiply. --render-multiply-ftrv-check makes both,
+keeps ftrv's and prints the largest difference */
+#include "dc_bench.h"
+#ifdef HALO_DC_RENDER_MULTIPLY_FTRV_CHECK
+static unsigned long render_multiply_calls, render_multiply_differ;
+static real render_multiply_worst;
+#endif
+
+void matrix4x3_multiply_render(
+	real_matrix4x3 const *a,
+	real_matrix4x3 const *b,
+	real_matrix4x3 *result)
+{
+#ifdef HALO_DC_SH4ZAM
+	if (DC_RENDER_MULTIPLY_FTRV && a->scale == 1.f)
+	{
+		real scale = b->scale;
+#ifdef HALO_DC_RENDER_MULTIPLY_FTRV_CHECK
+		real_matrix4x3 exact;
+		real const *x, *y;
+		long index;
+		boolean differ = FALSE;
+
+		matrix4x3_multiply(a, b, &exact);
+#endif
+
+		halo_dc_sh4zam_matrix4x3_multiply(a->n[0], b->n[0], result->n[0]);
+		result->scale = scale;
+#ifdef HALO_DC_RENDER_MULTIPLY_FTRV_CHECK
+		x = &exact.scale;
+		y = &result->scale;
+		for (index = 0; index < 13; index++)
+		{
+			real d = x[index] > y[index] ? x[index] - y[index] : y[index] - x[index];
+
+			if (x[index] != y[index])
+				differ = TRUE;
+			if (d > render_multiply_worst)
+				render_multiply_worst = d;
+		}
+		render_multiply_calls++;
+		render_multiply_differ += differ;
+		if (!(render_multiply_calls & 4095))
+			printf("render-multiply-ftrv-check: %lu calls, %lu not the C's bits, largest difference %g\n",
+				render_multiply_calls, render_multiply_differ, (double)render_multiply_worst);
+#endif
+		return;
+	}
+#endif
+	matrix4x3_multiply(a, b, result);
+}
+#endif
 
 real
 matrix3x3_determinant(

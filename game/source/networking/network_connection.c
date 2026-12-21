@@ -211,6 +211,7 @@ symbols in this file:
 #include "bungie_net/network/transport.h"
 #include "bungie_net/network/transport_endpoint_winsock.h"
 #include "memory/circular_queue.h"
+#include "../port/linux/game/network_counts.h" /* port: phase ND's high-water lines */
 #include "network_connection.h"
 
 /* ---------- constants */
@@ -220,6 +221,24 @@ included. The Xbox game uses the split screen player count (4), which is
 also its machine count; the native builds use their machine limit
 (port/linux/include/halo_port_limits.h). */
 #define NETWORK_CONNECTION_MAXIMUM_CLIENTS HALO_PORT_MAXIMUM_NETWORK_MACHINES
+
+/* port: (phase ND, B4) the Dreamcast network disc's reliable queues stay 8 KB each: a fight's most, Flycast, System Link,
+2 + 2 players (the high-water lines of the log): the incoming queue 8,192 of 8,192 at a joiner (the stream is read as there
+is room, so a smaller one only slows the reads), the outgoing queue 6,505 of 8,192 at the host (NH's 3.9 KB was a
+smaller game): a queue that overflows closes its connection, so neither is cut */
+#define NET_RELIABLE_INCOMING_SIZE 0x2000
+#define NET_RELIABLE_OUTGOING_SIZE 0x2000
+
+#if defined(HALO_DC_NET_QUEUE_GROW)
+/* port: (phase NQ, D173) the outgoing queue grows when a message does not fit, and goes back to NET_RELIABLE_OUTGOING_SIZE
+once it has been empty for a while. A burst, not a stall, filled it: every 900 ticks of a fight the host tells its clients
+of the objects made and deleted in a wave (one tick's reliable messages 6,616 bytes, the next's the same), and a host's own
+client is behind a 4 KB loopback ring that its game reads once a frame, so 13 KB in two ticks was 1 KB past the ring and
+8 KB queue (Boarding Action 2 + 2's tick 5,401, link and Live). The most a peer's stalled reads may hold is
+NET_RELIABLE_OUTGOING_GROWN_SIZE: past it the connection is dropped as before. */
+#define NET_RELIABLE_OUTGOING_GROWN_SIZE 0x8000
+#define NET_RELIABLE_OUTGOING_SHRINK_MILLISECONDS 5000
+#endif
 
 enum
 {
@@ -990,7 +1009,13 @@ static struct network_connection *network_connection_create_client_from_endpoint
 		connection->reliable_endpoint = reliable_endpoint;
 		connection->reliable_incoming_queue = circular_queue_new(
 			"incoming-reliable",
+#if defined(HALO_DC_NETWORK_MP) || defined(HALO_DC_MENU_START) /* port: and the menus' split screen (phase MSS) */
+			/* port: 8 KB on the Dreamcast's network disc (read as there is
+			room; LAN M1) */
+			NET_RELIABLE_INCOMING_SIZE);
+#else
 			0x8000);
+#endif
 		if (!connection->reliable_incoming_queue)
 		{
 			network_connection_delete(connection);
@@ -1079,6 +1104,7 @@ static boolean network_connection_idle_client_reliable_endpoint(
 			error(_error_silent, "circular_queue_queue_data() failed");
 			success = FALSE;
 		}
+		NET_PEAK("reliable incoming queue", circular_queue_size(connection->reliable_incoming_queue), NET_RELIABLE_INCOMING_SIZE);
 		free_space = circular_queue_free_space(connection->reliable_incoming_queue);
 	}
 
@@ -1124,8 +1150,17 @@ struct network_connection *network_connection_new(
 			{
 				connection = &server->connection;
 				reliable_queue_size = 0;
-				/* room for every machine's input datagrams between two idles */
+				/* room for every machine's input datagrams between two idles
+				(port: 4 KB on the Dreamcast's network disc, three datagrams
+				of at most 1,264 bytes: the reads wait for room, and empty it
+				every frame;
+				128 KB, for 128 players, was a quarter of the heap a map has;
+				LAN M1) */
+#if defined(HALO_DC_NETWORK_MP) || defined(HALO_DC_MENU_START) /* port: and the menus' split screen (phase MSS) */
+				unreliable_queue_size = 0x1000;
+#else
 				unreliable_queue_size = 0x20000;
+#endif
 			}
 			else
 			{
@@ -1142,13 +1177,25 @@ struct network_connection *network_connection_new(
 			0xB6);
 		if (connection)
 		{
-			/* a few seconds of per-tick updates of 128 players (3.9 KB each) */
+			/* a few seconds of per-tick updates of 128 players (3.9 KB each)
+			(port: 8 KB on the Dreamcast's network disc, two of the largest
+			messages: the stream is read as there is room, and the queue
+			emptied every frame; LAN M1) */
+#if defined(HALO_DC_NETWORK_MP) || defined(HALO_DC_MENU_START) /* port: and the menus' split screen (phase MSS) */
+			reliable_queue_size = NET_RELIABLE_INCOMING_SIZE;
+#else
 			reliable_queue_size = 0x40000;
+#endif
 			/* room for the host's per-tick datagrams (up to
 			DATAGRAM_MAXIMUM_SIZE each) of a slow frame or a hitch: the Xbox
 			game's 0x640 held one, and what the host sent waited in the
-			socket, later every frame */
+			socket, later every frame (port: 4 KB, three of them, on the
+			Dreamcast's network disc) */
+#if defined(HALO_DC_NETWORK_MP) || defined(HALO_DC_MENU_START) /* port: and the menus' split screen (phase MSS) */
+			unreliable_queue_size = 0x1000;
+#else
 			unreliable_queue_size = 0x20000;
+#endif
 		}
 	}
 
@@ -1819,6 +1866,46 @@ boolean network_connection_idle(
 
 /* ---------- private code */
 
+#if defined(HALO_DC_NET_QUEUE_GROW)
+/* port: the outgoing queue made big enough to take SIZE more bytes (doubled up to NET_RELIABLE_OUTGOING_GROWN_SIZE), what
+waits moved to the new one first and the old one freed after: FALSE when it cannot be (the cap, or no heap for it) */
+static boolean network_connection_outgoing_make_room(
+	struct network_connection *connection,
+	long size)
+{
+	struct circular_queue *old_queue = connection->reliable_outgoing_queue;
+	struct circular_queue *new_queue;
+	long waiting = circular_queue_size(old_queue);
+	long capacity = old_queue->buffer_size - 1;
+
+	while (capacity - waiting < size)
+	{
+		capacity *= 2;
+	}
+	if (capacity > NET_RELIABLE_OUTGOING_GROWN_SIZE)
+	{
+		return FALSE;
+	}
+	new_queue = circular_queue_new("outgoing-reliable", capacity);
+	if (!new_queue)
+	{
+		return FALSE;
+	}
+	while (circular_queue_size(old_queue) > 0)
+	{
+		byte buffer[512];
+		long chunk = MIN(circular_queue_size(old_queue), (long)sizeof(buffer));
+
+		circular_queue_dequeue_data(old_queue, buffer, chunk, TRUE);
+		circular_queue_queue_data(new_queue, buffer, chunk);
+	}
+	circular_queue_delete(old_queue);
+	connection->reliable_outgoing_queue = new_queue;
+	NET_PEAK("reliable outgoing queue grown", capacity, NET_RELIABLE_OUTGOING_GROWN_SIZE);
+	return TRUE;
+}
+#endif
+
 /* the message after what the stream has waiting; FALSE when the stream is
 lost (the caller closes the connection) */
 static boolean network_connection_write_reliable(
@@ -1863,10 +1950,17 @@ static boolean network_connection_write_reliable(
 		if (!connection->reliable_outgoing_queue)
 		{
 			/* a few seconds of what a host sends a machine joining a game in
-			progress */
+			progress (port: 8 KB on the Dreamcast's network disc, past a
+			stream's own buffer (KOS's TCP: 16 KB, dc_kos_sockets.c), where it
+			held under 1 KB hosting alone; each connection's 256 KB, a host's
+			and its own client's, was half the heap a map has; LAN M1) */
 			connection->reliable_outgoing_queue = circular_queue_new(
 				"outgoing-reliable",
+#if defined(HALO_DC_NETWORK_MP) || defined(HALO_DC_MENU_START) /* port: and the menus' split screen (phase MSS) */
+				NET_RELIABLE_OUTGOING_SIZE);
+#else
 				0x40000);
+#endif
 			if (!connection->reliable_outgoing_queue)
 			{
 				return FALSE;
@@ -1879,11 +1973,36 @@ static boolean network_connection_write_reliable(
 		if (!circular_queue_queue_data(
 			connection->reliable_outgoing_queue,
 			(byte const *)message + bytes_sent,
-			buffer_size - bytes_sent))
+			buffer_size - bytes_sent)
+#if defined(HALO_DC_NET_QUEUE_GROW)
+			&& !(network_connection_outgoing_make_room(connection, buffer_size - bytes_sent) &&
+				circular_queue_queue_data(
+					connection->reliable_outgoing_queue,
+					(byte const *)message + bytes_sent,
+					buffer_size - bytes_sent))
+#endif
+			)
 		{
 			error(_error_silent, "the reliable outgoing queue overflowed");
 			return FALSE;
 		}
+#if defined(HALO_DC_NETWORK_MP)
+		/* port: the most it has held, logged by the KB (LAN M1: its size
+		measured) */
+		{
+			void platform_log(char const *format, ...);
+			static long most;
+
+			if (circular_queue_size(connection->reliable_outgoing_queue) > most)
+			{
+				long before = most;
+
+				most = circular_queue_size(connection->reliable_outgoing_queue);
+				if ((most >> 10) != (before >> 10))
+					platform_log("network: the reliable outgoing queue holds %ld bytes, its most", most);
+			}
+		}
+#endif
 	}
 
 	return TRUE;
@@ -1930,6 +2049,20 @@ static boolean network_connection_flush_reliable(
 			return FALSE;
 		}
 	}
+
+#if defined(HALO_DC_NET_QUEUE_GROW)
+	/* a grown queue that has been empty a while goes back to the usual size */
+	if (circular_queue_size(queue) == 0 && queue->buffer_size - 1 > NET_RELIABLE_OUTGOING_SIZE &&
+		current_time - connection->reliable_outgoing_time >= NET_RELIABLE_OUTGOING_SHRINK_MILLISECONDS)
+	{
+		void platform_log(char const *format, ...);
+
+		platform_log("network: the reliable outgoing queue back to %ld bytes from %ld", (long)NET_RELIABLE_OUTGOING_SIZE,
+			(long)(queue->buffer_size - 1));
+		circular_queue_delete(queue);
+		connection->reliable_outgoing_queue = circular_queue_new("outgoing-reliable", NET_RELIABLE_OUTGOING_SIZE);
+	}
+#endif
 
 	return TRUE;
 }

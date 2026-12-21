@@ -46,22 +46,47 @@ turns the reverb off; audio.enabled = false skips opening a device
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef HALO_DREAMCAST
+/* port: the voices play on the AICA's channels (dreamcast/src/dc_aica_sound.c) */
+#include "dc_aica_sound.h"
+#include "dc_sound_fixes.h" /* port: phase SND: N145's four fixes, SND_FIX_x */
+#endif
 
 #define OUTPUT_RATE 48000
 #define OUTPUT_CHANNELS 2
+#ifdef HALO_DREAMCAST
+/* port: the game queues 4 packets a stream (sound_dsound_xbox.c's
+MAXIMUM_SOUND_PACKETS); 64 took 2.5 KB of each of its 81 voices */
+#define MAXIMUM_STREAM_PACKETS 8
+#else
 #define MAXIMUM_STREAM_PACKETS 64
+#endif
 #define MIX_CHUNK_FRAMES 1024
 
 #define XBOX_ADPCM_BLOCK_BYTES 36
 #define XBOX_ADPCM_BLOCK_SAMPLES 64
 
 /* the resampler (resampling) */
+#ifdef HALO_DREAMCAST
+/* port: the Dreamcast's low pass is 8 taps at 64 phases, not 48 at 256
+(the tables took 122 KB, and each voice's history 2 KB; a 48-tap sinc a
+sample is more than its CPU has for 81 voices anyway) */
+#define RESAMPLER_ZERO_CROSSINGS 4
+#define RESAMPLER_TABLE_STEPS 64
+#else
 #define RESAMPLER_ZERO_CROSSINGS 24
 #define RESAMPLER_TABLE_STEPS 256
+#endif
 #define RESAMPLER_CUTOFF 0.96
 #define RESAMPLER_KAISER_BETA 6.5
 #define RESAMPLER_MAXIMUM_STRETCH 2
+#ifdef HALO_DREAMCAST
+/* port: (RESAMPLER_ZERO_CROSSINGS) the 2 * 4 * RESAMPLER_MAXIMUM_STRETCH
+frames the low pass reaches, with room */
+#define RESAMPLER_HISTORY 32
+#else
 #define RESAMPLER_HISTORY 128
+#endif
 #if defined(__GNUC__) || defined(__clang__)
 #define RESAMPLER_ALIGNED __attribute__((aligned(16)))
 #else
@@ -74,9 +99,40 @@ struct voice_packet
 {
 	XMEDIAPACKET packet;
 	short *samples;           /* interleaved, source channel count */
+#ifdef HALO_DREAMCAST
+	/* port: or a converted sound's, the AICA's own (dc_aica_packet_converted):
+	its blob in the sound cache, and the first of its frames the packet
+	holds */
+	const struct dc_aica_blob *blob;
+	unsigned long first_frame;
+#endif
 	unsigned long frames;
 	BOOL finished;            /* played out by the mixer, not yet completed */
 };
+
+#if defined(HALO_DC_SOUND_GAINS) || defined(HALO_DC_SOUND_ITEMS_AB) || defined(SND_B_BUILT) || defined(HALO_DC_PROBE_N145_COUNT)
+/* port: phase N50's D (build.py --sound-gains-on-change, or the A/B window of --sound-items-ab): voice_gains is
+a pure function of the voice's own numbers, the listener's, the environment's and the master volume and reverb
+switch, so a voice's last answer stands while none of them changed: kept with its inputs, which are compared
+(a word each, bitwise: the same bits give the same answer; --sound-gains-check makes it fresh and compares).
+The listener's, the environment's and the switches' are made one key an update (gains_epoch_update) */
+struct gains_key
+{
+	DWORD channels, has_3d, mode, stereo_positioned;
+	float position[3];
+	float minimum_distance, maximum_distance;
+	LONG direct, direct_hf, room, room_hf;
+	float room_rolloff_factor, volume, mix_left, mix_right, stereo_pan, stereo_distance, stereo_distance_fade;
+};
+
+struct gains_memo
+{
+	struct gains_key key;
+	unsigned long epoch;
+	float left, right, room, direct_lowpass, room_lowpass;
+	BOOL valid;
+};
+#endif
 
 struct sdl_stream
 {
@@ -144,10 +200,72 @@ struct sdl_stream
 	/* the direct path's low pass, for each channel, and the room send's */
 	float direct_lowpass[2];
 	float room_lowpass;
+#ifdef HALO_DREAMCAST
+	/* port: its AICA channels (dc_aica_sound.h) */
+	struct dc_aica_voice aica;
+#if defined(HALO_DC_SOUND_GAINS) || defined(HALO_DC_SOUND_ITEMS_AB) || defined(SND_B_BUILT) || defined(HALO_DC_PROBE_N145_COUNT)
+	/* port: phase N50's D: the gains made last and what they were made from (voice_gains_kept) */
+	struct gains_memo gains;
+#endif
+#if defined(HALO_DC_SOUND_UPDATE_20) || defined(HALO_DC_SOUND_ITEMS_AB)
+	/* port: phase N50's C: the voice stopped with nothing to play, not stopped again until a packet comes */
+	BOOL idle_stopped;
+#endif
+#if defined(SND_C_BUILT) || defined(HALO_DC_PROBE_N145_COUNT)
+	/* port: phase SND's C' (N145): FALSE once the game's channel has queued its sound's last packet (its completion callback
+	queues nothing more: dsound_sdl_stream_set_more) */
+	BOOL no_more;
+#endif
+#ifdef SND_A_BUILT
+	/* port: phase SND's A (N145): made the serial'th (the list's order is the serials', newest first), and whether it
+	is in active_streams */
+	unsigned long serial;
+	BOOL listed;
+#endif
+#endif
 };
 
 static pthread_mutex_t mixer_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct sdl_stream *streams;
+
+#ifdef SND_A_BUILT
+/* port: phase SND's A (N145): the streams an update has to visit, in the list's order: those with packets or channels,
+and an idle one until it has been stopped once (the Flycast fight walked 81 streams an update, 67 of them idle
+and stopped, each a few cold lines). With the mixer's lock. Past ACTIVE_MOST the whole list is walked */
+#define ACTIVE_MOST 128
+static struct sdl_stream *active_streams[ACTIVE_MOST];
+static int active_count, active_overflow;
+static unsigned long stream_serials;
+
+static void active_add(struct sdl_stream *stream)
+{
+	int index;
+
+	if (stream->listed || active_overflow)
+		return;
+	if (active_count == ACTIVE_MOST)
+	{
+		active_overflow = 1;
+		return;
+	}
+	for (index = active_count; index > 0 && active_streams[index - 1]->serial < stream->serial; index--)
+		active_streams[index] = active_streams[index - 1];
+	active_streams[index] = stream;
+	active_count++;
+	stream->listed = TRUE;
+}
+
+static void active_remove(struct sdl_stream *stream)
+{
+	int index, kept = 0;
+
+	for (index = 0; index < active_count; index++)
+		if (active_streams[index] != stream)
+			active_streams[kept++] = active_streams[index];
+	active_count = kept;
+	stream->listed = FALSE;
+}
+#endif
 
 /* the listener, in DirectSound's left-handed +y up space */
 static struct
@@ -174,11 +292,26 @@ static unsigned long environment_serial;
 /* audio.reverb */
 static BOOL reverb_enabled = TRUE;
 
+#ifdef HALO_DC_PROBE_N152_APPROX
+float halo_dc_n152_pow10f(float x); /* dreamcast/src/dc_n152_probe.c */
+void halo_dc_n152_sincosf(float radians, float *sine, float *cosine);
+#endif
+
 static float gain_from_millibels(LONG millibels)
 {
 	if (millibels <= DSBVOLUME_MIN)
 		return 0.0f;
+#ifdef HALO_DC_PROBE_N152
+	/* port: PROBE (phase N152): powf(x, 0) is 1 for every x (C99 F.9.4.4), so a voice at full level makes no call */
+	if (!millibels)
+		return 1.0f;
+#endif
+#ifdef HALO_DC_PROBE_N152_APPROX
+	/* port: PROBE (phase N152, tier 2): SH4ZAM's shz_pow10f, 3.9% largest relative error (0.33 dB) */
+	return halo_dc_n152_pow10f((float)millibels / 2000.0f);
+#else
 	return powf(10.0f, (float)millibels / 2000.0f);
+#endif
 }
 
 /* value, or 0 once it is far too small to hear: the state of a filter or of
@@ -193,6 +326,20 @@ static float flush_denormal(float value)
 output rate holds */
 static float frequency_cosine(float frequency)
 {
+#ifdef HALO_DC_PROBE_N152
+	/* port: PROBE (phase N152): the environment's HF reference is the one frequency every voice asks for, so its
+	cosine is kept by its input (the same bits) */
+	static float last_frequency = -1.0f, last_cosine;
+
+	if (frequency == last_frequency)
+		return last_cosine;
+	last_frequency = frequency;
+	if (frequency < 20.0f)
+		frequency = 20.0f;
+	if (frequency > 0.45f * OUTPUT_RATE)
+		frequency = 0.45f * OUTPUT_RATE;
+	return last_cosine = cosf(2.0f * 3.14159265f * frequency / OUTPUT_RATE);
+#endif
 	if (frequency < 20.0f)
 		frequency = 20.0f;
 	if (frequency > 0.45f * OUTPUT_RATE)
@@ -382,8 +529,19 @@ static void spatialize(const struct sdl_stream *stream, float *left, float *righ
 			pan *= distance / stream->minimum_distance;
 		pan *= 0.75f;
 		angle = (pan + 1.0f) * 0.25f * 3.14159265f;
+#ifdef HALO_DC_PROBE_N152_APPROX
+		/* port: PROBE (phase N152, tier 2): SH4ZAM's fsca, up to about 1e-4 absolute */
+		{
+			float sine, cosine;
+
+			halo_dc_n152_sincosf(angle, &sine, &cosine);
+			*left = cosine * 1.41421356f * 0.70710678f;
+			*right = sine * 1.41421356f * 0.70710678f;
+		}
+#else
 		*left = cosf(angle) * 1.41421356f * 0.70710678f;
 		*right = sinf(angle) * 1.41421356f * 0.70710678f;
+#endif
 	}
 	*left *= attenuation * gain_from_millibels(stream->direct);
 	*right *= attenuation * gain_from_millibels(stream->direct);
@@ -401,10 +559,12 @@ static void voice_gains(const struct sdl_stream *stream, float *left, float *rig
 	*room_lowpass = 0.0f;
 	if (stream->has_3d && stream->mode != DS3DMODE_DISABLE)
 	{
-		float rolloff, cosine = frequency_cosine(environment.flHFReference);
+		/* port: phase SND's B (N145's B0): the AICA plays no low pass (dc_aica_voice_state has none): its
+		coefficients and the HF reference's cosine made only for the reverb, which the Dreamcast leaves off */
+		float rolloff, cosine = (SND_FIX_B && !reverb_enabled) ? 0.0f : frequency_cosine(environment.flHFReference);
 
 		spatialize(stream, left, right, &rolloff);
-		if (stream->direct_hf < stream->direct)
+		if (!SND_FIX_B && stream->direct_hf < stream->direct)
 			*direct_lowpass = lowpass_coefficient(gain_from_millibels(stream->direct_hf - stream->direct), cosine);
 		if (reverb_enabled)
 		{
@@ -423,11 +583,21 @@ static void voice_gains(const struct sdl_stream *stream, float *left, float *rig
 		and its room send made as a 3D voice's are (SetI3DL2Source) */
 		float angle = (stream->stereo_pan + 1.0f) * 0.25f * 3.14159265f;
 		float direct = gain_from_millibels(stream->direct);
-		float cosine = frequency_cosine(environment.flHFReference);
+		float cosine = (SND_FIX_B && !reverb_enabled) ? 0.0f : frequency_cosine(environment.flHFReference);
 
+#ifdef HALO_DC_PROBE_N152_APPROX
+		{
+			float sine, cosine;
+
+			halo_dc_n152_sincosf(angle, &sine, &cosine);
+			*left = cosine * 1.41421356f * stream->mix_left * direct;
+			*right = sine * 1.41421356f * stream->mix_right * direct;
+		}
+#else
 		*left = cosf(angle) * 1.41421356f * stream->mix_left * direct;
 		*right = sinf(angle) * 1.41421356f * stream->mix_right * direct;
-		if (stream->direct_hf < stream->direct)
+#endif
+		if (!SND_FIX_B && stream->direct_hf < stream->direct)
 			*direct_lowpass = lowpass_coefficient(gain_from_millibels(stream->direct_hf - stream->direct), cosine);
 		if (reverb_enabled)
 		{
@@ -455,6 +625,118 @@ static void voice_gains(const struct sdl_stream *stream, float *left, float *rig
 	*right *= stream->volume * master_volume;
 	*room *= stream->volume * master_volume;
 }
+
+#ifdef HALO_DREAMCAST
+#if defined(HALO_DC_SOUND_GAINS)
+#define SOUND_GAINS 1
+#elif defined(HALO_DC_SOUND_ITEMS_AB)
+extern unsigned int dc_ab_flags3;
+#define SOUND_GAINS ((dc_ab_flags3 & (1u << 2)) != 0) /* (DC_AB3_SOUND_GAINS, dc_bench.h) */
+#elif defined(SND_B_BUILT)
+#define SOUND_GAINS SND_FIX_B /* (phase SND's B: N50's D with the AICA's volumes and pans kept too) */
+#else
+#define SOUND_GAINS 0
+#endif
+
+#if defined(HALO_DC_SOUND_GAINS) || defined(HALO_DC_SOUND_ITEMS_AB) || defined(SND_B_BUILT)
+/* what the gains are made from that is not the voice's: the listener's place and way, the environment's
+numbers voice_gains reads, the master volume and the reverb's switch; the epoch moves when any changes */
+static unsigned long gains_epoch;
+
+struct gains_global
+{
+	float position[3], front[3], top[3], rolloff_factor;
+	float hf_reference, room_rolloff_factor, master_volume;
+	LONG room, room_hf;
+	BOOL reverb_enabled;
+};
+
+static void gains_epoch_update(void)
+{
+	static struct gains_global last;
+	static int started;
+	struct gains_global now;
+
+	memset(&now, 0, sizeof(now));
+	memcpy(now.position, listener.position, sizeof(now.position));
+	memcpy(now.front, listener.front, sizeof(now.front));
+	memcpy(now.top, listener.top, sizeof(now.top));
+	now.rolloff_factor = listener.rolloff_factor;
+	now.hf_reference = environment.flHFReference;
+	now.room_rolloff_factor = environment.flRoomRolloffFactor;
+	now.master_volume = master_volume;
+	now.room = environment.lRoom;
+	now.room_hf = environment.lRoomHF;
+	now.reverb_enabled = reverb_enabled;
+	if (!started || memcmp(&now, &last, sizeof(now)))
+	{
+		last = now;
+		started = 1;
+		gains_epoch++;
+	}
+}
+
+static void voice_gains_kept(struct sdl_stream *stream, float *left, float *right, float *room,
+	float *direct_lowpass, float *room_lowpass)
+{
+	struct gains_key key;
+	static unsigned long reused, differences;
+
+	memset(&key, 0, sizeof(key));
+	key.channels = stream->channels;
+	key.has_3d = stream->has_3d;
+	key.mode = stream->mode;
+	key.stereo_positioned = stream->stereo_positioned;
+	memcpy(key.position, stream->position, sizeof(key.position));
+	key.minimum_distance = stream->minimum_distance;
+	key.maximum_distance = stream->maximum_distance;
+	key.direct = stream->direct;
+	key.direct_hf = stream->direct_hf;
+	key.room = stream->room;
+	key.room_hf = stream->room_hf;
+	key.room_rolloff_factor = stream->room_rolloff_factor;
+	key.volume = stream->volume;
+	key.mix_left = stream->mix_left;
+	key.mix_right = stream->mix_right;
+	key.stereo_pan = stream->stereo_pan;
+	key.stereo_distance = stream->stereo_distance;
+	key.stereo_distance_fade = stream->stereo_distance_fade;
+	if (stream->gains.valid && stream->gains.epoch == gains_epoch && !memcmp(&stream->gains.key, &key, sizeof(key)))
+	{
+		*left = stream->gains.left;
+		*right = stream->gains.right;
+		*room = stream->gains.room;
+		*direct_lowpass = stream->gains.direct_lowpass;
+		*room_lowpass = stream->gains.room_lowpass;
+#ifdef HALO_DC_SOUND_GAINS_CHECK
+		{
+			float fresh[5];
+
+			voice_gains(stream, &fresh[0], &fresh[1], &fresh[2], &fresh[3], &fresh[4]);
+			if (fresh[0] != *left || fresh[1] != *right || fresh[2] != *room || fresh[3] != *direct_lowpass ||
+				fresh[4] != *room_lowpass)
+			{
+				if (differences++ < 8)
+					printf("sound-gains: DIFFERENCE\n");
+			}
+			if (++reused % 5000 == 1)
+				printf("sound-gains: %lu reused, %lu differences\n", reused, differences);
+		}
+#endif
+		return;
+	}
+	voice_gains(stream, left, right, room, direct_lowpass, room_lowpass);
+	stream->gains.key = key;
+	stream->gains.epoch = gains_epoch;
+	stream->gains.left = *left;
+	stream->gains.right = *right;
+	stream->gains.room = *room;
+	stream->gains.direct_lowpass = *direct_lowpass;
+	stream->gains.room_lowpass = *room_lowpass;
+	stream->gains.valid = TRUE;
+}
+#endif
+#endif
 
 /* ---------- resampling
 
@@ -624,6 +906,13 @@ static void resampler_reset(struct sdl_stream *stream)
 	stream->silence = 0;
 }
 
+/* port: packets marked finished, counted, so the completion pump (below)
+can tell at once that none has finished since it last looked */
+static unsigned long finished_marks;
+static unsigned long finished_seen;
+#define packet_mark_finished(packet) \
+	do { (packet)->finished = TRUE; __atomic_add_fetch(&finished_marks, 1, __ATOMIC_RELAXED); } while (0)
+
 static float packet_sample(const struct voice_packet *packet, unsigned long frame, unsigned long channel,
 	unsigned long channels)
 {
@@ -659,7 +948,7 @@ static BOOL take_frame(struct sdl_stream *stream, float *frame)
 			return TRUE;
 		}
 		stream->cursor = 0;
-		packet->finished = TRUE;
+		packet_mark_finished(packet);
 	}
 }
 
@@ -678,7 +967,7 @@ static BOOL voice_has_frames(struct sdl_stream *stream)
 		if (stream->cursor < packet->frames)
 			return TRUE;
 		stream->cursor = 0;
-		packet->finished = TRUE;
+		packet_mark_finished(packet);
 	}
 	return FALSE;
 }
@@ -873,6 +1162,409 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 	stream->current_room_lowpass = target_room_lowpass;
 }
 
+#ifdef HALO_DREAMCAST
+/* port: the Dreamcast plays the voices on the AICA's hardware channels
+(dreamcast/src/dc_aica_sound.c), not through this mixer: mixing every voice
+on the SH-4 took nearly a third of the main menu's instructions (a profile
+of it) before a sample was heard. Every 10 ms the sound thread hands it each
+voice's gains (voice_gains, once a voice, not a sample) and frequency; it
+reads the voice's frames from its packets (aica_voice_span), and moves its
+cursor on by the frames the AICA has played (aica_voice_advance), finishing
+the packets it passes, so the game sees its completions as it would. A
+packet of a converted sound (the map converter's, which the sound cache
+holds in place of the Xbox samples: dc_sounds.c) is the AICA's own ADPCM,
+copied into the ring as it is; any other is decoded to 16-bit PCM when the
+game submits it (stream_process). */
+
+/* where the voice's frames from skip past its cursor are: a run of them,
+all in one packet (dc_aica_sound.h) */
+static unsigned long aica_voice_span(void *owner, unsigned long skip, struct dc_aica_span *span)
+{
+	struct sdl_stream *stream = owner;
+	unsigned long position, cursor = stream->cursor;
+
+	for (position = 0; position < stream->packet_count; position++)
+	{
+		struct voice_packet *packet = &stream->packets[(stream->packet_head + position) % MAXIMUM_STREAM_PACKETS];
+		unsigned long frame = cursor, count;
+
+		if (packet->finished)
+			continue;
+		/* (the cursor is in the first packet not finished) */
+		cursor = 0;
+		if ((!packet->samples && !packet->blob) || frame >= packet->frames)
+			continue;
+		count = packet->frames - frame;
+		if (skip >= count)
+		{
+			skip -= count;
+			continue;
+		}
+		frame += skip;
+		span->blob = packet->blob;
+		span->frame = packet->first_frame + frame;
+		span->samples = packet->samples ? packet->samples + frame * stream->channels : NULL;
+		span->frames = packet->frames - frame;
+		return span->frames;
+	}
+	return 0;
+}
+
+/* the voice's cursor moved on by frames, as take_frame moves it */
+static void aica_voice_advance(void *owner, unsigned long frames)
+{
+	struct sdl_stream *stream = owner;
+	unsigned long position;
+
+	for (position = 0; position < stream->packet_count && frames; position++)
+	{
+		struct voice_packet *packet = &stream->packets[(stream->packet_head + position) % MAXIMUM_STREAM_PACKETS];
+		unsigned long left;
+
+		if (packet->finished)
+			continue;
+		left = packet->frames > stream->cursor ? packet->frames - stream->cursor : 0;
+		if (frames < left)
+		{
+			stream->cursor += frames;
+			return;
+		}
+		frames -= left;
+		stream->cursor = 0;
+		packet_mark_finished(packet);
+	}
+}
+
+/* the frames past the voice's cursor; the packets before it with none left
+are finished on the way, as voice_has_frames finishes them */
+static unsigned long aica_voice_available(struct sdl_stream *stream)
+{
+	unsigned long position, available = 0;
+	BOOL first = TRUE;
+
+	for (position = 0; position < stream->packet_count; position++)
+	{
+		struct voice_packet *packet = &stream->packets[(stream->packet_head + position) % MAXIMUM_STREAM_PACKETS];
+
+		if (packet->finished)
+			continue;
+		if (!first)
+		{
+			available += packet->frames;
+			continue;
+		}
+		if (stream->cursor >= packet->frames)
+		{
+			stream->cursor = 0;
+			packet_mark_finished(packet);
+			continue;
+		}
+		available += packet->frames - stream->cursor;
+		first = FALSE;
+	}
+	return available;
+}
+
+#if defined(HALO_DC_SOUND_UPDATE_20)
+#define SOUND_UPDATE_20 1
+#elif defined(HALO_DC_SOUND_ITEMS_AB)
+extern unsigned int dc_ab_flags3;
+#define SOUND_UPDATE_20 ((dc_ab_flags3 & (1u << 4)) != 0) /* (DC_AB3_SOUND_UPDATE_20, dc_bench.h) */
+#else
+#define SOUND_UPDATE_20 0
+#endif
+
+/* port: phase SND2 (build.py --sound-update-grid, or its A/B windows): C's update on a fixed 20 ms clock. KOS
+checks a sleep's timeout only at its scheduler's tick (100 Hz: genwait_check_timeouts from thd_schedule), so C's
+"20 ms from the update's end" woke at the third tick, about every 30 ms, and N97's fixes kept that wait. The
+deadlines here are 20 ms apart whatever the update took, as the 10 ms path's clock_nanosleep keeps them.
+--sound-wake-prompt: a new sound's signal followed by thd_pass once the mixer's lock is let go, so the sound
+thread (a priority above the game's) places it at once, not at the next tick */
+#if defined(HALO_DC_SOUND_GRID)
+#define SOUND_GRID 1
+#elif defined(HALO_DC_SOUND_ITEMS_AB)
+#define SOUND_GRID ((dc_ab_flags3 & (1u << 7)) != 0) /* (DC_AB3_SOUND_GRID, dc_bench.h) */
+#else
+#define SOUND_GRID 0
+#endif
+#if defined(HALO_DC_SOUND_ITEMS_AB)
+#define SOUND_GRID_MS ((dc_ab_flags3 & (1u << 9)) ? 30 : 20) /* (DC_AB3_SOUND_GRID_30, dc_bench.h) */
+#else
+#define SOUND_GRID_MS 20
+#endif
+/* (SND2's "is" window: only C's idle voice stopped once, at today's 10 ms rate: the console profile read
+dc_aica_voice_stop at 0.15-0.20 ms a frame, the idle voices stopped again every update) */
+#if defined(HALO_DC_SOUND_ITEMS_AB)
+#define SOUND_IDLE_ONCE (SOUND_UPDATE_20 || (dc_ab_flags3 & (1u << 10)) != 0) /* (DC_AB3_SOUND_IDLE_ONCE) */
+#else
+#define SOUND_IDLE_ONCE SOUND_UPDATE_20
+#endif
+#if defined(HALO_DC_SOUND_HALF)
+#define SOUND_HALF 1
+#elif defined(HALO_DC_SOUND_ITEMS_AB)
+#define SOUND_HALF ((dc_ab_flags3 & (1u << 11)) != 0) /* (DC_AB3_SOUND_HALF, dc_bench.h) */
+#else
+#define SOUND_HALF 0
+#endif
+#if defined(HALO_DC_SOUND_CLOSE)
+#define SOUND_CLOSE 1
+#elif defined(HALO_DC_SOUND_ITEMS_AB)
+#define SOUND_CLOSE ((dc_ab_flags3 & (1u << 12)) != 0) /* (DC_AB3_SOUND_CLOSE, dc_bench.h) */
+#else
+#define SOUND_CLOSE 0
+#endif
+#if defined(HALO_DC_SOUND_WAKE_PROMPT)
+#define SOUND_PROMPT 1
+#elif defined(HALO_DC_SOUND_ITEMS_AB)
+#define SOUND_PROMPT ((dc_ab_flags3 & (1u << 8)) != 0) /* (DC_AB3_SOUND_PROMPT, dc_bench.h) */
+#else
+#define SOUND_PROMPT 0
+#endif
+
+#if defined(HALO_DC_SOUND_UPDATE_20) || defined(HALO_DC_SOUND_ITEMS_AB)
+/* port: phase N50's C (build.py --sound-update-20ms, or the A/B window of --sound-items-ab): the update every
+20 ms where it was every 10 (the voices' leads are 81 ms at the least, 163 or 650 ms for most; a ring is fed
+at half its lead), woken at once when a stream that had no packets is given one, so that a new sound starts
+no later than before, and a voice with no packets and no channels is stopped once, not every update. KOS's
+semaphore with a timeout is the sleep: the first packet's signal ends it early */
+#include <kos/sem.h>
+#include <kos/thread.h>
+#include <arch/timer.h>
+static semaphore_t sound_wake;
+static int sound_wake_ready;
+
+static int sound_wake_signal(void)
+{
+	if (!sound_wake_ready)
+		return 0;
+	sem_signal(&sound_wake);
+	return 1;
+}
+#else
+#define sound_wake_signal() 0
+#endif
+
+#if defined(HALO_DC_SOUND_UPDATE_20) || defined(HALO_DC_SOUND_ITEMS_AB)
+/* port: SND2's close rule (--sound-close-keep, the A/B's hc window), N97's third fix of C on h2's fixed clock: a
+packet is finished only at an update after the AICA has played past it, and the game queues a stream's next packet
+when one completes, so at a chain's end its four packets can hold 21 ms. While any stream holds under 80 ms of
+queued frames past its cursor, no update is left out (N97 ran it on C's drifting wait: 17-33 ms gaps even so) */
+#define SOUND_CLOSE_MS 80
+static BOOL sound_close;
+#ifdef HALO_DC_PROBE_N145_COUNT
+static BOOL n145_close_more;
+#endif
+
+static void sound_close_note(struct sdl_stream *stream, unsigned long frequency)
+{
+	unsigned long position, frames = 0;
+	BOOL first = TRUE;
+
+#ifdef HALO_DC_PROBE_N145_COUNT
+	if (!frequency || stream->paused || !stream->packet_count || (sound_close && n145_close_more))
+		return;
+#else
+	if (!frequency || stream->paused || !stream->packet_count || sound_close)
+		return;
+#endif
+#ifdef SND_C_BUILT
+	/* port: phase SND's C' (N145): the rule is for a chain, whose next packet the completion callback queues; a
+	stream whose sound is all queued gets nothing from it (the Flycast fight: 789 of 798 updates it kept were for
+	those) */
+	if (SND_FIX_C && stream->no_more)
+		return;
+#endif
+	for (position = 0; position < stream->packet_count; position++)
+	{
+		struct voice_packet *packet = &stream->packets[(stream->packet_head + position) % MAXIMUM_STREAM_PACKETS];
+
+		if (packet->finished)
+			continue;
+		frames += first ? (packet->frames > stream->cursor ? packet->frames - stream->cursor : 0) : packet->frames;
+		first = FALSE;
+		if (frames * 1000 >= SOUND_CLOSE_MS * frequency)
+			return;
+	}
+	sound_close = TRUE;
+#ifdef HALO_DC_PROBE_N145_COUNT
+	if (!stream->no_more)
+		n145_close_more = TRUE;
+#endif
+}
+#endif
+
+#ifdef HALO_DC_PROBE_N145_COUNT
+/* port: phase N145's counts (a probe, never a play build): what of an update's per-voice work repeats */
+#include "dc_n145.h"
+static void n145_gains_note(struct sdl_stream *stream, float left, float right)
+{
+	struct gains_key key;
+
+	memset(&key, 0, sizeof(key));
+	key.channels = stream->channels;
+	key.has_3d = stream->has_3d;
+	key.mode = stream->mode;
+	key.stereo_positioned = stream->stereo_positioned;
+	memcpy(key.position, stream->position, sizeof(key.position));
+	key.minimum_distance = stream->minimum_distance;
+	key.maximum_distance = stream->maximum_distance;
+	key.direct = stream->direct;
+	key.direct_hf = stream->direct_hf;
+	key.room = stream->room;
+	key.room_hf = stream->room_hf;
+	key.room_rolloff_factor = stream->room_rolloff_factor;
+	key.volume = stream->volume;
+	key.mix_left = stream->mix_left;
+	key.mix_right = stream->mix_right;
+	key.stereo_pan = stream->stereo_pan;
+	key.stereo_distance = stream->stereo_distance;
+	key.stereo_distance_fade = stream->stereo_distance_fade;
+	dc_n145[N145_GAINS]++;
+	if (stream->has_3d && stream->mode != DS3DMODE_DISABLE)
+		dc_n145[N145_GAINS_3D]++;
+	else if (stream->channels == 2 && stream->stereo_positioned)
+		dc_n145[N145_GAINS_STEREO]++;
+	if (stream->gains.valid && !memcmp(&stream->gains.key, &key, sizeof(key)))
+		dc_n145[N145_GAINS_KEY_SAME]++;
+	if (stream->gains.valid && stream->gains.left == left && stream->gains.right == right)
+		dc_n145[N145_GAINS_OUT_SAME]++;
+	stream->gains.key = key;
+	stream->gains.left = left;
+	stream->gains.right = right;
+	stream->gains.valid = TRUE;
+}
+#endif
+
+/* every voice's gains, frequency and frames to the AICA */
+static void aica_voices_update(void)
+{
+	struct sdl_stream *stream;
+
+	{
+		/* (a wait for the game's thread to let the lock go is its time,
+		not the sound's: left out of the bench's sound line) */
+		extern void dc_bench_leave_out(int timer, unsigned long microseconds);
+		extern unsigned long long dc_bench_now(void);
+		unsigned long long asleep = dc_bench_now();
+
+		pthread_mutex_lock(&mixer_lock);
+		dc_bench_leave_out(4, (unsigned long)(dc_bench_now() - asleep));
+	}
+	dc_aica_update_begin();
+#if defined(HALO_DC_SOUND_UPDATE_20) || defined(HALO_DC_SOUND_ITEMS_AB)
+	sound_close = FALSE;
+#endif
+#ifdef HALO_DC_PROBE_N145_COUNT
+	n145_close_more = FALSE;
+#endif
+#if defined(HALO_DC_SOUND_GAINS) || defined(HALO_DC_SOUND_ITEMS_AB) || defined(SND_B_BUILT)
+	if (SOUND_GAINS)
+		gains_epoch_update();
+#endif
+#ifdef HALO_DC_PROBE_N145_COUNT
+	dc_n145[N145_UPDATES]++;
+#endif
+#ifdef SND_A_BUILT
+	int active_index = 0, active_dropped = 0;
+	const int active_walk = SND_FIX_A && !active_overflow;
+
+	for (stream = active_walk ? (active_count ? active_streams[0] : NULL) : streams; stream;
+		stream = active_walk ? (++active_index < active_count ? active_streams[active_index] : NULL) : stream->next)
+#else
+	for (stream = streams; stream; stream = stream->next)
+#endif
+	{
+		struct dc_aica_voice_state state;
+		float room, direct_lowpass, room_lowpass;
+
+#ifdef HALO_DC_PROBE_N145_COUNT
+		dc_n145[N145_STREAMS]++;
+		if (!stream->packet_count && !stream->aica.channel_count)
+			dc_n145[N145_IDLE]++;
+#endif
+		if (!stream->packet_count && !stream->aica.channel_count)
+		{
+#if defined(HALO_DC_SOUND_UPDATE_20) || defined(HALO_DC_SOUND_ITEMS_AB)
+			if (SOUND_IDLE_ONCE)
+			{
+				if (!stream->idle_stopped)
+				{
+					dc_aica_voice_stop(&stream->aica);
+					stream->idle_stopped = TRUE;
+				}
+#ifdef SND_A_BUILT
+				/* (stopped: not visited again until a packet comes, stream_process) */
+				if (active_walk)
+				{
+					stream->listed = FALSE;
+					active_dropped = 1;
+				}
+#endif
+				continue;
+			}
+#endif
+			dc_aica_voice_stop(&stream->aica);
+			continue;
+		}
+#if defined(HALO_DC_SOUND_UPDATE_20) || defined(HALO_DC_SOUND_ITEMS_AB)
+		stream->idle_stopped = FALSE;
+#endif
+#if defined(HALO_DC_SOUND_GAINS) || defined(HALO_DC_SOUND_ITEMS_AB) || defined(SND_B_BUILT)
+		if (SOUND_GAINS)
+			voice_gains_kept(stream, &state.left, &state.right, &room, &direct_lowpass, &room_lowpass);
+		else
+#endif
+		voice_gains(stream, &state.left, &state.right, &room, &direct_lowpass, &room_lowpass);
+#if defined(HALO_DC_PROBE_N145_COUNT) && !defined(SND_B_BUILT)
+		n145_gains_note(stream, state.left, state.right);
+#endif
+		state.channels = stream->channels;
+		state.frequency = stream->frequency ? stream->frequency : stream->sample_rate;
+		state.paused = stream->paused;
+		state.spatial = stream->has_3d && stream->mode != DS3DMODE_DISABLE;
+		state.available = aica_voice_available(stream);
+		dc_aica_voice_update(&stream->aica, &state);
+#if defined(HALO_DC_SOUND_UPDATE_20) || defined(HALO_DC_SOUND_ITEMS_AB)
+		if (SOUND_HALF && SOUND_CLOSE)
+			sound_close_note(stream, state.frequency);
+#endif
+	}
+#ifdef HALO_DC_SOUND_ACTIVE_CHECK
+	/* (PROBE, --sound-active-check: no stream outside the list has packets or channels) */
+	if (active_walk)
+	{
+		struct sdl_stream *check;
+		static unsigned long checked, differences;
+
+		for (check = streams; check; check = check->next)
+			if (!check->listed && (check->packet_count || check->aica.channel_count))
+			{
+				if (differences++ < 8)
+					printf("sound-active: DIFFERENCE (update)\n");
+			}
+		if (++checked % 5000 == 1)
+			printf("sound-active: %lu updates checked, %lu differences\n", checked, differences);
+	}
+#endif
+#ifdef SND_A_BUILT
+	if (active_dropped)
+	{
+		int index, kept = 0;
+
+		for (index = 0; index < active_count; index++)
+			if (active_streams[index]->listed)
+				active_streams[kept++] = active_streams[index];
+		active_count = kept;
+	}
+#endif
+	dc_aica_update_end();
+	pthread_mutex_unlock(&mixer_lock);
+	/* port: the large transfers without the lock: the game's thread takes
+	it each frame, and a DMA sleeps */
+	dc_aica_update_transfer();
+}
+#endif
+
 /* ---------- reverb
 
 The Xbox ran an I3DL2 reverb on its audio DSP (the effects image the game
@@ -901,12 +1593,25 @@ reverb out over as long and stops it. Once nothing has been sent for
 REVERB_QUIET_FRAMES and the reverberation is 120 dB down, the reverb stops
 until something is sent again (outdoors, in the menus). */
 
+#ifdef HALO_DREAMCAST
+/* port: the Dreamcast plays no reverb (audio.reverb is off: dc_config.c),
+and its buffers took 283 KB, then 28 KB (2048, 256, 512 samples); every
+index into them is masked by their size, so these smaller ones (4 KB) only
+wrap the delays should it be turned on */
+#define REVERB_DELAY_SIZE 256
+#define REVERB_TAPS 6
+#define REVERB_DIFFUSERS 4
+#define REVERB_DIFFUSER_SIZE 64
+#define REVERB_LINES 8
+#define REVERB_LINE_SIZE 64
+#else
 #define REVERB_DELAY_SIZE 32768 /* the reflections and reverb delays, 0.3 + 0.1 s at most, and the taps */
 #define REVERB_TAPS 6
 #define REVERB_DIFFUSERS 4
 #define REVERB_DIFFUSER_SIZE 1024
 #define REVERB_LINES 8
 #define REVERB_LINE_SIZE 4096
+#endif
 #define REVERB_FADE_FRAMES 4096 /* 85 ms */
 /* the input delays, then the diffusers, played out */
 #define REVERB_QUIET_FRAMES (REVERB_DELAY_SIZE + REVERB_DIFFUSERS * REVERB_DIFFUSER_SIZE)
@@ -1326,17 +2031,159 @@ static void SDLCALL audio_callback(void *userdata, SDL_AudioStream *stream, int 
 	}
 }
 
+#ifdef HALO_DREAMCAST
+/* port: the Dreamcast's thread stacks are real memory: 16 KB, what the game
+asks for its own threads (xbox_kernel.c). The AICA plays the converted
+sounds, and this thread reached 1.1 KB in bloodgulch and at the menu
+(build.py --stacks) */
+static pthread_attr_t *dc_thread_attributes(void)
+{
+	static pthread_attr_t attributes;
+	static int initialized = 0;
+
+	if (!initialized)
+	{
+		pthread_attr_init(&attributes);
+		pthread_attr_setstacksize(&attributes, 0x4000);
+		initialized = 1;
+	}
+	return &attributes;
+}
+#define DC_THREAD_ATTRIBUTES dc_thread_attributes()
+#else
+#define DC_THREAD_ATTRIBUTES NULL
+#endif
+
 /* without a device, drain voices in real time */
+#ifdef HALO_DREAMCAST
+/* port: each thread paints its stack for dreamcast/src/dc_stack.c */
+void halo_dc_stack_paint(const char *label);
+#endif
+#ifdef HALO_DC_SOUND_SND2_AB
+unsigned long dc_sound_updates, dc_sound_gap_most_us;
+#endif
 static void *silent_clock_thread(void *parameter)
 {
 	float buffer[480 * OUTPUT_CHANNELS];
 	struct timespec next;
 
 	(void)parameter;
+#ifdef HALO_DREAMCAST
+	halo_dc_stack_paint("silent clock");
+	{
+		/* port: (the sample profiler samples this thread too) */
+		extern void halo_dc_sample_profile_sound_thread(void);
+
+		halo_dc_sample_profile_sound_thread();
+	}
+#endif
 	clock_gettime(CLOCK_MONOTONIC, &next);
 	for (;;)
 	{
+#ifdef HALO_DREAMCAST
+		/* port: (played on the AICA, not mixed: aica_voices_update) */
+		(void)buffer;
+		{
+			extern void dc_bench_begin(int timer), dc_bench_end(int timer);
+
+			/* (DC_BENCH_AUDIO, dc_bench.h) */
+			dc_bench_begin(4);
+#ifdef HALO_DC_SOUND_SND2_AB
+			{
+				/* (SND2's A/B: the updates and the longest time from one's start to the next's) */
+				extern unsigned long dc_sound_updates, dc_sound_gap_most_us;
+				static unsigned long long last_us;
+				unsigned long long now_us = timer_us_gettime64();
+
+				if (last_us && now_us - last_us > dc_sound_gap_most_us)
+					dc_sound_gap_most_us = (unsigned long)(now_us - last_us);
+				last_us = now_us;
+				dc_sound_updates++;
+			}
+#endif
+#ifdef HALO_DC_PROBE_N145_COUNT
+			{
+				unsigned long long n145_start = timer_us_gettime64();
+
+				aica_voices_update();
+				dc_n145[N145_UPDATE_US] += (unsigned long)(timer_us_gettime64() - n145_start);
+			}
+#else
+			aica_voices_update();
+#endif
+			dc_bench_end(4);
+		}
+#else
 		mix(buffer, 480);
+#endif
+#if defined(HALO_DC_SOUND_UPDATE_20) || defined(HALO_DC_SOUND_ITEMS_AB)
+		if (SOUND_UPDATE_20)
+		{
+			/* (20 ms from the update's end, or sooner when a new sound's packet signals; the signals that
+			came while it ran are the one wake) */
+			if (!sound_wake_ready)
+			{
+				sem_init(&sound_wake, 0);
+				sound_wake_ready = 1;
+			}
+			if (SOUND_HALF)
+			{
+				/* (SND2's h2: today's 10 ms clock, its absolute deadlines kept, and the update after one left
+				out unless a new sound's packet signalled in the tick between: never more than 20 ms apart, a new
+				sound placed at the next tick as today) */
+				int skipped = 0;
+
+				for (;;)
+				{
+					int signalled = 0;
+
+					next.tv_nsec += 10000000L;
+					if (next.tv_nsec >= 1000000000L)
+					{
+						next.tv_nsec -= 1000000000L;
+						next.tv_sec++;
+					}
+					clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+					while (sem_trywait(&sound_wake) == 0)
+						signalled = 1;
+#ifdef HALO_DC_PROBE_N145_COUNT
+					dc_n145[N145_TICKS]++;
+					if (!skipped && signalled)
+						dc_n145[N145_KEPT_SIGNAL]++;
+					else if (!skipped && sound_close)
+					{
+						dc_n145[N145_KEPT_CLOSE]++;
+						if (!n145_close_more)
+							dc_n145[N145_KEPT_CLOSE_FINAL]++;
+					}
+#endif
+					if (skipped || signalled || sound_close || !SOUND_HALF)
+						break;
+					skipped = 1;
+				}
+				continue;
+			}
+			if (SOUND_GRID)
+			{
+				/* (SND2: to the next of the deadlines 20 ms apart (30 in the A/B's g3 window); a woken update keeps them. KOS's
+				timeout is now + the wait in its ms clock, so it falls at the deadline itself) */
+				static unsigned long long grid_next;
+				unsigned long long now = timer_ms_gettime64();
+
+				if (!grid_next || (now > grid_next && now - grid_next > 1000))
+					grid_next = now;
+				while (grid_next <= now)
+					grid_next += SOUND_GRID_MS;
+				sem_wait_timed(&sound_wake, (unsigned int)(grid_next - now));
+			}
+			else
+				sem_wait_timed(&sound_wake, 20);
+			while (sem_trywait(&sound_wake) == 0)
+				;
+			clock_gettime(CLOCK_MONOTONIC, &next);
+			continue;
+		}
+#endif
 		next.tv_nsec += 10000000L;
 		if (next.tv_nsec >= 1000000000L)
 		{
@@ -1393,7 +2240,12 @@ static void audio_start(void)
 	{
 		pthread_t thread;
 
-		pthread_create(&thread, NULL, silent_clock_thread, NULL);
+#ifdef HALO_DREAMCAST
+		/* port: the AICA's driver and channels, which the clock thread
+		feeds */
+		dc_aica_sound_initialize(aica_voice_span, aica_voice_advance);
+#endif
+		pthread_create(&thread, DC_THREAD_ATTRIBUTES, silent_clock_thread, NULL);
 		pthread_detach(thread);
 	}
 }
@@ -1431,7 +2283,7 @@ void dsound_sdl_output_device_check(void)
 
 		/* (none at all: the voices drained in real time, as at the start) */
 		platform_log("audio: cannot open an audio device (%s); sound is silent", SDL_GetError());
-		pthread_create(&thread, NULL, silent_clock_thread, NULL);
+		pthread_create(&thread, DC_THREAD_ATTRIBUTES, silent_clock_thread, NULL);
 		pthread_detach(thread);
 	}
 }
@@ -1475,11 +2327,61 @@ static void stream_complete_head(struct sdl_stream *stream, DWORD status, DWORD 
 	}
 }
 
+#ifdef HALO_DC_SOUND_ACTIVE_CHECK
+/* (PROBE, --sound-active-check: after the list's completions no stream is left with a finished head packet) */
+static void active_complete_check(void)
+{
+	struct sdl_stream *stream;
+	static unsigned long checked, differences;
+
+	for (stream = streams; stream; stream = stream->next)
+		if (stream->packet_count && stream->packets[stream->packet_head].finished)
+		{
+			if (differences++ < 8)
+				printf("sound-active: DIFFERENCE (complete)\n");
+		}
+	if (++checked % 5000 == 1)
+		printf("sound-active: %lu completions checked, %lu differences\n", checked, differences);
+}
+#endif
+
+#ifdef SND_A_BUILT
+/* port: phase SND's A (N145): the finished packets completed as the list's walk would, in its order: only a stream with
+packets has any, and every one is in active_streams. The callback lets the lock go and may queue packets (adding
+streams), so a copy is walked; a stream is never freed from a callback */
+static void active_complete(void)
+{
+	struct sdl_stream *walk[ACTIVE_MOST];
+	int index, count = active_count;
+
+	memcpy(walk, active_streams, count * sizeof(walk[0]));
+	for (index = 0; index < count; index++)
+	{
+		struct sdl_stream *stream = walk[index];
+
+		while (stream->packet_count && stream->packets[stream->packet_head].finished)
+			stream_complete_head(stream, XMEDIAPACKET_STATUS_SUCCESS, stream->packets[stream->packet_head].packet.dwMaxSize);
+	}
+}
+#endif
+
 static void streams_complete_finished(void)
 {
 	struct sdl_stream *stream;
 
 	pthread_mutex_lock(&mixer_lock);
+	finished_seen = __atomic_load_n(&finished_marks, __ATOMIC_RELAXED);
+#ifdef SND_A_BUILT
+	if (SND_FIX_A && !active_overflow)
+	{
+		active_complete();
+#ifdef HALO_DC_SOUND_ACTIVE_CHECK
+		active_complete_check();
+#endif
+		pthread_mutex_unlock(&mixer_lock);
+		return;
+	}
+#endif
 	for (stream = streams; stream; stream = stream->next)
 	{
 		while (stream->packet_count && stream->packets[stream->packet_head].finished)
@@ -1487,6 +2389,50 @@ static void streams_complete_finished(void)
 	}
 	pthread_mutex_unlock(&mixer_lock);
 }
+
+#ifdef HALO_DREAMCAST
+/* port: the packets played out completed, as DirectSoundDoWork does, at
+other points of the game thread's frame (dc_bench.c, where its lines
+change), if the mixer's lock is free (the game thread never waits on the
+sound thread for it). The game calls DirectSoundDoWork once a frame, and
+gives a voice its next packet when one completes: at the console's 60 ms
+frames, a sound that follows a short piece (an ambience's chain end, its
+last piece sent as two small packets) came a few ms after the ring had run
+out, a skip (2026-10-24). Only packets the AICA has played are completed,
+and the game's own callback queues the next; what it plays next is chosen
+where it was, in sound_render */
+void dsound_sdl_complete_finished(void)
+{
+	struct sdl_stream *stream;
+	unsigned long marks = __atomic_load_n(&finished_marks, __ATOMIC_RELAXED);
+
+	/* (nothing finished since the last walk: the streams are not walked, a
+	walk of every stream and its packet ring from cold lines that the bench
+	line changes paid about 2 ms a frame at 4 views, N7) */
+	if (marks == finished_seen)
+		return;
+	if (pthread_mutex_trylock(&mixer_lock) != 0)
+		return;
+	finished_seen = marks;
+#ifdef SND_A_BUILT
+	if (SND_FIX_A && !active_overflow)
+	{
+		active_complete();
+#ifdef HALO_DC_SOUND_ACTIVE_CHECK
+		active_complete_check();
+#endif
+		pthread_mutex_unlock(&mixer_lock);
+		return;
+	}
+#endif
+	for (stream = streams; stream; stream = stream->next)
+	{
+		while (stream->packet_count && stream->packets[stream->packet_head].finished)
+			stream_complete_head(stream, XMEDIAPACKET_STATUS_SUCCESS, stream->packets[stream->packet_head].packet.dwMaxSize);
+	}
+	pthread_mutex_unlock(&mixer_lock);
+}
+#endif
 
 /* ---------- stream interface */
 
@@ -1530,6 +2476,10 @@ static ULONG STDMETHODCALLTYPE stream_release(IDirectSoundStream *object)
 			break;
 		}
 	}
+#ifdef SND_A_BUILT
+	if (stream->listed)
+		active_remove(stream);
+#endif
 	pthread_mutex_unlock(&mixer_lock);
 	free(stream);
 	return 0;
@@ -1555,6 +2505,44 @@ static HRESULT STDMETHODCALLTYPE stream_get_status(IDirectSoundStream *object, L
 	return S_OK;
 }
 
+#ifdef HALO_DREAMCAST
+/* the tally's counts by reason, and the last sound's tag (dc_sample_profile.c
+shows them on a console's screen) */
+unsigned long halo_dc_sound_decoded[6];
+const char *halo_dc_sound_decoded_name;
+
+/* port: a tally of the packets decoded on the SH-4, by why they weren't
+converted (dc_aica_packet_converted), logged now and then */
+static void sh4_decode_tally(LPCXMEDIAPACKET input, struct sdl_stream *stream)
+{
+	extern int dc_aica_unconverted_reason;
+	unsigned long *decoded = halo_dc_sound_decoded;
+	static unsigned long decoded_bytes, told;
+	unsigned long total;
+
+	decoded[dc_aica_unconverted_reason < 6 ? dc_aica_unconverted_reason : 0]++;
+	decoded_bytes += input->dwMaxSize;
+	total = decoded[0] + decoded[1] + decoded[2] + decoded[3] + decoded[4] + decoded[5];
+	/* (the sound's name now and then: a scan of the tags) */
+	if (total % 16 == 1)
+	{
+		extern char const *halo_dc_tag_name_containing(void const *address); /* cache_files.c overlay */
+
+		halo_dc_sound_decoded_name = input->pContext ? halo_dc_tag_name_containing(input->pContext) : NULL;
+	}
+	if (total % 256 == 1 && told++ < 32)
+	{
+		extern char const *halo_dc_tag_name_containing(void const *address); /* cache_files.c overlay */
+		char const *name = halo_dc_sound_decoded_name;
+		printf("halo: sound: packets decoded on the SH-4: %lu no permutation, %lu no cache base, %lu not in the "
+			"sound cache, %lu not converted, %lu past the end (%lu KB; this one %lu bytes, %s, %lu channels, %s)\n",
+			decoded[1], decoded[2], decoded[3], decoded[4], decoded[5], decoded_bytes / 1024,
+			(unsigned long)input->dwMaxSize, stream->adpcm ? "ADPCM" : "PCM", (unsigned long)stream->channels,
+			name ? name : "?");
+	}
+}
+#endif
+
 static HRESULT STDMETHODCALLTYPE stream_process(IDirectSoundStream *object, LPCXMEDIAPACKET input, LPCXMEDIAPACKET output)
 {
 	struct sdl_stream *stream = stream_from_interface(object);
@@ -1562,13 +2550,50 @@ static HRESULT STDMETHODCALLTYPE stream_process(IDirectSoundStream *object, LPCX
 	unsigned long frames = 0;
 	short *samples;
 
+#ifdef HALO_DREAMCAST
+	const struct dc_aica_blob *blob = NULL;
+	unsigned long first_frame = 0;
+#endif
+
 	(void)output;
 	if (!input)
 		return E_INVALIDARG;
+#ifdef HALO_DREAMCAST
+	/* port: a converted sound's packet goes to the AICA as it is */
+	if (dc_aica_packet_converted(input->pContext, input->pvBuffer, input->dwMaxSize, stream->adpcm,
+		stream->channels, &blob, &first_frame, &frames))
+	{
+		samples = NULL;
+	}
+	else if (dc_aica_sound_cache_contains(input->pvBuffer, input->dwMaxSize))
+	{
+		/* port: the Xbox's samples in the sound cache, which is in sound RAM
+		(dc_aica_sound.c): copied out to be decoded */
+		void *copy = malloc(input->dwMaxSize ? input->dwMaxSize : 1);
+
+		if (!copy)
+			return E_OUTOFMEMORY;
+		dc_aica_sound_cache_read(copy, input->pvBuffer, input->dwMaxSize);
+		sh4_decode_tally(input, stream);
+		samples = stream->adpcm ?
+			decode_adpcm(copy, input->dwMaxSize, stream->channels, &frames) :
+			decode_pcm(copy, input->dwMaxSize, stream->channels, &frames);
+		free(copy);
+	}
+	else
+	{
+		/* port: (braced: the else held only the tally, so every packet was
+		decoded here too, a converted sound's on the SH-4 after all and a
+		sound cache one twice, its first decode leaked) */
+		sh4_decode_tally(input, stream);
+#endif
 	/* decode outside the lock */
 	samples = stream->adpcm ?
 		decode_adpcm(input->pvBuffer, input->dwMaxSize, stream->channels, &frames) :
 		decode_pcm(input->pvBuffer, input->dwMaxSize, stream->channels, &frames);
+#ifdef HALO_DREAMCAST
+	}
+#endif
 	pthread_mutex_lock(&mixer_lock);
 	if (stream->packet_count == MAXIMUM_STREAM_PACKETS)
 	{
@@ -1580,6 +2605,12 @@ static HRESULT STDMETHODCALLTYPE stream_process(IDirectSoundStream *object, LPCX
 	entry->packet = *input;
 	entry->samples = samples;
 	entry->frames = samples ? frames : 0;
+#ifdef HALO_DREAMCAST
+	entry->blob = blob;
+	entry->first_frame = first_frame;
+	if (blob)
+		entry->frames = frames;
+#endif
 	entry->finished = FALSE;
 	if (input->pdwStatus)
 		*input->pdwStatus = XMEDIAPACKET_STATUS_PENDING;
@@ -1591,9 +2622,31 @@ static HRESULT STDMETHODCALLTYPE stream_process(IDirectSoundStream *object, LPCX
 		stream->cursor = 0;
 		resampler_reset(stream);
 		stream->gains_valid = FALSE;
+#if defined(HALO_DC_SOUND_UPDATE_20) || defined(HALO_DC_SOUND_ITEMS_AB)
+		stream->idle_stopped = FALSE;
+#endif
 	}
+#ifdef SND_A_BUILT
+	active_add(stream);
+#endif
+#ifdef HALO_DREAMCAST
+	/* (a sound's first packet, or the next of a chain whose last is playing: placed at once, not up to 20 ms
+	late, where the ring may be near its end) */
+	int woken = 0;
+
+	if (stream->packet_count <= 1)
+		woken = sound_wake_signal();
+#endif
 	stream->packet_count++;
 	pthread_mutex_unlock(&mixer_lock);
+#if defined(HALO_DC_SOUND_UPDATE_20) || defined(HALO_DC_SOUND_ITEMS_AB)
+	/* (SND2's prompt wake: the sound thread, woken and a priority above, runs now; KOS would otherwise run it at
+	its next tick, 10 ms on) */
+	if (woken && SOUND_PROMPT && SOUND_UPDATE_20)
+		thd_pass();
+#elif defined(HALO_DREAMCAST)
+	(void)woken;
+#endif
 	return S_OK;
 }
 
@@ -1608,6 +2661,10 @@ static HRESULT STDMETHODCALLTYPE stream_flush(IDirectSoundStream *object)
 	struct sdl_stream *stream = stream_from_interface(object);
 
 	pthread_mutex_lock(&mixer_lock);
+#ifdef HALO_DREAMCAST
+	/* port: its AICA channels stopped */
+	dc_aica_voice_stop(&stream->aica);
+#endif
 	while (stream->packet_count)
 	{
 		struct voice_packet *head = &stream->packets[stream->packet_head];
@@ -1624,6 +2681,15 @@ static HRESULT STDMETHODCALLTYPE stream_flush(IDirectSoundStream *object)
 	pthread_mutex_unlock(&mixer_lock);
 	return S_OK;
 }
+
+#if defined(SND_C_BUILT) || defined(HALO_DC_PROBE_N145_COUNT)
+/* port: phase SND's C' (N145): the game's channel says whether its completion callback can queue more (its permutation
+not yet all queued); a new packet's stream starts as "more" */
+void dsound_sdl_stream_set_more(IDirectSoundStream *object, BOOL more)
+{
+	stream_from_interface(object)->no_more = !more;
+}
+#endif
 
 /* A stereo voice of a sound in the world (`positioned`) is panned towards
 it, `pan` from -1 (left) to 1 (right), and muffled and reverberated as a 3D
@@ -1839,9 +2905,17 @@ HRESULT WINAPI IDirectSound_CreateSoundStream(LPDIRECTSOUND sound, LPCDSSTREAMDE
 	stream->minimum_distance = DS3D_DEFAULTMINDISTANCE;
 	stream->maximum_distance = DS3D_DEFAULTMAXDISTANCE;
 	resampler_reset(stream);
+#ifdef HALO_DREAMCAST
+	/* port: (no AICA channels yet) */
+	dc_aica_voice_initialize(&stream->aica, stream);
+#endif
 	pthread_mutex_lock(&mixer_lock);
 	stream->next = streams;
 	streams = stream;
+#ifdef SND_A_BUILT
+	stream->serial = ++stream_serials;
+	active_add(stream);
+#endif
 	pthread_mutex_unlock(&mixer_lock);
 	*result = &stream->object;
 	return DS_OK;
